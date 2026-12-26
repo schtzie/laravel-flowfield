@@ -21,7 +21,7 @@ class WarmCommandTest extends TestCase
             '--id' => $customer->id,
         ])->assertSuccessful();
 
-        $cacheKey = "flowfield:test_customers:{$customer->id}:balance";
+        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
     }
 
@@ -38,8 +38,8 @@ class WarmCommandTest extends TestCase
             '--field' => 'balance',
         ])->assertSuccessful();
 
-        $balanceKey = "flowfield:test_customers:{$customer->id}:balance";
-        $countKey = "flowfield:test_customers:{$customer->id}:entry_count";
+        $balanceKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+        $countKey = "flowfield:testing:test_customers:{$customer->id}:entry_count";
 
         $this->assertNotNull(Cache::store('array')->get($balanceKey));
         $this->assertNull(Cache::store('array')->get($countKey));
@@ -59,8 +59,8 @@ class WarmCommandTest extends TestCase
             'model' => TestCustomer::class,
         ])->assertSuccessful();
 
-        $this->assertNotNull(Cache::store('array')->get("flowfield:test_customers:{$customer1->id}:balance"));
-        $this->assertNotNull(Cache::store('array')->get("flowfield:test_customers:{$customer2->id}:balance"));
+        $this->assertNotNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer1->id}:balance"));
+        $this->assertNotNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer2->id}:balance"));
     }
 
     public function test_warm_command_fails_for_invalid_model(): void
@@ -76,5 +76,105 @@ class WarmCommandTest extends TestCase
             'model' => TestCustomer::class,
             '--id' => 99999,
         ])->assertFailed();
+    }
+
+    public function test_warm_command_requires_model_when_using_id(): void
+    {
+        $this->artisan('flowfield:warm', [
+            '--id' => 1,
+        ])->assertFailed();
+    }
+
+    public function test_warm_command_fails_for_unknown_field(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Test']);
+
+        $this->artisan('flowfield:warm', [
+            'model' => TestCustomer::class,
+            '--id' => $customer->id,
+            '--field' => 'does_not_exist',
+        ])->assertFailed();
+    }
+
+    public function test_warm_command_accepts_id_zero(): void
+    {
+        TestCustomer::create(['id' => 0, 'name' => 'Zero']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => 0, 'amount' => 42, 'type' => 'invoice',
+        ]));
+
+        $this->artisan('flowfield:warm', [
+            'model' => TestCustomer::class,
+            '--id' => '0',
+        ])->assertSuccessful();
+
+        $this->assertEquals(42, (float) Cache::store('array')->get('flowfield:testing:test_customers:0:balance'));
+    }
+
+    public function test_warm_command_skips_no_cache_field(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Live']);
+
+        $this->artisan('flowfield:warm', [
+            'model' => TestCustomer::class,
+            '--id' => $customer->id,
+            '--field' => 'live_balance',
+        ])->assertSuccessful();
+
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:live_balance"));
+    }
+
+    public function test_warm_command_with_missing_models_directory_succeeds(): void
+    {
+        $originalAppPath = $this->app->path();
+        $tmpAppPath = sys_get_temp_dir().'/flowfield_warm_empty_'.uniqid();
+        mkdir($tmpAppPath, 0777, true);
+
+        try {
+            $this->app->useAppPath($tmpAppPath);
+
+            $this->artisan('flowfield:warm')
+                ->expectsOutput('No models with HasFlowFields trait found.')
+                ->assertSuccessful();
+        } finally {
+            $this->app->useAppPath($originalAppPath);
+            rmdir($tmpAppPath);
+        }
+    }
+
+    public function test_warm_command_discovers_and_warms_app_models(): void
+    {
+        $customer = TestCustomer::create(['name' => 'WarmDiscovered']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $customer->id, 'amount' => 90, 'type' => 'invoice',
+        ]));
+
+        $originalAppPath = $this->app->path();
+        $tmpAppPath = sys_get_temp_dir().'/flowfield_discover_warm_'.uniqid();
+        $modelsDir = $tmpAppPath.'/Models';
+        mkdir($modelsDir, 0777, true);
+
+        $className = 'DiscoveredWarmCustomer'.uniqid();
+        $modelFile = $modelsDir."/{$className}.php";
+
+        file_put_contents(
+            $modelFile,
+            "<?php\nnamespace App\\Models;\nclass {$className} extends \\".TestCustomer::class." {}\n"
+        );
+        require_once $modelFile;
+
+        try {
+            $this->app->useAppPath($tmpAppPath);
+
+            $this->artisan('flowfield:warm')
+                ->assertSuccessful();
+
+            $this->assertEquals(90, (float) Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        } finally {
+            $this->app->useAppPath($originalAppPath);
+            @unlink($modelFile);
+            @rmdir($modelsDir);
+            @rmdir($tmpAppPath);
+        }
     }
 }

@@ -5,8 +5,11 @@ namespace Schtzie\FlowField\Tests\Feature;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Schtzie\FlowField\Support\FlowFieldCalculator;
+use Schtzie\FlowField\Support\FlowFieldDefinition;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
+use Schtzie\FlowField\Tests\Fixtures\TestPost;
 use Schtzie\FlowField\Tests\TestCase;
 
 /**
@@ -238,7 +241,7 @@ class OfManyFlowFieldTest extends TestCase
         ]));
 
         $this->customer->largest_entry_amount; // prime cache
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:largest_entry_amount";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:largest_entry_amount";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         // New entry via events — triggers invalidation
@@ -259,7 +262,7 @@ class OfManyFlowFieldTest extends TestCase
         ]));
 
         $this->customer->largest_entry_amount; // prime cache
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:largest_entry_amount";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:largest_entry_amount";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $entry->update(['amount' => 9999]);
@@ -289,5 +292,158 @@ class OfManyFlowFieldTest extends TestCase
     {
         $definitions = $this->customer->getFlowFieldDefinitions();
         $this->assertNull($definitions['balance']->ofMany);
+    }
+
+    public function test_of_many_with_where_selects_latest_matching_record(): void
+    {
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 100, 'type' => 'invoice',
+        ]));
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 999, 'type' => 'credit',
+        ]));
+
+        $definition = new FlowFieldDefinition(
+            name: 'latest_invoice_amount',
+            method: 'lookup',
+            relation: 'entries',
+            column: 'amount',
+            where: ['type' => 'invoice'],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->assertEquals(100, (float) FlowFieldCalculator::calculate($this->customer, $definition));
+    }
+
+    public function test_of_many_preserves_base_relation_constraints(): void
+    {
+        $customerWithConstrained = new class extends TestCustomer
+        {
+            public function invoiceEntries()
+            {
+                return $this->hasMany(TestEntry::class, 'customer_id')->where('type', 'invoice');
+            }
+        };
+
+        $model = $customerWithConstrained::find($this->customer->id);
+
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 125, 'type' => 'invoice',
+        ]));
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 888, 'type' => 'credit',
+        ]));
+
+        $definition = new FlowFieldDefinition(
+            name: 'latest_constrained_invoice',
+            method: 'lookup',
+            relation: 'invoiceEntries',
+            column: 'amount',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->assertEquals(125, (float) FlowFieldCalculator::calculate($model, $definition));
+    }
+
+    public function test_of_many_with_morph_relation_throws_invalid_argument_exception(): void
+    {
+        $post = TestPost::create(['title' => 'Morph']);
+
+        $definition = new FlowFieldDefinition(
+            name: 'latest_comment',
+            method: 'lookup',
+            relation: 'comments',
+            column: 'body',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCalculator::calculate($post, $definition);
+    }
+
+    public function test_of_many_with_invalid_tuple_throws_invalid_argument_exception(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'invalid_of_many',
+            method: 'lookup',
+            relation: 'entries',
+            column: 'type',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: ['amount', 'avg'],
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCalculator::calculate($this->customer, $definition);
+    }
+
+    public function test_of_many_with_non_lookup_method_throws_invalid_argument_exception(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'invalid_method',
+            method: 'sum',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCalculator::calculate($this->customer, $definition);
+    }
+
+    public function test_of_many_with_non_has_one_or_many_relation_throws_invalid_argument_exception(): void
+    {
+        $model = new class extends TestCustomer
+        {
+            public function selfBelongsTo()
+            {
+                return $this->belongsTo(TestCustomer::class, 'id');
+            }
+        };
+
+        $record = $model::find($this->customer->id);
+
+        $definition = new FlowFieldDefinition(
+            name: 'bad_relation',
+            method: 'lookup',
+            relation: 'selfBelongsTo',
+            column: 'name',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCalculator::calculate($record, $definition);
+    }
+
+    public function test_of_many_with_unknown_string_throws_invalid_argument_exception(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'unknown_of_many',
+            method: 'lookup',
+            relation: 'entries',
+            column: 'type',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'median',
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCalculator::calculate($this->customer, $definition);
     }
 }

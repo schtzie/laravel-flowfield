@@ -2,6 +2,10 @@
 
 namespace Schtzie\FlowField\Tests\Unit;
 
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
+use InvalidArgumentException;
+use LogicException;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\TestCase;
@@ -14,7 +18,7 @@ class FlowFieldCacheTest extends TestCase
 
         $key = FlowFieldCache::buildKey($customer, 'balance');
 
-        $this->assertEquals("flowfield:test_customers:{$customer->id}:balance", $key);
+        $this->assertEquals("flowfield:testing:test_customers:{$customer->id}:balance", $key);
     }
 
     public function test_put_and_get(): void
@@ -86,5 +90,144 @@ class FlowFieldCacheTest extends TestCase
 
         FlowFieldCache::put($customer, 'has_entries', false);
         $this->assertFalse(FlowFieldCache::get($customer, 'has_entries'));
+    }
+
+    public function test_tagged_single_field_invalidation_keeps_other_fields(): void
+    {
+        config(['flowfield.tag_based' => true]);
+        FlowFieldCache::resetMemoizedState();
+
+        $customer = TestCustomer::create(['name' => 'Tagged']);
+        FlowFieldCache::put($customer, 'balance', 100);
+        FlowFieldCache::put($customer, 'entry_count', 5);
+
+        FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
+
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertEquals(5, FlowFieldCache::get($customer, 'entry_count'));
+    }
+
+    public function test_tagged_invalidate_all_only_clears_target_record(): void
+    {
+        config(['flowfield.tag_based' => true]);
+        FlowFieldCache::resetMemoizedState();
+
+        $c1 = TestCustomer::create(['name' => 'One']);
+        $c2 = TestCustomer::create(['name' => 'Two']);
+
+        FlowFieldCache::put($c1, 'balance', 100);
+        FlowFieldCache::put($c2, 'balance', 200);
+
+        FlowFieldCache::invalidateAll(TestCustomer::class, $c1->id);
+
+        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+        $this->assertEquals(200, FlowFieldCache::get($c2, 'balance'));
+    }
+
+    public function test_tagged_flush_isolates_non_flowfield_keys(): void
+    {
+        config(['flowfield.tag_based' => true]);
+        FlowFieldCache::resetMemoizedState();
+
+        Cache::store('array')->put('app:session:abc', 'keep-me', 3600);
+
+        $customer = TestCustomer::create(['name' => 'Tagged Flush']);
+        FlowFieldCache::put($customer, 'balance', 100);
+
+        FlowFieldCache::flush();
+
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertEquals('keep-me', Cache::store('array')->get('app:session:abc'));
+    }
+
+    public function test_untagged_flush_throws_logic_exception(): void
+    {
+        config(['flowfield.tag_based' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        $this->expectException(LogicException::class);
+        FlowFieldCache::flush();
+    }
+
+    public function test_cache_key_isolates_connections_and_encodes_colons(): void
+    {
+        $keyConnA = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 'a:b', 'sum:1', 'conn_a');
+        $keyConnB = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 'a:b', 'sum:1', 'conn_b');
+        $keySplit = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 'a', 'b:sum:1', 'conn_a');
+        $keyPercent = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 'a%3Ab', 'sum:1', 'conn_a');
+
+        $this->assertNotEquals($keyConnA, $keyConnB);
+        $this->assertNotEquals($keyConnA, $keySplit);
+        $this->assertNotEquals($keyConnA, $keyPercent);
+        $this->assertEquals('flowfield:conn_a:test_customers:a%3Ab:sum%3A1', $keyConnA);
+    }
+
+    public function test_null_primary_key_throws_invalid_argument_exception(): void
+    {
+        $unsaved = new TestCustomer(['name' => 'Unsaved']);
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCache::buildKey($unsaved, 'balance');
+    }
+
+    public function test_uses_tags_cache_respects_config_changes(): void
+    {
+        config(['flowfield.tag_based' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        $customer = TestCustomer::create(['name' => 'Switch']);
+        FlowFieldCache::put($customer, 'balance', 10);
+        $this->assertEquals(10, Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+
+        config(['flowfield.tag_based' => true]);
+        FlowFieldCache::put($customer, 'entry_count', 2);
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:entry_count"));
+        $this->assertEquals(2, FlowFieldCache::get($customer, 'entry_count'));
+    }
+
+    public function test_put_with_explicit_ttl_stores_value(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Ttl']);
+        FlowFieldCache::put($customer, 'balance', 123, 60);
+
+        $this->assertEquals(123, FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_invalidate_with_null_field_clears_all_fields(): void
+    {
+        $customer = TestCustomer::create(['name' => 'NullField']);
+        FlowFieldCache::put($customer, 'balance', 50);
+        FlowFieldCache::put($customer, 'entry_count', 3);
+
+        FlowFieldCache::invalidate(TestCustomer::class, $customer->id);
+
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNull(FlowFieldCache::get($customer, 'entry_count'));
+    }
+
+    public function test_non_flowfield_class_early_returns_safely(): void
+    {
+        $plain = new class extends Model
+        {
+            protected $table = 'test_customers';
+        };
+
+        FlowFieldCache::invalidate(\stdClass::class, 1, 'balance');
+        FlowFieldCache::invalidateAll(\stdClass::class, 1);
+        FlowFieldCache::warm($plain);
+
+        $this->assertTrue(true);
+    }
+
+    public function test_uses_tags_falls_back_to_false_when_store_throws(): void
+    {
+        config([
+            'flowfield.tag_based' => true,
+            'flowfield.cache.store' => 'missing_nonexistent_store',
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        $method = new \ReflectionMethod(FlowFieldCache::class, 'usesTags');
+        $this->assertFalse($method->invoke(null));
     }
 }

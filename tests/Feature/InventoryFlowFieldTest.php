@@ -195,7 +195,7 @@ class InventoryFlowFieldTest extends TestCase
     {
         // Prime inventory cache at 0
         $this->widget->inventory_quantity;
-        $cacheKey = "flowfield:test_items:{$this->widget->id}:inventory_quantity";
+        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         // Triggering event invalidates cache
@@ -213,7 +213,7 @@ class InventoryFlowFieldTest extends TestCase
         ]));
 
         $this->widget->calcFlowFields('inventory_quantity');
-        $cacheKey = "flowfield:test_items:{$this->widget->id}:inventory_quantity";
+        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $movement->update(['quantity' => 80]);
@@ -231,7 +231,7 @@ class InventoryFlowFieldTest extends TestCase
 
         // Cache with both movements present
         $this->widget->calcFlowFields('inventory_quantity');
-        $cacheKey = "flowfield:test_items:{$this->widget->id}:inventory_quantity";
+        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
         $this->assertEquals(60, (float) Cache::store('array')->get($cacheKey));
 
         // Reverse / soft-delete the movement
@@ -280,8 +280,8 @@ class InventoryFlowFieldTest extends TestCase
         // Bulk warm via scope (SIFT equivalent: pre-calculate all at once)
         TestItem::withFlowFields('inventory_quantity')->get();
 
-        $widgetKey = "flowfield:test_items:{$this->widget->id}:inventory_quantity";
-        $gadgetKey = "flowfield:test_items:{$gadget->id}:inventory_quantity";
+        $widgetKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
+        $gadgetKey = "flowfield:testing:test_items:{$gadget->id}:inventory_quantity";
 
         $this->assertEquals(40, (float) Cache::store('array')->get($widgetKey));
         $this->assertEquals(15, (float) Cache::store('array')->get($gadgetKey));

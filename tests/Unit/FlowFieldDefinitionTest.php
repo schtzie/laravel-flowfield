@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Tests\Unit;
 
 use Illuminate\Database\Eloquent\Builder;
+use InvalidArgumentException;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\TestCase;
@@ -164,5 +165,45 @@ class FlowFieldDefinitionTest extends TestCase
 
         $this->assertContains('amount', $columns);
         $this->assertContains('voided_at', $columns);
+    }
+
+    public function test_malformed_between_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['amount' => ['between', 50]]);
+    }
+
+    public function test_malformed_comparison_operator_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['amount' => ['>']]);
+    }
+
+    public function test_uppercase_operator_is_normalized(): void
+    {
+        $sql = $this->queryWithWhere(['type' => ['LIKE', 'inv%']])->toSql();
+        $this->assertStringContainsString('"type" like ?', strtolower($sql));
+    }
+
+    public function test_uppercase_operator_with_wrong_arity_falls_back_to_where_in(): void
+    {
+        $sql = $this->queryWithWhere(['type' => ['BETWEEN', 'other']])->toSql();
+        $this->assertStringContainsString('in (?', strtolower($sql));
+    }
+
+    public function test_get_relevant_columns_includes_of_many_ordering_column(): void
+    {
+        $latest = new FlowFieldDefinition('latest', 'lookup', 'entries', 'type', [], null, null, false, 'latest');
+        $custom = new FlowFieldDefinition('custom', 'lookup', 'entries', 'type', [], null, null, false, ['amount', 'max']);
+
+        $this->assertContains('created_at', $latest->getRelevantColumns());
+        $this->assertContains('amount', $custom->getRelevantColumns());
+        $this->assertContains('type', $custom->getRelevantColumns());
+    }
+
+    public function test_where_with_integer_list_uses_where_in(): void
+    {
+        $sql = $this->queryWithWhere(['id' => [1, 2, 3]])->toSql();
+        $this->assertStringContainsString('in (?, ?, ?)', strtolower($sql));
     }
 }

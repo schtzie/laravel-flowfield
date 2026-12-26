@@ -6,9 +6,50 @@ on:
   pull_request:
     branches: ["**"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  lint:
+    name: Code style
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.composer/cache/files
+          key: composer-lint-php8.4-${{ hashFiles('composer.json') }}
+          restore-keys: |
+            composer-lint-php8.4-
+
+      - name: Install dependencies
+        run: composer update --prefer-dist --no-interaction --prefer-stable --no-scripts
+
+      - name: Check code style
+        run: composer lint:check
+
+      - name: Audit dependencies (non-blocking)
+        continue-on-error: true
+        run: composer audit --no-interaction
+
   test:
-    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
+    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }} / ${{ matrix.stability || 'prefer-stable' }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -75,45 +116,63 @@ jobs:
             laravel: "13.*"
             testbench: "^11.0"
 
+          # Prefer-lowest boundary legs (oldest and newest supported majors)
+          - php: "8.1"
+            laravel: "10.*"
+            testbench: "^8.0"
+            stability: "prefer-lowest"
+
+          - php: "8.3"
+            laravel: "13.*"
+            testbench: "^11.0"
+            stability: "prefer-lowest"
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
         with:
           php-version: ${{ matrix.php }}
           extensions: mbstring, pdo, sqlite, pdo_sqlite
           coverage: none
 
       - name: Cache Composer dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.composer/cache/files
-          key: composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ hashFiles('composer.json') }}
+          key: composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ matrix.stability || 'prefer-stable' }}-${{ hashFiles('composer.json') }}
           restore-keys: |
+            composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ matrix.stability || 'prefer-stable' }}-
             composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-
             composer-php${{ matrix.php }}-
 
       - name: Install dependencies
+        # Skip Composer audit and policy blocking so legacy Laravel 10/11 and prefer-lowest legs still resolve.
+        # Audit reporting runs once in the lint job as a non-blocking step.
         env:
           COMPOSER_NO_AUDIT: 1
           COMPOSER_NO_BLOCKING: 1
+          LARAVEL_VERSION: ${{ matrix.laravel }}
+          TESTBENCH_VERSION: ${{ matrix.testbench }}
+          DEPENDENCY_STABILITY: ${{ matrix.stability || 'prefer-stable' }}
         run: |
           composer require \
-            "laravel/framework:${{ matrix.laravel }}" \
-            "orchestra/testbench:${{ matrix.testbench }}" \
+            "laravel/framework:${LARAVEL_VERSION}" \
+            "orchestra/testbench:${TESTBENCH_VERSION}" \
             --dev \
             --no-interaction \
             --no-update
 
-          composer update \
-            --prefer-dist \
-            --no-interaction \
-            --prefer-stable \
-            --no-audit \
-            --no-blocking \
-            --with-all-dependencies
+          flags="--prefer-dist --no-interaction --prefer-stable --with-all-dependencies"
+          if [ "${DEPENDENCY_STABILITY}" = "prefer-lowest" ]; then
+            flags="${flags} --prefer-lowest"
+          fi
+
+          composer update ${flags}
 
       - name: Run tests
         run: composer test

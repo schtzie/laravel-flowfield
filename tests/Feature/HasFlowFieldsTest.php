@@ -2,8 +2,11 @@
 
 namespace Schtzie\FlowField\Tests\Feature;
 
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\TestCase;
@@ -87,7 +90,7 @@ class HasFlowFieldsTest extends TestCase
     public function test_calc_flow_fields_forces_recalculation(): void
     {
         // Prime the cache with wrong value
-        Cache::store('array')->put("flowfield:test_customers:{$this->customer->id}:balance", 999);
+        Cache::store('array')->put("flowfield:testing:test_customers:{$this->customer->id}:balance", 999);
 
         $this->customer->calcFlowFields('balance');
 
@@ -101,7 +104,7 @@ class HasFlowFieldsTest extends TestCase
 
         $this->customer->flushFlowFields('balance');
 
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:balance";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
         $this->assertNull(Cache::store('array')->get($cacheKey));
     }
 
@@ -113,8 +116,8 @@ class HasFlowFieldsTest extends TestCase
 
         $this->customer->flushFlowFields();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:test_customers:{$this->customer->id}:balance"));
-        $this->assertNull(Cache::store('array')->get("flowfield:test_customers:{$this->customer->id}:entry_count"));
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$this->customer->id}:balance"));
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$this->customer->id}:entry_count"));
     }
 
     public function test_get_flow_field_definitions(): void
@@ -133,10 +136,10 @@ class HasFlowFieldsTest extends TestCase
 
     public function test_with_flow_fields_scope(): void
     {
-        $customers = TestCustomer::withFlowFields('balance', 'entry_count')->get();
+        TestCustomer::withFlowFields('balance', 'entry_count')->get();
 
         // After scope, values should be cached
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:balance";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
     }
 
@@ -162,5 +165,91 @@ class HasFlowFieldsTest extends TestCase
         $balance = $this->customer->balance;
 
         $this->assertEquals(250, (float) $balance);
+    }
+
+    public function test_order_by_flow_field_rejects_lookup_method(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        TestCustomer::orderByFlowField('latest_entry_type')->get();
+    }
+
+    public function test_order_by_flow_field_rejects_invalid_column_identifier(): void
+    {
+        $model = new class extends TestCustomer
+        {
+            #[FlowField(method: 'sum', relation: 'entries', column: 'amount); DROP TABLE test_entries; --')]
+            protected function unsafeSum(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $this->expectException(InvalidArgumentException::class);
+        $model::orderByFlowField('unsafe_sum')->get();
+    }
+
+    public function test_order_by_flow_field_rejects_non_has_one_or_many_relation(): void
+    {
+        $model = new class extends TestCustomer
+        {
+            public function selfBelongsTo()
+            {
+                return $this->belongsTo(TestCustomer::class, 'id');
+            }
+
+            #[FlowField(method: 'count', relation: 'selfBelongsTo')]
+            protected function invalidRelationCount(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $this->expectException(InvalidArgumentException::class);
+        $model::orderByFlowField('invalid_relation_count')->get();
+    }
+
+    public function test_order_by_flow_field_with_unknown_field_is_noop(): void
+    {
+        $results = TestCustomer::orderByFlowField('non_existent_field')->get();
+        $this->assertCount(1, $results);
+    }
+
+    public function test_order_by_flow_field_supports_avg_min_max_exists_and_self_referencing(): void
+    {
+        $this->assertCount(1, TestCustomer::orderByFlowField('average_entry', 'desc')->get());
+        $this->assertCount(1, TestCustomer::orderByFlowField('min_entry', 'asc')->get());
+        $this->assertCount(1, TestCustomer::orderByFlowField('max_entry', 'desc')->get());
+        $this->assertCount(1, TestCustomer::orderByFlowField('has_entries', 'desc')->get());
+
+        $selfRef = new class extends TestCustomer
+        {
+            public function selfChildren()
+            {
+                return $this->hasMany(self::class, 'id', 'id');
+            }
+
+            #[FlowField(method: 'count', relation: 'selfChildren')]
+            protected function selfCount(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $this->assertCount(1, $selfRef::orderByFlowField('self_count', 'desc')->get());
+    }
+
+    public function test_order_by_flow_field_rejects_unsupported_method(): void
+    {
+        $model = new class extends TestCustomer
+        {
+            #[FlowField(method: 'median', relation: 'entries', column: 'amount')]
+            protected function medianAmount(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $this->expectException(InvalidArgumentException::class);
+        $model::orderByFlowField('median_amount')->get();
     }
 }

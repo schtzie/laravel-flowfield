@@ -23,6 +23,12 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
             return $this->warmModel($modelClass, $id, $field);
         }
 
+        if ($id !== null && $id !== '') {
+            $this->error('You must specify a model when using --id.');
+
+            return self::FAILURE;
+        }
+
         $models = $this->discoverModels();
 
         if (empty($models)) {
@@ -31,11 +37,15 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
             return self::SUCCESS;
         }
 
+        $exitCode = self::SUCCESS;
+
         foreach ($models as $model) {
-            $this->warmModel($model, $id, $field);
+            if ($this->warmModel($model, null, $field) !== self::SUCCESS) {
+                $exitCode = self::FAILURE;
+            }
         }
 
-        return self::SUCCESS;
+        return $exitCode;
     }
 
     protected function warmModel(string $modelClass, ?string $id, ?string $field): int
@@ -44,9 +54,26 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
             return self::FAILURE;
         }
 
-        $fields = $field ? [$field] : null;
+        $definitions = $modelClass::getFlowFieldDefinitions();
+        $hasField = $field !== null && $field !== '';
 
-        if ($id) {
+        if ($hasField) {
+            if (! isset($definitions[$field])) {
+                $this->error("FlowField '{$field}' does not exist on {$modelClass}.");
+
+                return self::FAILURE;
+            }
+
+            if ($definitions[$field]->ttl === 0) {
+                $this->info("Skipped no-cache FlowField '{$field}' (ttl: 0) on {$modelClass}.");
+
+                return self::SUCCESS;
+            }
+        }
+
+        $fields = $hasField ? [$field] : null;
+
+        if ($id !== null && $id !== '') {
             $model = $modelClass::find($id);
 
             if (! $model) {
@@ -63,10 +90,11 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
 
         $this->info("Warming FlowFields for {$modelClass}...");
 
-        $bar = $this->output->createProgressBar();
+        $total = $modelClass::query()->count();
+        $bar = $this->output->createProgressBar($total);
         $bar->start();
 
-        $modelClass::query()->chunk(200, function ($records) use ($bar, $fields) {
+        $modelClass::query()->chunkById(200, function ($records) use ($bar, $fields) {
             foreach ($records as $record) {
                 FlowFieldCache::warm($record, $fields);
                 $bar->advance();

@@ -2,6 +2,7 @@
 
 namespace Schtzie\FlowField\Concerns;
 
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
 trait InvalidatesFlowFields
@@ -45,7 +46,7 @@ trait InvalidatesFlowFields
     protected function invalidateFlowFieldTargets(): void
     {
         // Regular (non-polymorphic) targets
-        foreach ($this->flowFieldTargets as $targetClass => $foreignKey) {
+        foreach ($this->flowFieldTargets ?? [] as $targetClass => $foreignKey) {
             $parentId = $this->getAttribute($foreignKey);
 
             if ($parentId !== null) {
@@ -62,7 +63,7 @@ trait InvalidatesFlowFields
     protected function invalidateFlowFieldTargetsOnUpdate(): void
     {
         // Regular (non-polymorphic) targets
-        foreach ($this->flowFieldTargets as $targetClass => $foreignKey) {
+        foreach ($this->flowFieldTargets ?? [] as $targetClass => $foreignKey) {
             $parentId = $this->getAttribute($foreignKey);
             $foreignKeyChanged = $this->wasChanged($foreignKey);
 
@@ -87,25 +88,27 @@ trait InvalidatesFlowFields
         foreach ($this->morphFlowFieldTargets ?? [] as $target) {
             [$typeColumn, $idColumn] = $this->resolveMorphColumns($target);
 
-            $parentClass = $this->getAttribute($typeColumn);
+            $rawType = $this->getAttribute($typeColumn);
             $parentId = $this->getAttribute($idColumn);
             $morphChanged = $this->wasChanged($typeColumn) || $this->wasChanged($idColumn);
+            $parentClass = is_string($rawType) ? $this->resolveTargetClass($rawType) : null;
 
             // Skip if morph pointer unchanged AND no relevant column changes for this parent
-            if (! $morphChanged && $parentClass && ! $this->hasRelevantChanges($parentClass)) {
+            if (! $morphChanged && $parentClass !== null && ! $this->hasRelevantChanges($parentClass)) {
                 continue;
             }
 
-            if ($parentClass && $parentId !== null) {
+            if ($parentClass !== null && $parentId !== null) {
                 $this->invalidateAndMaybeWarm($parentClass, $parentId);
             }
 
             // If the morph target was reassigned, also invalidate the OLD parent
             if ($morphChanged) {
-                $oldParentClass = $this->getOriginal($typeColumn);
+                $rawOldType = $this->getOriginal($typeColumn);
                 $oldParentId = $this->getOriginal($idColumn);
+                $oldParentClass = is_string($rawOldType) ? $this->resolveTargetClass($rawOldType) : null;
 
-                if ($oldParentClass && $oldParentId !== null
+                if ($oldParentClass !== null && $oldParentId !== null
                     && ($oldParentClass !== $parentClass || $oldParentId !== $parentId)
                 ) {
                     $this->invalidateAndMaybeWarm($oldParentClass, $oldParentId);
@@ -116,20 +119,27 @@ trait InvalidatesFlowFields
 
     protected function invalidateAndMaybeWarm(string $targetClass, int|string $parentId): void
     {
-        FlowFieldCache::invalidateAll($targetClass, $parentId);
-
-        if (config('flowfield.auto_warm', false)) {
-            $parent = $targetClass::find($parentId);
-
-            if ($parent) {
-                FlowFieldCache::warm($parent);
-            }
+        if (! FlowFieldCache::usesFlowFields($targetClass)) {
+            return;
         }
+
+        // Defer invalidation/warm until commit so rolled-back writes never cache phantom values.
+        $this->getConnection()->afterCommit(function () use ($targetClass, $parentId): void {
+            FlowFieldCache::invalidateAll($targetClass, $parentId);
+
+            if (config('flowfield.auto_warm', false)) {
+                $parent = $targetClass::find($parentId);
+
+                if ($parent) {
+                    FlowFieldCache::warm($parent);
+                }
+            }
+        });
     }
 
     protected function hasRelevantChanges(string $targetClass): bool
     {
-        if (! in_array(HasFlowFields::class, class_uses_recursive($targetClass))) {
+        if (! FlowFieldCache::usesFlowFields($targetClass)) {
             return true;
         }
 
@@ -137,9 +147,12 @@ trait InvalidatesFlowFields
         $changedColumns = array_keys($this->getChanges());
 
         foreach ($definitions as $definition) {
-            // For count/exists with no where conditions, an update can't change the result
-            // (only inserts/deletes matter)
-            if (in_array($definition->method, ['count', 'exists']) && empty($definition->where)) {
+            // Only count/exists over '*' without distinct or where filters cannot change on update.
+            if (in_array($definition->method, ['count', 'exists'], true)
+                && $definition->column === '*'
+                && ! $definition->distinct
+                && empty($definition->where)
+            ) {
                 continue;
             }
 
@@ -150,13 +163,24 @@ trait InvalidatesFlowFields
             }
 
             foreach ($relevantColumns as $column) {
-                if (in_array($column, $changedColumns)) {
+                $unqualified = str_contains($column, '.')
+                    ? substr($column, strrpos($column, '.') + 1)
+                    : $column;
+
+                if (in_array($unqualified, $changedColumns, true)) {
                     return true;
                 }
             }
         }
 
         return false;
+    }
+
+    private function resolveTargetClass(string $rawType): ?string
+    {
+        $resolved = Relation::getMorphedModel($rawType) ?? $rawType;
+
+        return FlowFieldCache::usesFlowFields($resolved) ? $resolved : null;
     }
 
     /**
@@ -171,8 +195,9 @@ trait InvalidatesFlowFields
         foreach ($this->morphFlowFieldTargets ?? [] as $target) {
             [$typeColumn, $idColumn] = $this->resolveMorphColumns($target);
 
-            $parentClass = $this->getAttribute($typeColumn);
+            $rawType = $this->getAttribute($typeColumn);
             $parentId = $this->getAttribute($idColumn);
+            $parentClass = is_string($rawType) ? $this->resolveTargetClass($rawType) : null;
 
             if ($parentClass !== null && $parentId !== null) {
                 $pairs[] = [$parentClass, $parentId];

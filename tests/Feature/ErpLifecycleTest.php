@@ -102,8 +102,6 @@ class ErpLifecycleTest extends TestCase
 
     public function test_where_with_array_values_uses_wherein(): void
     {
-        $customer = TestCustomer::create(['name' => 'Array Filter Corp']);
-
         // Create an Item with multiple movement types to test whereIn via array where
         $item = TestItem::create(['sku' => 'MULTI-001', 'name' => 'Multi-type Item']);
 
@@ -140,7 +138,7 @@ class ErpLifecycleTest extends TestCase
         // Access triggers cache write
         $customer->balance;
 
-        $cacheKey = "flowfield:test_customers:{$customer->id}:balance";
+        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
         // Value is stored (TTL enforcement is driver-level; we verify presence)
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
     }
@@ -257,7 +255,7 @@ class ErpLifecycleTest extends TestCase
         $this->assertEquals('Low Balance', $customers->last()->name);
 
         // After withFlowFields, values are cached
-        $cacheKeyHigh = "flowfield:test_customers:{$c2->id}:balance";
+        $cacheKeyHigh = "flowfield:testing:test_customers:{$c2->id}:balance";
         $this->assertNotNull(Cache::store('array')->get($cacheKeyHigh));
     }
 
@@ -274,7 +272,7 @@ class ErpLifecycleTest extends TestCase
 
         $customer->balance; // prime cache
 
-        $expectedKey = "flowfield:test_customers:{$customer->id}:balance";
+        $expectedKey = "flowfield:testing:test_customers:{$customer->id}:balance";
         $cachedValue = Cache::store('array')->get($expectedKey);
 
         $this->assertNotNull($cachedValue, 'Cache key must follow pattern: flowfield:{table}:{id}:{field}');
@@ -304,7 +302,7 @@ class ErpLifecycleTest extends TestCase
         // Flushing customer cache doesn't affect item cache
         $customer->flushFlowFields();
 
-        $itemCacheKey = "flowfield:test_items:{$item->id}:inventory_quantity";
+        $itemCacheKey = "flowfield:testing:test_items:{$item->id}:inventory_quantity";
         $this->assertNotNull(Cache::store('array')->get($itemCacheKey),
             'Flushing customer FlowFields must not affect item FlowField cache'
         );
@@ -318,6 +316,6 @@ class ErpLifecycleTest extends TestCase
     {
         $key = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 42, 'balance');
 
-        $this->assertEquals('flowfield:test_customers:42:balance', $key);
+        $this->assertEquals('flowfield:testing:test_customers:42:balance', $key);
     }
 }

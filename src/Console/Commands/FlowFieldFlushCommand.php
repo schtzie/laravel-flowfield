@@ -21,7 +21,7 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
             return $this->flushModel($modelClass, $id);
         }
 
-        if (! $modelClass && $id) {
+        if ($id !== null && $id !== '') {
             $this->error('You must specify a model when using --id.');
 
             return self::FAILURE;
@@ -35,13 +35,19 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
             return self::SUCCESS;
         }
 
+        $exitCode = self::SUCCESS;
+
         foreach ($models as $model) {
-            $this->flushModel($model, null);
+            if ($this->flushModel($model, null) !== self::SUCCESS) {
+                $exitCode = self::FAILURE;
+            }
         }
 
-        $this->info('All FlowField caches flushed.');
+        if ($exitCode === self::SUCCESS) {
+            $this->info('All FlowField caches flushed.');
+        }
 
-        return self::SUCCESS;
+        return $exitCode;
     }
 
     protected function flushModel(string $modelClass, ?string $id): int
@@ -50,7 +56,7 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
             return self::FAILURE;
         }
 
-        if ($id) {
+        if ($id !== null && $id !== '') {
             FlowFieldCache::invalidateAll($modelClass, $id);
             $this->info("Flushed FlowFields for {$modelClass} #{$id}.");
 
@@ -59,9 +65,11 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
         $this->info("Flushing FlowFields for {$modelClass}...");
 
-        $modelClass::query()->chunk(200, function ($records) use ($modelClass) {
+        $keyName = (new $modelClass)->getKeyName();
+
+        $modelClass::query()->select($keyName)->chunkById(200, function ($records) use ($modelClass) {
             foreach ($records as $record) {
-                FlowFieldCache::invalidateAll($modelClass, $record->getKey());
+                FlowFieldCache::invalidateAll($modelClass, $record->getKey(), $record->getConnectionName());
             }
         });
 

@@ -2,8 +2,11 @@
 
 namespace Schtzie\FlowField\Support;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use InvalidArgumentException;
 
 class FlowFieldCalculator
@@ -22,8 +25,8 @@ class FlowFieldCalculator
         return match ($definition->method) {
             'sum' => $query->sum($definition->column),
             'count' => $definition->distinct
-                            ? $query->distinct()->count($definition->column)
-                            : $query->count($definition->column),
+                ? $query->distinct()->count($definition->column)
+                : $query->count($definition->column),
             'avg' => $query->avg($definition->column),
             'min' => $query->min($definition->column),
             'max' => $query->max($definition->column),
@@ -54,42 +57,92 @@ class FlowFieldCalculator
             );
         }
 
-        // Get the underlying hasMany relation to extract relation metadata.
-        $hasManyRelation = $parent->{$definition->relation}();
+        $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
-        // Guard against polymorphic relations — the hasOne conversion would
-        // omit the morph-type constraint and produce incorrect results.
-        if ($hasManyRelation instanceof MorphOneOrMany) {
+        if ($relation instanceof MorphOneOrMany) {
             throw new InvalidArgumentException(
                 "FlowField 'ofMany' does not support polymorphic (morphMany) relations. "
                 .'Define a dedicated hasOne()->ofMany() method on your model instead.'
             );
         }
 
-        $relatedClass = get_class($hasManyRelation->getRelated());
-        $foreignKey = $hasManyRelation->getForeignKeyName();
-        $localKey = $hasManyRelation->getLocalKeyName();
+        if (! $relation instanceof HasOneOrMany) {
+            throw new InvalidArgumentException(
+                "FlowField 'ofMany' requires a HasOneOrMany relation. Got: ".$relation::class.'.'
+            );
+        }
 
-        // Build a hasOne with the same FK/local-key so we can chain ofMany variants.
+        $unconstrainedQuery = $relation->getQuery()->getQuery();
+        $baseWheres = $unconstrainedQuery->wheres;
+        $baseBindings = $unconstrainedQuery->getRawBindings()['where'] ?? [];
+
+        $relatedClass = $relation->getRelated()::class;
+        $foreignKey = $relation->getForeignKeyName();
+        $localKey = $relation->getLocalKeyName();
+
         $hasOne = $parent->hasOne($relatedClass, $foreignKey, $localKey);
+        $keyName = $hasOne->getRelated()->getKeyName();
 
-        $ofMany = $definition->ofMany;
+        // Apply base relation constraints and definition filters inside the subquery
+        // so ofMany selects the best matching record rather than filtering after selection.
+        $applyConstraints = function (Builder $subQuery) use ($definition, $baseWheres, $baseBindings): void {
+            if (! empty($baseWheres)) {
+                $subQuery->getQuery()->wheres = array_merge($subQuery->getQuery()->wheres, $baseWheres);
+                $subQuery->getQuery()->addBinding($baseBindings, 'where');
+            }
 
-        $query = match (true) {
-            $ofMany === 'latest' => $hasOne->latestOfMany(),
-            $ofMany === 'oldest' => $hasOne->oldestOfMany(),
-            $ofMany === 'max' => $hasOne->ofMany($definition->column, 'max'),
-            $ofMany === 'min' => $hasOne->ofMany($definition->column, 'min'),
-            is_array($ofMany) => $hasOne->ofMany($ofMany[0], $ofMany[1]),
-            default => throw new InvalidArgumentException(
-                "Unknown ofMany value: '{$ofMany}'. "
-                ."Expected: 'latest', 'oldest', 'max', 'min', or ['column', 'aggregate']."
-            ),
+            $definition->applyWhere($subQuery);
         };
 
-        // Apply any additional where filters (e.g. only invoices, not credits).
-        $definition->applyWhere($query);
+        $columns = static::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+        $query = $hasOne->ofMany($columns, $applyConstraints);
+
+        $applyConstraints($query->getQuery());
 
         return $query->value($definition->column);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    protected static function resolveOfManyColumns(string|array $ofMany, string $column, string $keyName): array
+    {
+        if ($ofMany === 'latest') {
+            return [$keyName => 'MAX'];
+        }
+
+        if ($ofMany === 'oldest') {
+            return [$keyName => 'MIN'];
+        }
+
+        if ($ofMany === 'max') {
+            return [$column => 'MAX', $keyName => 'MAX'];
+        }
+
+        if ($ofMany === 'min') {
+            return [$column => 'MIN', $keyName => 'MIN'];
+        }
+
+        if (is_array($ofMany)) {
+            if (count($ofMany) !== 2
+                || ! array_is_list($ofMany)
+                || ! is_string($ofMany[0])
+                || ! is_string($ofMany[1])
+                || ! in_array(strtolower($ofMany[1]), ['min', 'max'], true)
+            ) {
+                throw new InvalidArgumentException(
+                    "Invalid ofMany array format. Expected ['column', 'min'|'max']."
+                );
+            }
+
+            $agg = strtoupper($ofMany[1]);
+
+            return [$ofMany[0] => $agg, $keyName => $agg];
+        }
+
+        throw new InvalidArgumentException(
+            "Unknown ofMany value: '{$ofMany}'. "
+            ."Expected: 'latest', 'oldest', 'max', 'min', or ['column', 'aggregate']."
+        );
     }
 }

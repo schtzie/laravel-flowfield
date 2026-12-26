@@ -88,7 +88,7 @@ class NewFeaturesTest extends TestCase
         ]));
 
         $this->customer->latest_entry_type; // prime cache
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:latest_entry_type";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:latest_entry_type";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $entry->update(['type' => 'credit']); // triggers cache invalidation
@@ -145,7 +145,7 @@ class NewFeaturesTest extends TestCase
         ]));
 
         $this->assertEquals(100, (float) $this->customer->positive_sum);
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:positive_sum";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:positive_sum";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         TestEntry::create([
@@ -226,7 +226,7 @@ class NewFeaturesTest extends TestCase
         $this->assertEquals(100, (float) $value);
 
         // Must NOT be in the cache
-        $cacheKey = "flowfield:test_customers:{$this->customer->id}:live_balance";
+        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:live_balance";
         $this->assertNull(Cache::store('array')->get($cacheKey),
             'No-cache FlowField (ttl: 0) must never write to the cache store'
         );
@@ -260,8 +260,8 @@ class NewFeaturesTest extends TestCase
         $this->customer->balance; // primes cache
         $this->customer->live_balance; // always fresh
 
-        $balanceCacheKey = "flowfield:test_customers:{$this->customer->id}:balance";
-        $liveCacheKey = "flowfield:test_customers:{$this->customer->id}:live_balance";
+        $balanceCacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
+        $liveCacheKey = "flowfield:testing:test_customers:{$this->customer->id}:live_balance";
 
         $this->assertNotNull(Cache::store('array')->get($balanceCacheKey), 'Normal field must be cached');
         $this->assertNull(Cache::store('array')->get($liveCacheKey), 'No-cache field must not be cached');

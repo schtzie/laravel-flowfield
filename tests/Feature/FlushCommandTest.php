@@ -18,7 +18,7 @@ class FlushCommandTest extends TestCase
 
         $customer->calcFlowFields();
 
-        $cacheKey = "flowfield:test_customers:{$customer->id}:balance";
+        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $this->artisan('flowfield:flush', [
@@ -46,8 +46,27 @@ class FlushCommandTest extends TestCase
             'model' => TestCustomer::class,
         ])->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:test_customers:{$customer1->id}:balance"));
-        $this->assertNull(Cache::store('array')->get("flowfield:test_customers:{$customer2->id}:balance"));
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer1->id}:balance"));
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer2->id}:balance"));
+    }
+
+    public function test_flush_command_accepts_id_zero(): void
+    {
+        $customer = TestCustomer::create(['id' => 0, 'name' => 'Zero']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => 0, 'amount' => 10, 'type' => 'invoice',
+        ]));
+
+        $customer->calcFlowFields('balance');
+        $cacheKey = 'flowfield:testing:test_customers:0:balance';
+        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+
+        $this->artisan('flowfield:flush', [
+            'model' => TestCustomer::class,
+            '--id' => '0',
+        ])->assertSuccessful();
+
+        $this->assertNull(Cache::store('array')->get($cacheKey));
     }
 
     public function test_flush_command_fails_for_invalid_model(): void
@@ -62,5 +81,75 @@ class FlushCommandTest extends TestCase
         $this->artisan('flowfield:flush', [
             '--id' => 1,
         ])->assertFailed();
+    }
+
+    public function test_flush_command_fails_for_non_model_and_non_flowfield_model(): void
+    {
+        $this->artisan('flowfield:flush', [
+            'model' => \stdClass::class,
+        ])->assertFailed();
+
+        $this->artisan('flowfield:flush', [
+            'model' => TestEntry::class,
+        ])->assertFailed();
+    }
+
+    public function test_flush_command_with_missing_models_directory_succeeds(): void
+    {
+        $originalAppPath = $this->app->path();
+        $tmpAppPath = sys_get_temp_dir().'/flowfield_empty_app_'.uniqid();
+        mkdir($tmpAppPath, 0777, true);
+
+        try {
+            $this->app->useAppPath($tmpAppPath);
+
+            $this->artisan('flowfield:flush')
+                ->expectsOutput('No models with HasFlowFields trait found.')
+                ->assertSuccessful();
+        } finally {
+            $this->app->useAppPath($originalAppPath);
+            rmdir($tmpAppPath);
+        }
+    }
+
+    public function test_flush_command_discovers_and_flushes_app_models(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Discovered']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $customer->id, 'amount' => 75, 'type' => 'invoice',
+        ]));
+        $customer->calcFlowFields('balance');
+
+        $originalAppPath = $this->app->path();
+        $tmpAppPath = sys_get_temp_dir().'/flowfield_discover_flush_'.uniqid();
+        $modelsDir = $tmpAppPath.'/Models';
+        mkdir($modelsDir, 0777, true);
+
+        $className = 'DiscoveredFlushCustomer'.uniqid();
+        $missingFile = $modelsDir.'/MissingClassFile.php';
+        $modelFile = $modelsDir."/{$className}.php";
+
+        file_put_contents($missingFile, "<?php\n");
+        file_put_contents(
+            $modelFile,
+            "<?php\nnamespace App\\Models;\nclass {$className} extends \\".TestCustomer::class." {}\n"
+        );
+        require_once $modelFile;
+
+        try {
+            $this->app->useAppPath($tmpAppPath);
+
+            $this->artisan('flowfield:flush')
+                ->expectsOutput('All FlowField caches flushed.')
+                ->assertSuccessful();
+
+            $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        } finally {
+            $this->app->useAppPath($originalAppPath);
+            @unlink($missingFile);
+            @unlink($modelFile);
+            @rmdir($modelsDir);
+            @rmdir($tmpAppPath);
+        }
     }
 }

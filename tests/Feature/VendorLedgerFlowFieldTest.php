@@ -232,8 +232,8 @@ class VendorLedgerFlowFieldTest extends TestCase
         $this->supplier->calcFlowFields('outstanding_amount');
         $otherSupplier->calcFlowFields('outstanding_amount');
 
-        $cacheKey1 = "flowfield:test_vendors:{$this->supplier->id}:outstanding_amount";
-        $cacheKey2 = "flowfield:test_vendors:{$otherSupplier->id}:outstanding_amount";
+        $cacheKey1 = "flowfield:testing:test_vendors:{$this->supplier->id}:outstanding_amount";
+        $cacheKey2 = "flowfield:testing:test_vendors:{$otherSupplier->id}:outstanding_amount";
 
         $this->assertNotNull(Cache::store('array')->get($cacheKey1));
         $this->assertNotNull(Cache::store('array')->get($cacheKey2));
@@ -264,7 +264,7 @@ class VendorLedgerFlowFieldTest extends TestCase
         ]));
 
         $this->supplier->calcFlowFields('outstanding_amount');
-        $cacheKey = "flowfield:test_vendors:{$this->supplier->id}:outstanding_amount";
+        $cacheKey = "flowfield:testing:test_vendors:{$this->supplier->id}:outstanding_amount";
         $cachedBefore = Cache::store('array')->get($cacheKey);
 
         // Touch timestamps only — no relevant column changed

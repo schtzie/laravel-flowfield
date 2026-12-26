@@ -2,8 +2,11 @@
 
 namespace Schtzie\FlowField\Tests\Feature;
 
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 use Schtzie\FlowField\Tests\Fixtures\TestComment;
 use Schtzie\FlowField\Tests\Fixtures\TestPost;
 use Schtzie\FlowField\Tests\Fixtures\TestVideo;
@@ -131,7 +134,7 @@ class MorphFlowFieldTest extends TestCase
     {
         // Prime the post's cache
         $this->post->calcFlowFields('comment_count');
-        $cacheKey = "flowfield:test_posts:{$this->post->id}:comment_count";
+        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         // Create a comment via normal events — triggers morphFlowFieldTargets
@@ -160,7 +163,7 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->assertEquals(10, (float) $this->post->total_comment_length);
-        $cacheKey = "flowfield:test_posts:{$this->post->id}:total_comment_length";
+        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:total_comment_length";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $comment->update(['length' => 50]);
@@ -179,7 +182,7 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->assertEquals(1, $this->post->comment_count);
-        $cacheKey = "flowfield:test_posts:{$this->post->id}:comment_count";
+        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $comment->delete();
@@ -198,7 +201,7 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->post->calcFlowFields('total_comment_length');
-        $cacheKey = "flowfield:test_posts:{$this->post->id}:total_comment_length";
+        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:total_comment_length";
         $valueBefore = Cache::store('array')->get($cacheKey);
 
         // Updating 'body' is not relevant to total_comment_length (which uses 'length' column)
@@ -227,8 +230,8 @@ class MorphFlowFieldTest extends TestCase
         $this->post->calcFlowFields('comment_count');
         $post2->calcFlowFields('comment_count');
 
-        $key1 = "flowfield:test_posts:{$this->post->id}:comment_count";
-        $key2 = "flowfield:test_posts:{$post2->id}:comment_count";
+        $key1 = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
+        $key2 = "flowfield:testing:test_posts:{$post2->id}:comment_count";
 
         $this->assertNotNull(Cache::store('array')->get($key1));
         $this->assertNotNull(Cache::store('array')->get($key2));
@@ -261,8 +264,8 @@ class MorphFlowFieldTest extends TestCase
         $this->post->calcFlowFields('comment_count');
         $this->video->calcFlowFields('comment_count');
 
-        $postKey = "flowfield:test_posts:{$this->post->id}:comment_count";
-        $videoKey = "flowfield:test_videos:{$this->video->id}:comment_count";
+        $postKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
+        $videoKey = "flowfield:testing:test_videos:{$this->video->id}:comment_count";
 
         $this->assertNotNull(Cache::store('array')->get($postKey));
         $this->assertNotNull(Cache::store('array')->get($videoKey));
@@ -345,5 +348,67 @@ class MorphFlowFieldTest extends TestCase
         }
 
         $this->assertEquals(0, $queryCount, 'After withFlowFields warm, reads must hit cache');
+    }
+
+    public function test_morph_only_model_without_flow_field_targets_invalidates_parent(): void
+    {
+        $this->post->calcFlowFields('comment_count');
+        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
+        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+
+        $morphOnlyComment = new class extends Model
+        {
+            use InvalidatesFlowFields;
+
+            protected $table = 'test_comments';
+
+            protected $guarded = [];
+
+            protected array $morphFlowFieldTargets = ['commentable'];
+        };
+
+        $morphOnlyComment::create([
+            'commentable_type' => TestPost::class,
+            'commentable_id' => $this->post->id,
+            'body' => 'Morph only',
+            'length' => 10,
+        ]);
+
+        $this->assertNull(Cache::store('array')->get($cacheKey));
+    }
+
+    public function test_custom_morph_map_alias_resolves_and_invalidates_parent(): void
+    {
+        $originalMap = Relation::morphMap();
+        Relation::morphMap(['custom_post' => TestPost::class]);
+
+        try {
+            $this->post->calcFlowFields('comment_count');
+            $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
+            $this->assertNotNull(Cache::store('array')->get($cacheKey));
+
+            TestComment::create([
+                'commentable_type' => 'custom_post',
+                'commentable_id' => $this->post->id,
+                'body' => 'Mapped',
+                'length' => 6,
+            ]);
+
+            $this->assertNull(Cache::store('array')->get($cacheKey));
+        } finally {
+            Relation::morphMap($originalMap, merge: false);
+        }
+    }
+
+    public function test_invalid_morph_type_is_ignored_safely(): void
+    {
+        $comment = TestComment::create([
+            'commentable_type' => 'Not\\A\\RealModel',
+            'commentable_id' => 999,
+            'body' => 'Ignored',
+            'length' => 7,
+        ]);
+
+        $this->assertNotNull($comment->id);
     }
 }

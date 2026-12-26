@@ -3,8 +3,11 @@
 namespace Schtzie\FlowField\Concerns;
 
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use ReflectionClass;
 use ReflectionMethod;
 use Schtzie\FlowField\Attributes\FlowField;
@@ -15,6 +18,12 @@ use Schtzie\FlowField\Support\FlowFieldDefinition;
 trait HasFlowFields
 {
     protected static array $flowFieldRegistry = [];
+
+    /** @var array<class-string, array<int, string>> */
+    protected static array $pendingWithFlowFields = [];
+
+    /** @var array<class-string, bool> */
+    protected static array $retrievedFallbackRegistered = [];
 
     public static function bootHasFlowFields(): void
     {
@@ -36,11 +45,7 @@ trait HasFlowFields
     {
         $definitions = static::getFlowFieldDefinitions();
 
-        if (empty($fields)) {
-            $fields = array_keys($definitions);
-        }
-
-        foreach ($fields as $field) {
+        foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field])) {
                 $definition = $definitions[$field];
                 $value = FlowFieldCalculator::calculate($this, $definition);
@@ -55,13 +60,14 @@ trait HasFlowFields
     {
         $definitions = static::getFlowFieldDefinitions();
 
-        if (empty($fields)) {
-            $fields = array_keys($definitions);
-        }
-
-        foreach ($fields as $field) {
+        foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field])) {
-                FlowFieldCache::invalidate(static::class, $this->getKey(), $definitions[$field]->getCacheKeyName());
+                FlowFieldCache::invalidate(
+                    static::class,
+                    $this->getKey(),
+                    $definitions[$field]->getCacheKeyName(),
+                    $this->getConnectionName() ?? config('database.default', 'default'),
+                );
             }
         }
 
@@ -82,14 +88,9 @@ trait HasFlowFields
     public function getFlowFieldValues(string ...$fields): array
     {
         $definitions = static::getFlowFieldDefinitions();
-
-        if (empty($fields)) {
-            $fields = array_keys($definitions);
-        }
-
         $values = [];
 
-        foreach ($fields as $field) {
+        foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field])) {
                 $values[$field] = $this->getAttribute($field);
             }
@@ -120,10 +121,26 @@ trait HasFlowFields
             return $query;
         }
 
-        $modelClass = get_class($query->getModel());
-        $modelClass::retrieved(function ($model) use ($fields) {
-            $model->calcFlowFields(...$fields);
-        });
+        // Laravel 10 lacks Builder::afterQuery(); register one listener per model
+        // class instead of stacking a new permanent listener on every call.
+        $modelClass = $query->getModel()::class;
+        static::$pendingWithFlowFields[$modelClass] = $fields;
+
+        if (! isset(static::$retrievedFallbackRegistered[$modelClass])) {
+            static::$retrievedFallbackRegistered[$modelClass] = true;
+
+            $modelClass::retrieved(function ($model) use ($modelClass) {
+                if ($model::class !== $modelClass) {
+                    return;
+                }
+
+                $pending = static::$pendingWithFlowFields[$modelClass] ?? null;
+
+                if ($pending !== null) {
+                    $model->calcFlowFields(...$pending);
+                }
+            });
+        }
 
         return $query;
     }
@@ -138,21 +155,39 @@ trait HasFlowFields
 
         $definition = $definitions[$field];
         $parent = new static;
-        $relation = $parent->{$definition->relation}();
+        $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
+
+        if (! $relation instanceof HasOneOrMany) {
+            throw new InvalidArgumentException(
+                "FlowField 'orderByFlowField' requires a HasOneOrMany relation. Got: ".$relation::class.'.'
+            );
+        }
+
         $related = $relation->getRelated();
+        $relatedTable = $related->getTable();
+        $parentTable = $parent->getTable();
         $foreignKey = $relation->getForeignKeyName();
         $localKey = $relation->getLocalKeyName();
+        $subQuery = $relation->getQuery();
 
-        $subQuery = $related->newQuery()
-            ->selectRaw($this->buildAggregateExpression($definition))
-            ->whereColumn("{$related->getTable()}.{$foreignKey}", "{$parent->getTable()}.{$localKey}");
+        if ($relatedTable === $parentTable) {
+            $alias = 'ff_'.$relatedTable;
+            $subQuery->from("{$relatedTable} as {$alias}");
+            $subQuery->whereColumn("{$alias}.{$foreignKey}", "{$parentTable}.{$localKey}");
+            $morphPrefix = "{$alias}.";
+        } else {
+            $subQuery->whereColumn("{$relatedTable}.{$foreignKey}", "{$parentTable}.{$localKey}");
+            $morphPrefix = '';
+        }
+
+        $subQuery->selectRaw($this->buildAggregateExpression($definition, $subQuery));
 
         // For polymorphic relations (morphMany / morphOne), the correlated subquery
         // must also constrain on the morph-type column. Without this, the aggregate
         // spans ALL morph parent types — e.g. Post comments and Video comments would
         // be mixed together when ordering posts by comment_count.
         if ($relation instanceof MorphOneOrMany) {
-            $subQuery->where($relation->getMorphType(), $relation->getMorphClass());
+            $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
         }
 
         $definition->applyWhere($subQuery);
@@ -160,25 +195,43 @@ trait HasFlowFields
         return $query->orderBy($subQuery, $direction);
     }
 
-    protected function buildAggregateExpression(FlowFieldDefinition $definition): string
+    protected function buildAggregateExpression(FlowFieldDefinition $definition, Builder $subQuery): string
     {
+        if (! preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $definition->column)) {
+            throw new InvalidArgumentException("Invalid FlowField column identifier: {$definition->column}");
+        }
+
+        $column = $definition->column === '*'
+            ? '*'
+            : $subQuery->getQuery()->getGrammar()->wrap($definition->column);
+
         return match ($definition->method) {
-            'sum' => "COALESCE(SUM({$definition->column}), 0)",
+            'sum' => "COALESCE(SUM({$column}), 0)",
             'count' => $definition->distinct
-                            ? "COUNT(DISTINCT {$definition->column})"
-                            : "COUNT({$definition->column})",
-            'avg' => "AVG({$definition->column})",
-            'min' => "MIN({$definition->column})",
-            'max' => "MAX({$definition->column})",
+                ? "COUNT(DISTINCT {$column})"
+                : "COUNT({$column})",
+            'avg' => "AVG({$column})",
+            'min' => "MIN({$column})",
+            'max' => "MAX({$column})",
             'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
             // Lookup ordering via correlated subquery is not supported.
             // Use a standard orderBy() on the resolved value instead.
-            'lookup' => throw new \InvalidArgumentException(
+            'lookup' => throw new InvalidArgumentException(
                 "FlowField 'lookup' does not support orderByFlowField. "
                 ."Order by the related model's column directly."
             ),
-            default => throw new \InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
+            default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
         };
+    }
+
+    /**
+     * @param  array<string, FlowFieldDefinition>  $definitions
+     * @param  array<int, string>  $fields
+     * @return array<int, string>
+     */
+    private function resolveFieldList(array $definitions, array $fields): array
+    {
+        return empty($fields) ? array_keys($definitions) : $fields;
     }
 
     protected static function resolveFlowFieldDefinitions(): void
@@ -192,9 +245,9 @@ trait HasFlowFields
         $reflection = new ReflectionClass(static::class);
 
         foreach ($reflection->getMethods(ReflectionMethod::IS_PROTECTED | ReflectionMethod::IS_PUBLIC) as $method) {
-            $attributes = $method->getAttributes(FlowField::class);
+            $attribute = $method->getAttributes(FlowField::class)[0] ?? null;
 
-            foreach ($attributes as $attribute) {
+            if ($attribute !== null) {
                 $snakeName = Str::snake($method->getName());
 
                 static::$flowFieldRegistry[static::class][$snakeName] = FlowFieldDefinition::fromAttribute(

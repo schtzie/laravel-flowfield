@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use InvalidArgumentException;
 use Schtzie\FlowField\Attributes\FlowField;
 
 class FlowFieldDefinition
@@ -65,25 +66,19 @@ class FlowFieldDefinition
     {
         foreach ($this->where as $column => $value) {
             if ($value === null) {
-                // Explicit null → IS NULL
                 $query->whereNull($column);
-            } elseif (is_array($value) && isset($value[0]) && in_array($value[0], self::OPERATORS, true)) {
-                // Operator syntax — first element is a recognized operator
-                $operator = $value[0];
 
-                if ($operator === 'between') {
-                    $query->whereBetween($column, [$value[1], $value[2]]);
-                } elseif ($operator === 'not_null') {
-                    $query->whereNotNull($column);
-                } else {
-                    $query->where($column, $operator, $value[1]);
-                }
-            } elseif (is_array($value)) {
-                // Plain array → whereIn
-                $query->whereIn($column, $value);
-            } else {
-                // Scalar → equality
+                continue;
+            }
+
+            if (! is_array($value)) {
                 $query->where($column, $value);
+
+                continue;
+            }
+
+            if (! $this->applyOperatorClause($query, $column, $value)) {
+                $query->whereIn($column, $value);
             }
         }
 
@@ -92,16 +87,52 @@ class FlowFieldDefinition
 
     public function getRelevantColumns(): array
     {
-        $columns = [];
+        $columns = $this->column !== '*' ? [$this->column] : [];
 
-        if ($this->column !== '*') {
-            $columns[] = $this->column;
+        if ($this->ofMany === 'latest' || $this->ofMany === 'oldest') {
+            $columns[] = 'created_at';
+        } elseif (is_array($this->ofMany) && isset($this->ofMany[0]) && is_string($this->ofMany[0])) {
+            $columns[] = $this->ofMany[0];
         }
 
-        foreach ($this->where as $col => $value) {
-            $columns[] = $col;
+        return array_values(array_unique(array_merge($columns, array_keys($this->where))));
+    }
+
+    protected function applyOperatorClause(Builder|Relation $query, string $column, array $value): bool
+    {
+        if (! isset($value[0]) || ! is_string($value[0]) || ! array_is_list($value)) {
+            return false;
         }
 
-        return $columns;
+        $operator = strtolower($value[0]);
+        $isExact = in_array($value[0], self::OPERATORS, true);
+
+        if (! $isExact && ! in_array($operator, self::OPERATORS, true)) {
+            return false;
+        }
+
+        $expectedArity = match ($operator) {
+            'between' => 3,
+            'not_null' => 1,
+            default => 2,
+        };
+
+        if (count($value) !== $expectedArity) {
+            if ($isExact) {
+                throw new InvalidArgumentException(
+                    "FlowField '{$value[0]}' operator for column '{$column}' requires exactly {$expectedArity} elements."
+                );
+            }
+
+            return false;
+        }
+
+        match ($operator) {
+            'between' => $query->whereBetween($column, [$value[1], $value[2]]),
+            'not_null' => $query->whereNotNull($column),
+            default => $query->where($column, $operator, $value[1]),
+        };
+
+        return true;
     }
 }
