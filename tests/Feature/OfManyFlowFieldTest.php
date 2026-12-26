@@ -7,9 +7,11 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
+use Schtzie\FlowField\Tests\Fixtures\TestComment;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\Fixtures\TestPost;
+use Schtzie\FlowField\Tests\Fixtures\TestVideo;
 use Schtzie\FlowField\Tests\TestCase;
 
 /**
@@ -350,23 +352,42 @@ class OfManyFlowFieldTest extends TestCase
         $this->assertEquals(125, (float) FlowFieldCalculator::calculate($model, $definition));
     }
 
-    public function test_of_many_with_morph_relation_throws_invalid_argument_exception(): void
+    public function test_of_many_with_morph_relation_selects_matching_record(): void
     {
-        $post = TestPost::create(['title' => 'Morph']);
+        $post = TestPost::create(['title' => 'Morph Post']);
+        $video = TestVideo::create(['title' => 'Morph Video']);
 
-        $definition = new FlowFieldDefinition(
-            name: 'latest_comment',
-            method: 'lookup',
-            relation: 'comments',
-            column: 'body',
-            where: [],
-            ttl: 0,
-            cacheKey: null,
-            ofMany: 'latest',
-        );
+        TestComment::withoutEvents(function () use ($post, $video): void {
+            TestComment::create([
+                'commentable_type' => $post::class,
+                'commentable_id' => $post->id,
+                'body' => 'First post comment',
+                'length' => 10,
+            ]);
+            TestComment::create([
+                'commentable_type' => $post::class,
+                'commentable_id' => $post->id,
+                'body' => 'Longest post comment',
+                'length' => 50,
+            ]);
+            TestComment::create([
+                'commentable_type' => $video::class,
+                'commentable_id' => $video->id,
+                'body' => 'Video comment should be isolated',
+                'length' => 999,
+            ]);
+        });
 
-        $this->expectException(InvalidArgumentException::class);
-        FlowFieldCalculator::calculate($post, $definition);
+        $latest = new FlowFieldDefinition('latest_comment', 'lookup', 'comments', 'body', [], 0, null, false, 'latest');
+        $oldest = new FlowFieldDefinition('oldest_comment', 'lookup', 'comments', 'body', [], 0, null, false, 'oldest');
+        $max = new FlowFieldDefinition('longest_comment', 'lookup', 'comments', 'body', [], 0, null, false, ['length', 'max']);
+
+        $this->assertSame('Longest post comment', FlowFieldCalculator::calculate($post, $latest));
+        $this->assertSame('First post comment', FlowFieldCalculator::calculate($post, $oldest));
+        $this->assertSame('Longest post comment', FlowFieldCalculator::calculate($post, $max));
+
+        $filtered = new FlowFieldDefinition('short_latest', 'lookup', 'comments', 'body', ['length' => ['<', 20]], 0, null, false, 'latest');
+        $this->assertSame('First post comment', FlowFieldCalculator::calculate($post, $filtered));
     }
 
     public function test_of_many_with_invalid_tuple_throws_invalid_argument_exception(): void

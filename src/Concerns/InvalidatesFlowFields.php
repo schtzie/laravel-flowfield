@@ -2,8 +2,10 @@
 
 namespace Schtzie\FlowField\Concerns;
 
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
 /**
@@ -121,7 +123,8 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Schedule cache invalidation (and optional auto_warm) after the current DB transaction commits.
+     * Schedule cache invalidation (and optional auto_warm and multi-hop propagation)
+     * after the current DB transaction commits, or queue it inside FlowFieldBatch::defer().
      *
      * @param  class-string<Model>  $targetClass
      * @param  int|string  $parentId
@@ -129,22 +132,204 @@ trait InvalidatesFlowFields
      */
     protected function invalidateAndMaybeWarm(string $targetClass, int|string $parentId): void
     {
-        if (! FlowFieldCache::usesFlowFields($targetClass)) {
+        $hasFlowFields = FlowFieldCache::usesFlowFields($targetClass);
+        $canPropagate = static::usesInvalidatesFlowFields($targetClass);
+
+        if (! $hasFlowFields && ! $canPropagate) {
+            return;
+        }
+
+        $connectionName = $this->getConnectionName();
+        $connection = $this->getConnection();
+        $visited = [];
+
+        if ($this->getKey() !== null) {
+            $visited[static::visitedKey(static::class, $this->getKey(), $connectionName)] = true;
+        }
+
+        if (FlowFieldBatch::isActive()) {
+            FlowFieldBatch::record($targetClass, $parentId, $connectionName, $connection);
+
+            if ($canPropagate) {
+                $this->propagateToAncestors($targetClass, $parentId, $connectionName, $connection, $visited, 1);
+            }
+
             return;
         }
 
         // Defer invalidation/warm until commit so rolled-back writes never cache phantom values.
-        $this->getConnection()->afterCommit(function () use ($targetClass, $parentId): void {
-            FlowFieldCache::invalidateAll($targetClass, $parentId);
-
-            if (config('flowfield.auto_warm', false)) {
-                $parent = $targetClass::find($parentId);
-
-                if ($parent) {
-                    FlowFieldCache::warm($parent);
-                }
-            }
+        $connection->afterCommit(function () use ($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited): void {
+            static::executeInvalidationChain($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited, 0);
         });
+    }
+
+    /**
+     * Invalidate a single target and recursively follow its declared parent targets
+     * up to flowfield.max_invalidation_depth while preventing cycles.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @param  int|string  $parentId
+     * @param  ?string  $connectionName
+     * @param  bool  $hasFlowFields
+     * @param  bool  $canPropagate
+     * @param  array<string, bool>  $visited
+     * @param  int  $depth
+     * @return void
+     */
+    protected static function executeInvalidationChain(
+        string $targetClass,
+        int|string $parentId,
+        ?string $connectionName,
+        bool $hasFlowFields,
+        bool $canPropagate,
+        array &$visited,
+        int $depth,
+    ): void {
+        $visitKey = static::visitedKey($targetClass, $parentId, $connectionName);
+
+        if (isset($visited[$visitKey])) {
+            return;
+        }
+
+        $visited[$visitKey] = true;
+
+        if ($hasFlowFields) {
+            FlowFieldCache::invalidateAll($targetClass, $parentId, $connectionName);
+        }
+
+        $autoWarm = $hasFlowFields && (bool) config('flowfield.auto_warm', false);
+        $maxDepth = max(0, (int) config('flowfield.max_invalidation_depth', 5));
+        $shouldLoadParent = $autoWarm || ($canPropagate && $depth < $maxDepth);
+
+        if (! $shouldLoadParent) {
+            return;
+        }
+
+        $parent = $targetClass::find($parentId);
+
+        if (! $parent) {
+            return;
+        }
+
+        if ($autoWarm) {
+            FlowFieldCache::warm($parent);
+        }
+
+        if (! $canPropagate || $depth >= $maxDepth) {
+            return;
+        }
+
+        foreach ($parent->collectDirectParentTargets() as [$nextClass, $nextId]) {
+            static::executeInvalidationChain(
+                $nextClass,
+                $nextId,
+                $parent->getConnectionName() ?? $connectionName,
+                FlowFieldCache::usesFlowFields($nextClass),
+                static::usesInvalidatesFlowFields($nextClass),
+                $visited,
+                $depth + 1,
+            );
+        }
+    }
+
+    /**
+     * Queue ancestor target invalidations inside an active FlowFieldBatch::defer() scope.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @param  int|string  $parentId
+     * @param  ?string  $connectionName
+     * @param  ConnectionInterface  $connection
+     * @param  array<string, bool>  $visited
+     * @param  int  $depth
+     * @return void
+     */
+    protected function propagateToAncestors(
+        string $targetClass,
+        int|string $parentId,
+        ?string $connectionName,
+        ConnectionInterface $connection,
+        array &$visited,
+        int $depth,
+    ): void {
+        $maxDepth = max(0, (int) config('flowfield.max_invalidation_depth', 5));
+
+        if ($depth > $maxDepth) {
+            return;
+        }
+
+        $visitKey = static::visitedKey($targetClass, $parentId, $connectionName);
+
+        if (isset($visited[$visitKey])) {
+            return;
+        }
+
+        $visited[$visitKey] = true;
+        $parent = $targetClass::find($parentId);
+
+        if (! $parent || ! static::usesInvalidatesFlowFields($parent)) {
+            return;
+        }
+
+        foreach ($parent->collectDirectParentTargets() as [$nextClass, $nextId]) {
+            $nextConnection = $parent->getConnectionName() ?? $connectionName;
+            FlowFieldBatch::record($nextClass, $nextId, $nextConnection, $connection);
+
+            if (static::usesInvalidatesFlowFields($nextClass)) {
+                $this->propagateToAncestors($nextClass, $nextId, $nextConnection, $connection, $visited, $depth + 1);
+            }
+        }
+    }
+
+    /**
+     * Collect all direct regular and polymorphic (targetClass, targetId) parent pairs declared on this model.
+     *
+     * @return array<int, array{0: class-string<Model>, 1: int|string}>
+     */
+    public function collectDirectParentTargets(): array
+    {
+        $targets = [];
+
+        foreach ($this->flowFieldTargets ?? [] as $targetClass => $foreignKey) {
+            $parentId = $this->getAttribute($foreignKey);
+
+            if ($parentId !== null && (FlowFieldCache::usesFlowFields($targetClass) || static::usesInvalidatesFlowFields($targetClass))) {
+                $targets[] = [$targetClass, $parentId];
+            }
+        }
+
+        foreach ($this->resolveMorphTargets() as $pair) {
+            $targets[] = $pair;
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Check whether a model instance or class string is a concrete Eloquent Model using InvalidatesFlowFields.
+     *
+     * @param  Model|string  $model
+     * @return bool
+     */
+    protected static function usesInvalidatesFlowFields(Model|string $model): bool
+    {
+        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
+            return false;
+        }
+
+        return in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+    }
+
+    /**
+     * Build the deduplication key used by multi-hop cycle protection.
+     *
+     * @param  string  $class
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @return string
+     */
+    protected static function visitedKey(string $class, int|string $id, ?string $connection): string
+    {
+        return $class.':'.($connection ?? '').':'.$id;
     }
 
     /**

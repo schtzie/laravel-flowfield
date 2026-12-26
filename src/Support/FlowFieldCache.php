@@ -6,9 +6,11 @@ use Illuminate\Cache\TaggableStore;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
+use Throwable;
 
 /**
  * Manages cache reads, writes, tag resolution, connection-scoped key generation,
@@ -21,6 +23,9 @@ class FlowFieldCache
 
     /** @var array<string, bool> */
     protected static array $usesTagsCache = [];
+
+    /** @var array<string, mixed> */
+    protected static array $l1Cache = [];
 
     private const CACHE_MISS = '__flowfield_miss__';
 
@@ -40,7 +45,8 @@ class FlowFieldCache
     }
 
     /**
-     * Clear memoized model metadata and tag-support flags (useful for Octane or runtime config switches).
+     * Clear memoized model metadata, tag-support flags, and the L1 in-request cache
+     * (useful for Octane request boundaries or runtime config switches).
      *
      * @return void
      */
@@ -48,10 +54,14 @@ class FlowFieldCache
     {
         static::$modelMetaCache = [];
         static::$usesTagsCache = [];
+        static::$l1Cache = [];
     }
 
     /**
      * Read a cached FlowField value for a model without triggering recalculation.
+     *
+     * Checks the L1 in-request cache before the configured cache store.
+     * When flowfield.fail_open is enabled, cache errors are logged and null is returned.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -61,11 +71,29 @@ class FlowFieldCache
     {
         $key = static::buildKey($model, $field);
 
-        return static::taggedStore($model)->get($key);
+        if (static::usesL1Cache() && array_key_exists($key, static::$l1Cache)) {
+            return static::$l1Cache[$key];
+        }
+
+        try {
+            $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+
+            if ($value === static::CACHE_MISS) {
+                return null;
+            }
+
+            static::setL1($key, $value);
+
+            return $value;
+        } catch (Throwable $e) {
+            return static::handleCacheFailure('get', $e, $key, null);
+        }
     }
 
     /**
      * Store a FlowField value using the given TTL or config default; skips writes when TTL is 0.
+     *
+     * When flowfield.fail_open is enabled, cache write errors are logged and suppressed.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -81,12 +109,20 @@ class FlowFieldCache
 
         $key = static::buildKey($model, $field);
         $ttl = $ttl ?? config('flowfield.cache.ttl');
-        $store = static::taggedStore($model);
 
-        if ($ttl === null) {
-            $store->forever($key, $value);
-        } else {
-            $store->put($key, $value, $ttl);
+        try {
+            $store = static::taggedStore($model);
+
+            if ($ttl === null) {
+                $store->forever($key, $value);
+            } else {
+                $store->put($key, $value, $ttl);
+            }
+
+            static::setL1($key, $value);
+        } catch (Throwable $e) {
+            static::forgetL1Key($key);
+            static::handleCacheFailure('put', $e, $key);
         }
     }
 
@@ -94,6 +130,7 @@ class FlowFieldCache
      * Return a cached FlowField value or compute and store it on miss; bypasses cache when TTL is 0.
      *
      * Uses a sentinel value so cached null, false, and 0 results count as cache hits.
+     * When flowfield.fail_open is enabled, cache read errors log a warning and fall back to live SQL.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -107,9 +144,22 @@ class FlowFieldCache
         }
 
         $key = static::buildKey($model, $field);
-        $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+
+        if (static::usesL1Cache() && array_key_exists($key, static::$l1Cache)) {
+            return static::$l1Cache[$key];
+        }
+
+        try {
+            $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+        } catch (Throwable $e) {
+            static::handleCacheFailure('remember', $e, $key);
+
+            return FlowFieldCalculator::calculate($model, $definition);
+        }
 
         if ($value !== static::CACHE_MISS) {
+            static::setL1($key, $value);
+
             return $value;
         }
 
@@ -122,6 +172,8 @@ class FlowFieldCache
 
     /**
      * Invalidate one FlowField key (respecting tags when enabled) or all fields when $field is null.
+     *
+     * When flowfield.fail_open is enabled, cache driver errors are logged and suppressed.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -137,14 +189,19 @@ class FlowFieldCache
             }
 
             $key = static::buildKeyFromParts($modelClass, $id, $field, $connection);
+            static::forgetL1Key($key);
 
-            if (static::usesTags()) {
-                static::taggedStoreForParts($modelClass, $id, $connection)->forget($key);
+            try {
+                if (static::usesTags()) {
+                    static::taggedStoreForParts($modelClass, $id, $connection)->forget($key);
 
-                return;
+                    return;
+                }
+
+                static::store()->forget($key);
+            } catch (Throwable $e) {
+                static::handleCacheFailure('invalidate', $e, $key);
             }
-
-            static::store()->forget($key);
 
             return;
         }
@@ -154,6 +211,8 @@ class FlowFieldCache
 
     /**
      * Invalidate every cached FlowField belonging to the given model class and record ID.
+     *
+     * When flowfield.fail_open is enabled, cache driver errors are logged and suppressed.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -166,9 +225,15 @@ class FlowFieldCache
             return;
         }
 
+        $tag = static::buildTag($modelClass, $id, $connection);
+        static::forgetL1Prefix($tag.':');
+
         if (static::usesTags()) {
-            $tag = static::buildTag($modelClass, $id, $connection);
-            Cache::store(static::storeName())->tags([$tag])->flush();
+            try {
+                Cache::store(static::storeName())->tags([$tag])->flush();
+            } catch (Throwable $e) {
+                static::handleCacheFailure('invalidateAll', $e, $tag);
+            }
 
             return;
         }
@@ -177,7 +242,46 @@ class FlowFieldCache
 
         foreach ($definitions as $definition) {
             $key = static::buildKeyFromParts($modelClass, $id, $definition->getCacheKeyName(), $connection);
-            static::store()->forget($key);
+
+            try {
+                static::store()->forget($key);
+            } catch (Throwable $e) {
+                static::handleCacheFailure('invalidateAll', $e, $key);
+            }
+        }
+    }
+
+    /**
+     * Invalidate every cached FlowField for multiple deduplicated record IDs of a model class.
+     *
+     * Intended for manual invalidation after mass updates, deletes, or raw SQL operations.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  iterable<int|string>  $ids
+     * @param  ?string  $connection
+     * @return void
+     */
+    public static function invalidateMany(string $modelClass, iterable $ids, ?string $connection = null): void
+    {
+        if (! static::usesFlowFields($modelClass)) {
+            return;
+        }
+
+        $seen = [];
+
+        foreach ($ids as $id) {
+            if ($id === null) {
+                continue;
+            }
+
+            $dedupeKey = (string) $id;
+
+            if (isset($seen[$dedupeKey])) {
+                continue;
+            }
+
+            $seen[$dedupeKey] = true;
+            static::invalidateAll($modelClass, $id, $connection);
         }
     }
 
@@ -218,16 +322,21 @@ class FlowFieldCache
      */
     public static function flush(): void
     {
-        if (static::usesTags()) {
-            Cache::store(static::storeName())->tags([static::rootTag()])->flush();
-
-            return;
+        if (! static::usesTags()) {
+            throw new LogicException(
+                'FlowFieldCache::flush() requires a tag-capable cache store with tag_based enabled. '
+                .'Use flowfield:flush to invalidate model records individually on untagged stores.'
+            );
         }
 
-        throw new LogicException(
-            'FlowFieldCache::flush() requires a tag-capable cache store with tag_based enabled. '
-            .'Use flowfield:flush to invalidate model records individually on untagged stores.'
-        );
+        $tag = static::rootTag();
+        static::$l1Cache = [];
+
+        try {
+            Cache::store(static::storeName())->tags([$tag])->flush();
+        } catch (Throwable $e) {
+            static::handleCacheFailure('flush', $e, $tag);
+        }
     }
 
     /**
@@ -461,6 +570,93 @@ class FlowFieldCache
                 : $driver instanceof TaggableStore;
         } catch (\Exception) {
             return static::$usesTagsCache[$cacheKey] = false;
+        }
+    }
+
+    /**
+     * Handle a cache driver failure by rethrowing when fail_open is false,
+     * or logging a warning and returning the fallback value when fail_open is true.
+     *
+     * @param  string  $operation
+     * @param  Throwable  $exception
+     * @param  string  $key
+     * @param  mixed  $fallback
+     * @return mixed
+     */
+    protected static function handleCacheFailure(string $operation, Throwable $exception, string $key, mixed $fallback = null): mixed
+    {
+        if (! config('flowfield.fail_open', false)) {
+            throw $exception;
+        }
+
+        Log::warning("FlowField cache {$operation} failed; falling back (fail_open enabled).", [
+            'key' => $key,
+            'store' => static::storeName(),
+            'exception' => $exception->getMessage(),
+        ]);
+
+        return $fallback;
+    }
+
+    /**
+     * Indicate whether the L1 in-request memory cache is enabled.
+     *
+     * @return bool
+     */
+    protected static function usesL1Cache(): bool
+    {
+        return (bool) config('flowfield.l1_cache', true);
+    }
+
+    /**
+     * Store a value in the bounded L1 cache, evicting the oldest entry in O(1) when full.
+     *
+     * @param  string  $key
+     * @param  mixed  $value
+     * @return void
+     */
+    protected static function setL1(string $key, mixed $value): void
+    {
+        if (! static::usesL1Cache()) {
+            return;
+        }
+
+        $maxEntries = max(1, (int) config('flowfield.l1_max_entries', 500));
+
+        if (! array_key_exists($key, static::$l1Cache) && count(static::$l1Cache) >= $maxEntries) {
+            $oldestKey = array_key_first(static::$l1Cache);
+
+            if ($oldestKey !== null) {
+                unset(static::$l1Cache[$oldestKey]);
+            }
+        }
+
+        static::$l1Cache[$key] = $value;
+    }
+
+    /**
+     * Remove a single key from the L1 cache.
+     *
+     * @param  string  $key
+     * @return void
+     */
+    protected static function forgetL1Key(string $key): void
+    {
+        unset(static::$l1Cache[$key]);
+    }
+
+    /**
+     * Remove all L1 cache entries sharing the given entity tag prefix.
+     *
+     * @param  string  $prefix
+     * @return void
+     */
+    protected static function forgetL1Prefix(string $prefix): void
+    {
+        foreach (array_keys(static::$l1Cache) as $cachedKey) {
+            if (str_starts_with($cachedKey, $prefix)) {
+                unset(static::$l1Cache[$cachedKey]);
+            }
         }
     }
 }

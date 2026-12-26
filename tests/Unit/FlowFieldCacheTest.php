@@ -230,4 +230,59 @@ class FlowFieldCacheTest extends TestCase
         $method = new \ReflectionMethod(FlowFieldCache::class, 'usesTags');
         $this->assertFalse($method->invoke(null));
     }
+
+    public function test_l1_cache_serves_repeated_reads_and_evicts_on_invalidate(): void
+    {
+        config(['flowfield.l1_cache' => true]);
+        $customer = TestCustomer::create(['name' => 'L1']);
+
+        FlowFieldCache::put($customer, 'balance', 42);
+        // Remove directly from underlying store to prove L1 serves the read.
+        Cache::store('array')->forget(FlowFieldCache::buildKey($customer, 'balance'));
+
+        $this->assertSame(42, FlowFieldCache::get($customer, 'balance'));
+
+        FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_l1_cache_respects_disabled_flag_and_max_entries_bound(): void
+    {
+        $customer = TestCustomer::create(['name' => 'L1Bound']);
+
+        config(['flowfield.l1_cache' => false]);
+        FlowFieldCache::resetMemoizedState();
+        FlowFieldCache::put($customer, 'balance', 10);
+        Cache::store('array')->forget(FlowFieldCache::buildKey($customer, 'balance'));
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+
+        config(['flowfield.l1_cache' => true, 'flowfield.l1_max_entries' => 2]);
+        FlowFieldCache::resetMemoizedState();
+        FlowFieldCache::put($customer, 'f1', 1);
+        FlowFieldCache::put($customer, 'f2', 2);
+        FlowFieldCache::put($customer, 'f3', 3);
+
+        Cache::store('array')->flush();
+        $this->assertNull(FlowFieldCache::get($customer, 'f1'));
+        $this->assertSame(2, FlowFieldCache::get($customer, 'f2'));
+        $this->assertSame(3, FlowFieldCache::get($customer, 'f3'));
+    }
+
+    public function test_l1_cache_is_cleared_by_invalidate_all_and_reset_memoized_state(): void
+    {
+        config(['flowfield.l1_cache' => true]);
+        $customer = TestCustomer::create(['name' => 'L1Reset']);
+
+        FlowFieldCache::put($customer, 'balance', 77);
+        Cache::store('array')->flush();
+        $this->assertSame(77, FlowFieldCache::get($customer, 'balance'));
+
+        FlowFieldCache::invalidateAll(TestCustomer::class, $customer->id);
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+
+        FlowFieldCache::put($customer, 'balance', 88);
+        Cache::store('array')->flush();
+        FlowFieldCache::resetMemoizedState();
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
 }

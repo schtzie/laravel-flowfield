@@ -4,7 +4,10 @@ namespace Schtzie\FlowField\Concerns;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
+use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Str;
@@ -204,10 +207,14 @@ trait HasFlowFields
     }
 
     /**
-     * Order query results by a FlowField aggregate using a correlated subquery.
+     * Order query results by a FlowField aggregate or lookup using a correlated subquery.
      *
-     * Preserves base relation constraints, isolates morph types, aliases self-referencing
-     * relations, and leaves the query unchanged when the field name is unknown.
+     * Supports HasOneOrMany (including MorphOneOrMany and self-referencing relations),
+     * BelongsToMany, HasManyThrough, and HasOneThrough. Leaves the query unchanged
+     * when the field name is unknown.
+     *
+     * Note: lookup ordering runs an ORDER BY ... LIMIT 1 subquery per parent row; add
+     * a composite index covering (foreign_key, order_column, primary_key) on large tables.
      *
      * @param  Builder<static>  $query
      * @param  string  $field
@@ -226,39 +233,103 @@ trait HasFlowFields
         $parent = new static;
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
-        if (! $relation instanceof HasOneOrMany) {
+        if ($relation instanceof HasOneOrMany) {
+            $related = $relation->getRelated();
+            $relatedTable = $related->getTable();
+            $parentTable = $parent->getTable();
+            $foreignKey = $relation->getForeignKeyName();
+            $localKey = $relation->getLocalKeyName();
+            $subQuery = $relation->getQuery();
+
+            if ($relatedTable === $parentTable) {
+                $subTable = 'ff_'.$relatedTable;
+                $subQuery->from("{$relatedTable} as {$subTable}");
+                $subQuery->whereColumn("{$subTable}.{$foreignKey}", "{$parentTable}.{$localKey}");
+                $morphPrefix = "{$subTable}.";
+            } else {
+                $subTable = $relatedTable;
+                $subQuery->whereColumn("{$relatedTable}.{$foreignKey}", "{$parentTable}.{$localKey}");
+                $morphPrefix = '';
+            }
+
+            // Constrain morph type so aggregates stay isolated per parent model class.
+            if ($relation instanceof MorphOneOrMany) {
+                $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
+            }
+        } elseif ($relation instanceof BelongsToMany || $relation instanceof HasManyThrough || $relation instanceof HasOneThrough) {
+            $subQuery = $relation->getRelationExistenceQuery($relation->getRelated()->newQuery(), $query);
+            $subQuery->getQuery()->columns = null;
+            $from = $subQuery->getQuery()->from;
+            $subTable = is_string($from) && stripos($from, ' as ') !== false
+                ? trim(preg_split('/\s+as\s+/i', $from)[1])
+                : $relation->getRelated()->getTable();
+        } else {
             throw new InvalidArgumentException(
-                "FlowField 'orderByFlowField' requires a HasOneOrMany relation. Got: ".$relation::class.'.'
+                "FlowField 'orderByFlowField' requires a HasOneOrMany, BelongsToMany, HasManyThrough, or HasOneThrough relation. "
+                .'Got: '.$relation::class.'.'
             );
         }
 
-        $related = $relation->getRelated();
-        $relatedTable = $related->getTable();
-        $parentTable = $parent->getTable();
-        $foreignKey = $relation->getForeignKeyName();
-        $localKey = $relation->getLocalKeyName();
-        $subQuery = $relation->getQuery();
-
-        if ($relatedTable === $parentTable) {
-            $alias = 'ff_'.$relatedTable;
-            $subQuery->from("{$relatedTable} as {$alias}");
-            $subQuery->whereColumn("{$alias}.{$foreignKey}", "{$parentTable}.{$localKey}");
-            $morphPrefix = "{$alias}.";
-        } else {
-            $subQuery->whereColumn("{$relatedTable}.{$foreignKey}", "{$parentTable}.{$localKey}");
-            $morphPrefix = '';
-        }
-
-        $subQuery->selectRaw($this->buildAggregateExpression($definition, $subQuery));
-
-        // Constrain morph type so aggregates stay isolated per parent model class.
-        if ($relation instanceof MorphOneOrMany) {
-            $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
-        }
-
+        $this->applyOrderBySubquerySelect($subQuery, $definition, $subTable, $relation->getRelated()->getKeyName());
         $definition->applyWhere($subQuery);
 
         return $query->orderBy($subQuery, $direction);
+    }
+
+    /**
+     * Configure the SELECT (and LIMIT/ORDER BY for lookups) on a correlated orderByFlowField subquery.
+     *
+     * @param  Builder<Model>  $subQuery
+     * @param  FlowFieldDefinition  $definition
+     * @param  string  $subTable
+     * @param  string  $keyName
+     * @return void
+     */
+    protected function applyOrderBySubquerySelect(
+        Builder $subQuery,
+        FlowFieldDefinition $definition,
+        string $subTable,
+        string $keyName,
+    ): void {
+        if ($definition->method === 'lookup') {
+            if ($definition->column === '*') {
+                throw new InvalidArgumentException("FlowField 'lookup' orderByFlowField requires a specific column name.");
+            }
+
+            $this->assertValidColumnIdentifier($definition->column);
+            $qualifiedColumn = str_contains($definition->column, '.')
+                ? $definition->column
+                : "{$subTable}.{$definition->column}";
+
+            $subQuery->select($qualifiedColumn)->limit(1);
+
+            if ($definition->ofMany !== null) {
+                $columns = FlowFieldCalculator::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+
+                foreach ($columns as $orderCol => $agg) {
+                    $this->assertValidColumnIdentifier($orderCol);
+                    $qualifiedOrder = str_contains($orderCol, '.') ? $orderCol : "{$subTable}.{$orderCol}";
+                    $subQuery->orderBy($qualifiedOrder, $agg === 'MAX' ? 'desc' : 'asc');
+                }
+            }
+
+            return;
+        }
+
+        $subQuery->selectRaw($this->buildAggregateExpression($definition, $subQuery, $subTable));
+    }
+
+    /**
+     * Validate a FlowField column identifier to prevent SQL injection in raw expressions.
+     *
+     * @param  string  $column
+     * @return void
+     */
+    protected function assertValidColumnIdentifier(string $column): void
+    {
+        if (! preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $column)) {
+            throw new InvalidArgumentException("Invalid FlowField column identifier: {$column}");
+        }
     }
 
     /**
@@ -267,17 +338,25 @@ trait HasFlowFields
      *
      * @param  FlowFieldDefinition  $definition
      * @param  Builder<Model>  $subQuery
+     * @param  ?string  $tablePrefix
      * @return string
      */
-    protected function buildAggregateExpression(FlowFieldDefinition $definition, Builder $subQuery): string
-    {
-        if (! preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $definition->column)) {
-            throw new InvalidArgumentException("Invalid FlowField column identifier: {$definition->column}");
+    protected function buildAggregateExpression(
+        FlowFieldDefinition $definition,
+        Builder $subQuery,
+        ?string $tablePrefix = null,
+    ): string {
+        $this->assertValidColumnIdentifier($definition->column);
+
+        $rawColumn = $definition->column;
+
+        if ($rawColumn !== '*' && $tablePrefix !== null && ! str_contains($rawColumn, '.')) {
+            $rawColumn = "{$tablePrefix}.{$rawColumn}";
         }
 
-        $column = $definition->column === '*'
+        $column = $rawColumn === '*'
             ? '*'
-            : $subQuery->getQuery()->getGrammar()->wrap($definition->column);
+            : $subQuery->getQuery()->getGrammar()->wrap($rawColumn);
 
         return match ($definition->method) {
             'sum' => "COALESCE(SUM({$column}), 0)",
@@ -288,12 +367,6 @@ trait HasFlowFields
             'min' => "MIN({$column})",
             'max' => "MAX({$column})",
             'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
-            // Lookup ordering via correlated subquery is not supported.
-            // Use a standard orderBy() on the resolved value instead.
-            'lookup' => throw new InvalidArgumentException(
-                "FlowField 'lookup' does not support orderByFlowField. "
-                ."Order by the related model's column directly."
-            ),
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
         };
     }

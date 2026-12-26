@@ -3,9 +3,12 @@
 namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 use ReflectionMethod;
 use Schtzie\FlowField\Attributes\FlowField;
@@ -169,10 +172,169 @@ class HasFlowFieldsTest extends TestCase
         $this->assertEquals(250, (float) $balance);
     }
 
-    public function test_order_by_flow_field_rejects_lookup_method(): void
+    public function test_order_by_flow_field_supports_lookup_and_of_many(): void
     {
+        $customer2 = TestCustomer::create(['name' => 'Zeta Corp']);
+        TestEntry::withoutEvents(function () use ($customer2): void {
+            TestEntry::create(['customer_id' => $this->customer->id, 'amount' => 10, 'type' => 'alpha']);
+            TestEntry::create(['customer_id' => $customer2->id, 'amount' => 999, 'type' => 'omega']);
+        });
+
+        $asc = TestCustomer::orderByFlowField('latest_entry_type', 'asc')->pluck('name')->toArray();
+        $desc = TestCustomer::orderByFlowField('latest_entry_type', 'desc')->pluck('name')->toArray();
+
+        $this->assertSame(['Acme Corp', 'Zeta Corp'], $asc);
+        $this->assertSame(['Zeta Corp', 'Acme Corp'], $desc);
+    }
+
+    public function test_order_by_flow_field_rejects_lookup_with_wildcard_column(): void
+    {
+        $model = new class extends TestCustomer
+        {
+            #[FlowField(method: 'lookup', relation: 'entries', column: '*')]
+            protected function wildcardLookup(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
         $this->expectException(InvalidArgumentException::class);
-        TestCustomer::orderByFlowField('latest_entry_type')->get();
+        $model::orderByFlowField('wildcard_lookup')->get();
+    }
+
+    public function test_order_by_flow_field_supports_belongs_to_many_and_has_many_through(): void
+    {
+        Schema::create('btm_tags', function (Blueprint $table): void {
+            $table->id();
+            $table->string('label');
+            $table->integer('weight')->default(0);
+        });
+
+        Schema::create('btm_customer_tag', function (Blueprint $table): void {
+            $table->foreignId('customer_id')->constrained('test_customers');
+            $table->foreignId('tag_id')->constrained('btm_tags');
+        });
+
+        $c1 = $this->customer;
+        $c2 = TestCustomer::create(['name' => 'Tagged Heavy']);
+
+        $t1 = DB::table('btm_tags')->insertGetId(['label' => 'small', 'weight' => 5]);
+        $t2 = DB::table('btm_tags')->insertGetId(['label' => 'large', 'weight' => 100]);
+
+        DB::table('btm_customer_tag')->insert([
+            ['customer_id' => $c1->id, 'tag_id' => $t1],
+            ['customer_id' => $c2->id, 'tag_id' => $t1],
+            ['customer_id' => $c2->id, 'tag_id' => $t2],
+        ]);
+
+        $tagModel = new class extends Model
+        {
+            protected $table = 'btm_tags';
+
+            public $timestamps = false;
+        };
+
+        $customerModel = new class($tagModel::class) extends TestCustomer
+        {
+            public static string $tagClass;
+
+            public function __construct(string $tagClass = '', array $attributes = [])
+            {
+                if ($tagClass !== '') {
+                    self::$tagClass = $tagClass;
+                }
+
+                parent::__construct($attributes);
+            }
+
+            public function tags()
+            {
+                return $this->belongsToMany(self::$tagClass, 'btm_customer_tag', 'customer_id', 'tag_id');
+            }
+
+            #[FlowField(method: 'sum', relation: 'tags', column: 'weight')]
+            protected function tagWeight(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'count', relation: 'tags')]
+            protected function tagCount(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $ordered = $customerModel::orderByFlowField('tag_weight', 'desc')->pluck('name')->toArray();
+        $this->assertSame(['Tagged Heavy', 'Acme Corp'], $ordered);
+
+        $byCount = $customerModel::orderByFlowField('tag_count', 'asc')->pluck('name')->toArray();
+        $this->assertSame(['Acme Corp', 'Tagged Heavy'], $byCount);
+
+        Schema::create('hmt_projects', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('customer_id')->constrained('test_customers');
+            $table->timestamps();
+        });
+
+        Schema::create('hmt_tasks', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('project_id')->constrained('hmt_projects');
+            $table->integer('points')->default(0);
+            $table->timestamps();
+        });
+
+        $p1 = DB::table('hmt_projects')->insertGetId(['customer_id' => $c1->id, 'created_at' => now(), 'updated_at' => now()]);
+        $p2 = DB::table('hmt_projects')->insertGetId(['customer_id' => $c2->id, 'created_at' => now(), 'updated_at' => now()]);
+
+        DB::table('hmt_tasks')->insert([
+            ['project_id' => $p1, 'points' => 50, 'created_at' => now(), 'updated_at' => now()],
+            ['project_id' => $p2, 'points' => 10, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+
+        $projectModel = new class extends Model
+        {
+            protected $table = 'hmt_projects';
+        };
+
+        $taskModel = new class extends Model
+        {
+            protected $table = 'hmt_tasks';
+        };
+
+        $hmtCustomer = new class($taskModel::class, $projectModel::class) extends TestCustomer
+        {
+            public static string $taskClass;
+
+            public static string $projectClass;
+
+            public function __construct(string $taskClass = '', string $projectClass = '', array $attributes = [])
+            {
+                if ($taskClass !== '') {
+                    self::$taskClass = $taskClass;
+                }
+
+                if ($projectClass !== '') {
+                    self::$projectClass = $projectClass;
+                }
+
+                parent::__construct($attributes);
+            }
+
+            public function tasks()
+            {
+                return $this->hasManyThrough(self::$taskClass, self::$projectClass, 'customer_id', 'project_id');
+            }
+
+            #[FlowField(method: 'sum', relation: 'tasks', column: 'points')]
+            protected function totalPoints(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $hmtOrdered = $hmtCustomer::orderByFlowField('total_points', 'desc')->pluck('name')->toArray();
+        $this->assertSame(['Acme Corp', 'Tagged Heavy'], $hmtOrdered);
     }
 
     public function test_order_by_flow_field_rejects_invalid_column_identifier(): void

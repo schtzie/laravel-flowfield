@@ -48,8 +48,8 @@ class FlowFieldCalculator
     }
 
     /**
-     * Execute an inline one-of-many lookup on a non-morph HasOneOrMany relation,
-     * applying base relation constraints and definition filters inside the selection subquery.
+     * Execute an inline one-of-many lookup on a HasOneOrMany or MorphOneOrMany relation,
+     * applying base relation constraints and definition filters inside the selection query.
      *
      * @param  Model  $parent
      * @param  FlowFieldDefinition  $definition
@@ -67,10 +67,18 @@ class FlowFieldCalculator
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
         if ($relation instanceof MorphOneOrMany) {
-            throw new InvalidArgumentException(
-                "FlowField 'ofMany' does not support polymorphic (morphMany) relations. "
-                .'Define a dedicated hasOne()->ofMany() method on your model instead.'
-            );
+            $query = $parent->{$definition->relation}();
+            $definition->applyWhere($query);
+            $keyName = $relation->getRelated()->getKeyName();
+            $columns = static::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+            $table = $relation->getRelated()->getTable();
+
+            foreach ($columns as $col => $agg) {
+                $qualified = str_contains($col, '.') ? $col : "{$table}.{$col}";
+                $query->orderBy($qualified, $agg === 'MAX' ? 'desc' : 'asc');
+            }
+
+            return $query->value($definition->column);
         }
 
         if (! $relation instanceof HasOneOrMany) {
@@ -118,7 +126,7 @@ class FlowFieldCalculator
      * @param  string  $keyName
      * @return array<string, string>
      */
-    protected static function resolveOfManyColumns(string|array $ofMany, string $column, string $keyName): array
+    public static function resolveOfManyColumns(string|array $ofMany, string $column, string $keyName): array
     {
         if ($ofMany === 'latest') {
             return [$keyName => 'MAX'];

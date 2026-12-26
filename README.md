@@ -69,14 +69,14 @@ flowchart LR
 | Capability | Implementation | Notes |
 |---|---|---|
 | 7 field methods | `sum`, `count`, `avg`, `min`, `max`, `exists`, `lookup` | Declared via `#[FlowField]` on `protected` or `public` model methods. |
-| Inline `ofMany` lookup | `latest`, `oldest`, `max`, `min`, `['col', 'agg']` | `lookup` only on non-morph `HasOneOrMany` relations. Base constraints and `where` apply inside the subquery. |
+| Inline `ofMany` lookup | `latest`, `oldest`, `max`, `min`, `['col', 'agg']` | `lookup` on `HasOneOrMany` and `MorphOneOrMany` relations. Base constraints and `where` apply inside the selection query. |
 | Polymorphic relations | `morphMany`, `morphOne`, `$morphFlowFieldTargets` | Supports `'commentable'` and `['type' => ..., 'id' => ...]`. Resolves `Relation::morphMap()` aliases and invalidates old and new parents on reassignment. |
 | `where` filters | Equality, `null` (`IS NULL`), array (`whereIn`), `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null` | Combined with `AND`. Operator names are matched case-insensitively with arity checks. |
 | Distinct count | `distinct: true` | Uses `distinct()->count($col)` and `COUNT(DISTINCT $col)`. |
 | Cache control | `ttl` override, `ttl: 0` no-cache, `cacheKey` suffix, `tag_based` config | Keys are `{prefix}:{connection}:{table}:{id}:{field}` with `:` percent-encoded. Tagged writes attach both a root tag and an entity tag. |
 | Transaction-safe invalidation | `InvalidatesFlowFields` hooks `created`, `updated`, `deleted`, `restored` | Defers invalidation and optional `auto_warm` via `DB::afterCommit()`. Skips updates when only unreferenced columns change. |
 | Bulk and manual API | `getFlowFieldValues()`, `calcFlowFields()`, `flushFlowFields()`, `getFlowFieldDefinitions()` | `getFlowFieldDefinitions()` is callable statically or on an instance. |
-| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` uses `afterQuery()` on Laravel 11+ and a single guarded `retrieved` fallback on Laravel 10. `orderByFlowField()` wraps identifiers, aliases self-referencing tables, and rejects `lookup`. |
+| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` uses `afterQuery()` on Laravel 11+ and a single guarded `retrieved` fallback per dispatcher on Laravel 10. `orderByFlowField()` supports `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `HasManyThrough`, `HasOneThrough`, and `lookup` / `ofMany`. |
 | Artisan commands | `flowfield:warm`, `flowfield:flush` | Scan `app/Models` (`App\Models\*`) via `chunkById(200)`. Both support `--id=0` and reject `--id` without a model argument. |
 
 ## Requirements
@@ -298,7 +298,7 @@ class Customer extends Model
 | `'min'` | `hasOne()->ofMany($column, 'min')` | Record with the minimum `$column` value |
 | `['col', 'agg']` | `hasOne()->ofMany($col, $agg)` | Custom aggregate column (`'min'` or `'max'`) |
 
-`ofMany` requires a non-morph `HasOneOrMany` relation. Polymorphic relations throw `InvalidArgumentException`; define a dedicated `hasOne()->ofMany()` relation method instead.
+`ofMany` supports both `HasOneOrMany` and polymorphic (`MorphOneOrMany`) relations (including `Relation::morphMap()` aliases).
 
 ### Filtering
 
@@ -536,6 +536,8 @@ protected array $morphFlowFieldTargets = [
 
 `InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
 
+When a parent model also uses `InvalidatesFlowFields`, invalidations propagate recursively up the parent chain (for example, `OrderLine -> Order -> Customer`) up to `flowfield.max_invalidation_depth` (default `5`) with cycle protection.
+
 ```php
 class OrderLine extends Model
 {
@@ -547,6 +549,32 @@ class OrderLine extends Model
         Customer::class => 'customer_id',
     ];
 }
+```
+
+### Batch Deferral and Mass Query Invalidations (`FlowFieldBatch`)
+
+Because `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL bypass Eloquent model events, use `FlowFieldBatch::defer()` or `FlowFieldCache::invalidateMany()` when bulk-writing:
+
+```php
+use Illuminate\Support\Facades\DB;
+use Schtzie\FlowField\Support\FlowFieldBatch;
+use Schtzie\FlowField\Support\FlowFieldCache;
+
+// Deduplicate event-driven invalidations during bulk Eloquent writes
+FlowFieldBatch::defer(function (): void {
+    foreach ($rows as $row) {
+        OrderLine::create($row);
+    }
+});
+
+// Manually invalidate after mass query builder or raw SQL updates
+FlowFieldBatch::defer(function () use ($customerIds): void {
+    DB::table('ledger_entries')
+        ->whereIn('customer_id', $customerIds)
+        ->update(['type' => 'archived']);
+
+    FlowFieldCache::invalidateMany(Customer::class, $customerIds);
+});
 ```
 
 - **Column-scoped update checks**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. When a relevant column does change, all FlowFields for that parent record are invalidated.
@@ -626,11 +654,13 @@ $customers = Customer::where('active', true)
     ->paginate(25);
 ```
 
+- Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
+- Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
 - Constrains morph type automatically for `morphMany` and `morphOne` relations.
 - Aliases the subquery table automatically for self-referencing relations.
 - Validates column identifiers and wraps non-`*` names with the query grammar.
-- Throws `InvalidArgumentException` for `lookup` fields, unsupported methods, invalid identifiers, or non-`HasOneOrMany` relations.
+- Throws `InvalidArgumentException` for wildcard `lookup` columns, unsupported methods, invalid identifiers, or unsupported relations (such as `BelongsTo`).
 
 ## Configuration
 
@@ -646,6 +676,10 @@ return [
 
     'auto_warm' => false,
     'tag_based' => true,
+    'fail_open' => env('FLOWFIELD_FAIL_OPEN', false),
+    'max_invalidation_depth' => 5,
+    'l1_cache' => env('FLOWFIELD_L1_CACHE', true),
+    'l1_max_entries' => 500,
 ];
 ```
 
@@ -654,6 +688,10 @@ return [
 - **`cache.ttl`**: Default TTL in seconds (`null` stores forever until invalidated). Individual fields can override via `ttl`, and `ttl: 0` disables caching for that field.
 - **`auto_warm`**: When `true`, re-warms all FlowFields on the invalidated parent model after transaction commit.
 - **`tag_based`**: Uses cache tags (root tag + per-entity tag) when the configured store implements `TaggableStore` and reports tag support. Automatically falls back to key-by-key invalidation when unsupported or if resolving the store throws.
+- **`fail_open`**: When `true`, cache driver exceptions during `get`, `put`, `remember`, `invalidate`, `invalidateAll`, or `flush` are logged via `Log::warning()` and reads fall back to live SQL queries. Pair this with a finite `cache.ttl` so any missed invalidation during an outage expires automatically once the store recovers. `LogicException` from calling `FlowFieldCache::flush()` on an untagged store is never suppressed.
+- **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
+- **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, and `FlowFieldCache::resetMemoizedState()`.
+- **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`; oldest entry is evicted when full).
 
 ## Artisan Commands
 
@@ -846,14 +884,13 @@ $comment->update(['commentable_type' => Video::class, 'commentable_id' => $video
 ## Limitations
 
 - **Eventual consistency**: there is a brief window between a database commit and cache invalidation.
-- **No live-query fallback on cache outages**: cache driver exceptions during `get`, `put`, `remember`, or invalidation propagate. Only tag-support detection (`usesTags()`) catches exceptions and falls back to untagged mode.
-- **Mass query operations bypass Eloquent events**: `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL queries do not trigger `InvalidatesFlowFields`. Use a finite TTL or `flowfield:flush` / `flowfield:warm` when bulk-writing outside model events.
-- **In-memory cache recommended**: Redis or Memcached are suited for FlowField reads; file or database stores add I/O overhead.
-- **Single-hop invalidation**: `InvalidatesFlowFields` only invalidates direct parents declared on the mutated model.
+- **Fail-open cache fallback is opt-in**: by default (`fail_open: false`), cache driver exceptions propagate. Enable `fail_open: true` with a finite `cache.ttl` to fall back to live SQL queries during cache outages while bounding staleness after recovery.
+- **Mass query operations bypass Eloquent events**: `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL queries do not trigger `InvalidatesFlowFields` automatically. Call `FlowFieldCache::invalidateMany()`, `FlowFieldBatch::defer()` with `FlowFieldBatch::record()`, a finite TTL, or `flowfield:flush` / `flowfield:warm` when bulk-writing outside model events.
+- **In-memory cache recommended**: Redis or Memcached are suited for FlowField reads; the built-in L1 in-request cache (`l1_cache: true`) reduces repeated lookups inside one request, but file or database stores still add I/O overhead on cold reads.
+- **Bounded multi-hop invalidation**: multi-hop propagation follows parent models that also use `InvalidatesFlowFields` up to `max_invalidation_depth` (default `5`), loading each intermediate parent record.
 - **No cross-database relations**: FlowFields rely on standard Eloquent relationships on a single connection.
-- **`ofMany` supports non-morph `HasOneOrMany` only**: define a dedicated `hasOne()->ofMany()` relation for polymorphic models.
-- **`lookup` with `orderByFlowField()` is not supported**: order by the related model's column directly.
-- **`BelongsToMany` / `HasManyThrough` sorting**: `orderByFlowField()` requires a `HasOneOrMany` relation.
+- **`lookup` ordering index requirement**: `orderByFlowField()` on `lookup` / `ofMany` fields runs a correlated `ORDER BY ... LIMIT 1` subquery per parent row; add a composite index covering `(foreign_key, order_column, primary_key)` on large tables.
+- **Long-running workers (Octane)**: call `FlowFieldCache::resetMemoizedState()` and `FlowFieldBatch::reset()` on request boundaries when using `l1_cache`.
 
 ## Based on
 

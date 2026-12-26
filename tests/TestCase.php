@@ -6,6 +6,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Schtzie\FlowField\FlowFieldServiceProvider;
+use Schtzie\FlowField\Support\FlowFieldCache;
 
 abstract class TestCase extends Orchestra
 {
@@ -13,6 +14,7 @@ abstract class TestCase extends Orchestra
     {
         parent::setUp();
 
+        FlowFieldCache::resetMemoizedState();
         $this->setUpDatabase();
     }
 
