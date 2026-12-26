@@ -181,8 +181,10 @@ class HasFlowFieldsTest extends TestCase
         $queries = count(DB::getQueryLog());
 
         $this->assertCount(2, $rows);
-        // 1 query for customers + 1 coalesced GROUP BY query for all 3 fields sharing relation/where.
-        $this->assertSame(2, $queries);
+        // Laravel 11+ (afterQuery): 1 query for customers + 1 batched GROUP BY query.
+        // Laravel 10 (retrieved fallback): 1 query for customers + 1 coalesced query per model.
+        $expectedQueries = method_exists(TestCustomer::query(), 'afterQuery') ? 2 : 3;
+        $this->assertSame($expectedQueries, $queries);
         $this->assertEquals(50, (float) $customer2->fresh()->balance);
         $this->assertSame(1, $customer2->fresh()->entry_count);
         $this->assertTrue($customer2->fresh()->has_entries);
