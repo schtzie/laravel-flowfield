@@ -1,0 +1,463 @@
+← Back to [README](../README.md) · [Docs Index](README.md)
+
+# Relationships and Invalidation
+
+Polymorphic relations, the 11-relationship support matrix, multi-hop invalidation, `FlowFieldBatch` deferral, and pivot invalidation patterns.
+
+## Polymorphic Relations (`morphMany` / `morphOne`)
+
+Define FlowFields on polymorphic parent models using `morphMany` or `morphOne`:
+
+```php
+class Post extends Model
+{
+    use HasFlowFields;
+
+    public function comments()
+    {
+        return $this->morphMany(Comment::class, 'commentable');
+    }
+
+    #[FlowField(method: 'count', relation: 'comments')]
+    protected function commentCount(): Attribute { ... }
+
+    #[FlowField(method: 'sum', relation: 'comments', column: 'length')]
+    protected function totalCommentLength(): Attribute { ... }
+
+    #[FlowField(method: 'exists', relation: 'comments')]
+    protected function hasComments(): Attribute { ... }
+
+    #[FlowField(method: 'avg', relation: 'comments', column: 'length')]
+    protected function averageCommentLength(): Attribute { ... }
+}
+
+class Video extends Model
+{
+    use HasFlowFields;
+
+    public function comments()
+    {
+        return $this->morphMany(Comment::class, 'commentable');
+    }
+
+    #[FlowField(method: 'count', relation: 'comments')]
+    protected function commentCount(): Attribute { ... }
+}
+```
+
+Laravel's morph-type constraint scopes each parent type so `Post` and `Video` aggregates stay isolated.
+
+### Polymorphic Child Invalidation (`morphFlowFieldTargets`)
+
+Declare `$morphFlowFieldTargets` on the child model. Declaring an empty `$flowFieldTargets = []` is optional on morph-only models:
+
+```php
+class Comment extends Model
+{
+    use InvalidatesFlowFields;
+
+    protected array $morphFlowFieldTargets = ['commentable'];
+}
+```
+
+Each string entry resolves `{name}_type` and `{name}_id` automatically. Custom `Relation::morphMap()` aliases are resolved via `Relation::getMorphedModel()`, and resolved target classes are validated to be Eloquent `Model` subclasses using `HasFlowFields` (so morph targets must use `HasFlowFields`, even when acting as intermediate hops in multi-hop chains).
+
+| Event | Behavior |
+|---|---|
+| `created` | Invalidates the current morph parent after commit |
+| `deleted` | Invalidates the current morph parent after commit |
+| `restored` | Invalidates the current morph parent after commit (when the model supports SoftDeletes) |
+| `updated` (relevant column) | Invalidates the current morph parent after commit |
+| `updated` (irrelevant column) | Skipped by column-diff check |
+| `updated` (morph target changed) | Invalidates both old and new parent after commit |
+
+```php
+$comment->update([
+    'commentable_type' => Video::class,
+    'commentable_id'   => $video->id,
+]);
+// Post's FlowFields invalidated (old parent)
+// Video's FlowFields invalidated (new parent)
+```
+
+For non-standard column names, pass an explicit pair:
+
+```php
+protected array $morphFlowFieldTargets = [
+    ['type' => 'subject_type', 'id' => 'subject_id'],
+];
+```
+
+Multiple morph targets can be declared together:
+
+```php
+protected array $morphFlowFieldTargets = [
+    'commentable',
+    'taggable',
+];
+```
+
+When your application registers custom morph aliases in `AppServiceProvider::boot()`, `InvalidatesFlowFields` resolves them through `Relation::getMorphedModel()` automatically:
+
+```php
+use App\Models\Post;
+use App\Models\Video;
+use Illuminate\Database\Eloquent\Relations\Relation;
+
+/**
+ * Map short morph aliases stored in commentable_type to model classes.
+ */
+Relation::enforceMorphMap([
+    'post' => Post::class,
+    'video' => Video::class,
+]);
+```
+
+## Relationship Support Matrix
+
+| Relationship | `calculate` / `calculateMany` | `calculateBatch` (`withFlowFields` / `flowfield:warm`) | `ofMany` | `orderByFlowField` (`subquery` vs `join`) | `InvalidatesFlowFields` |
+|---|---|---|---|---|---|
+| `HasOne` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
+| `HasMany` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
+| `MorphOne` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
+| `MorphMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
+| `BelongsTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (changes on parent target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates parent-side targets) |
+| `BelongsToMany` | Yes (coalesced) | Grouped `GROUP BY` (no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomPivot::class)` + `InvalidatesFlowFields` |
+| `HasManyThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
+| `HasOneThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
+| `MorphTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (changes on morph target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates morph parent-side targets) |
+| `MorphToMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
+| `MorphedByMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
+
+Notes on the matrix:
+
+- `ofMany` requires `method: 'lookup'` and throws `InvalidArgumentException` for any relation other than `HasOneOrMany` or `MorphOneOrMany`.
+- Unresolved `MorphTo` records (where morph type is `null` or `''`, or foreign key is `null`) short-circuit directly to empty values (`0` for `sum`/`count`, `false` for `exists`, `true` for `doesnt_exist`, `null` for `avg`/`average`/`min`/`max`/`lookup`) without issuing SQL, avoiding Laravel 10's invalid empty owner-key query.
+- `BelongsTo`, `MorphTo`, `lookup`, and `ofMany` fall back to per-model `calculateMany()` inside `calculateBatch()`, so avoid mixing them into large `withFlowFields()` list queries unless already warm in cache.
+- `orderByFlowField()` uses the `'join'` strategy only for `HasOneOrMany` and `MorphOneOrMany` aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany`. `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` always use `'subquery'`. `BelongsTo` and `MorphTo` throw `InvalidArgumentException`.
+- `MorphedByMany` extends `MorphToMany`, so `calculateBatch()` applies its pivot morph-type constraint automatically even under `Relation::noConstraints()`.
+- `calculateMany()` and `calculateBatch()` use `->toBase()->select([])->selectRaw(...)` so `BelongsToMany`, `MorphToMany`, and `MorphedByMany` queries do not leak `pivot_*` columns under strict SQL `GROUP BY`.
+- Global scopes (`SoftDeletes` and custom `addGlobalScope()` definitions) and explicit removals (`withTrashed()`, `onlyTrashed()`, `withoutGlobalScope()`) are preserved across `calculate()`, `calculateMany()`, `calculateBatch()`, `ofMany`, and `orderByFlowField()`.
+- Bare `morphOne` and `hasOneThrough` relations without `ofMany()`, `latestOfMany()`, or a narrowing `where()` follow Eloquent SQL semantics (no implicit `LIMIT 1` in aggregate `GROUP BY` queries).
+- Laravel 11.21+ `->chaperone()` relations are compatible without changes: `chaperone()` only attaches an `afterQuery()` hydration hook and does not modify SQL, `wheres`, or `removedScopes()`. `InvalidatesFlowFields` still requires `$flowFieldTargets` or `$morphFlowFieldTargets` on the child model.
+
+### Why Dot-Notation Relationships Are Not Supported
+
+`#[FlowField(relation: 'orders.lines')]` is intentionally not supported. Every calculation, batching, sorting, and column-diff path expects `relation` to resolve to a single Eloquent `Relation` method (`$parent->{$definition->relation}()`):
+
+- **Join complexity and fan-out risk**: multi-hop `JOIN` chains across mixed cardinalities (`HasMany -> BelongsTo`, `BelongsToMany -> HasMany`) can multiply rows and inflate `SUM` / `COUNT` totals unless constrained carefully.
+- **Intermediate scopes and polymorphism**: every hop would need to preserve global scopes (`SoftDeletes` included), `removedScopes()`, custom relation `where()` clauses, `morphType` filters, and unique aliases for self-referencing chains. `MorphTo` hops cannot be joined to a single SQL table.
+- **Column ambiguity and invalidation tracking**: unqualified `column` and `where` keys must be qualified against the leaf alias, and `InvalidatesFlowFields::getAffectedFields()` compares changes from the direct source model rather than intermediate tables.
+
+Use these alternatives instead:
+
+- **2 hops (one intermediate model)**: define a standard `hasManyThrough()` or `hasOneThrough()` relationship, which works across `calculate()`, `calculateMany()`, `calculateBatch()`, `orderByFlowField()`, and `SoftDeletes`.
+- **3+ hops**: maintain FlowFields at the intermediate level with multi-hop `InvalidatesFlowFields` (default `max_invalidation_depth: 5`), or return a single `Relation` object from a deep-relationship package.
+
+### Through Relations and `SoftDeletes` Scopes
+
+Use `hasManyThrough()` or `hasOneThrough()` for 2-hop aggregates, and chain `withTrashed()` or `onlyTrashed()` when soft-deleted records should be included. `FlowFieldCalculator` and `orderByFlowField()` preserve `removedScopes()` and base relation constraints:
+
+```php
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Schtzie\FlowField\Attributes\FlowField;
+use Schtzie\FlowField\Concerns\HasFlowFields;
+
+class Organization extends Model
+{
+    use HasFlowFields;
+
+    /**
+     * All active order lines belonging to this organization through orders.
+     */
+    public function orderLines(): HasManyThrough
+    {
+        return $this->hasManyThrough(OrderLine::class, Order::class);
+    }
+
+    /**
+     * Include soft-deleted order lines (related model) in historical revenue totals.
+     * Chain ->withTrashedParents() as well if intermediate Order rows may also be soft-deleted.
+     */
+    public function orderLinesWithTrashed(): HasManyThrough
+    {
+        return $this->hasManyThrough(OrderLine::class, Order::class)
+            ->withTrashed();
+    }
+
+    #[FlowField(method: 'sum', relation: 'orderLines', column: 'amount')]
+    protected function activeLineTotal(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'sum', relation: 'orderLinesWithTrashed', column: 'amount')]
+    protected function historicalLineTotal(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+```
+
+## Automatic Invalidation (`InvalidatesFlowFields`)
+
+`InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
+
+When a parent model also uses `InvalidatesFlowFields`, invalidations propagate recursively up the parent chain (for example, `OrderLine -> Order -> Customer`) up to `flowfield.max_invalidation_depth` (default `5`) with cycle protection. Both the child and every intermediate model must use `InvalidatesFlowFields`:
+
+```php
+use Illuminate\Database\Eloquent\Model;
+use Schtzie\FlowField\Concerns\HasFlowFields;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
+
+/**
+ * Leaf source model: notifies its parent Order after commit.
+ */
+class OrderLine extends Model
+{
+    use InvalidatesFlowFields;
+
+    // Map: ParentModel::class => 'foreign_key_on_this_table'
+    protected array $flowFieldTargets = [
+        Order::class => 'order_id',
+    ];
+}
+
+/**
+ * Intermediate model: holds Order FlowFields and propagates further up to Customer.
+ * Note: on non-pointer updates, if Order uses HasFlowFields and has no FlowField
+ * referencing the changed column (for example, only an unfiltered count('*')),
+ * column-diff skips Order and stops propagation to Customer. Keep a FlowField
+ * referencing that column on Order, or omit HasFlowFields on pure relay models.
+ */
+class Order extends Model
+{
+    use HasFlowFields;
+    use InvalidatesFlowFields;
+
+    protected array $flowFieldTargets = [
+        Customer::class => 'customer_id',
+    ];
+}
+```
+
+### Supported Inserting and Updating Mechanisms
+
+`InvalidatesFlowFields` handles every relationship write method that fires Eloquent model events (`created`, `updated`, `deleted`, or `restored`) with changed attributes:
+
+| Relationship / Scope | Automatically Supported Methods | Why It Works |
+|---|---|---|
+| `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `save()`, `saveMany()`, `create()`, `forceCreate()`, `createMany()`, `forceCreateMany()` | Each method calls `$model->save()` per record, firing `created` or `updated`. Wrap `*Many()` calls in `FlowFieldBatch::defer()` for bulk writes. |
+| `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `firstOrCreate()`, `createOrFirst()`, `updateOrCreate()`, `restoreOrCreate()`, `createOrRestore()`, `incrementOrCreate()`, `push()` | Persist through `$model->save()`, `restore()`, or `increment()` (`push()` recurses into loaded dirty relations). |
+| Model instance updates | `update()`, `increment()`, `decrement()`, `incrementEach()`, `decrementEach()`, `touch()` / `$touches` | On persisted models (`$model->exists === true`), Laravel calls `syncChanges()` before firing `updated`, so `getAffectedFields()` sees changed columns. `touch()` triggers `updated`, which column-diff skips if `updated_at` is unused. |
+| `BelongsTo`, `MorphTo` | `associate()` + `$child->save()`, `dissociate()` + `$child->save()` | `associate()` and `dissociate()` mutate the foreign key (and morph type) in memory; calling `save()` triggers `updated` with `wasChanged()`, invalidating both the old and new parent (or only the old parent on `dissociate()`). |
+| `BelongsToMany`, `MorphToMany`, `MorphedByMany` (with `->using(...)`) | `attach()`, `attachOrFail()`, `detach()`, `detachOrFail()`, `updateExistingPivot()`, `sync()`, `toggle()` | When a custom `Pivot` or `MorphPivot` class uses `InvalidatesFlowFields`, Laravel calls `$pivot->save()` / `$pivot->delete()` per row (firing `created`, `updated` when dirty, and `deleted`). Wrap bulk `sync()` / `toggle()` calls in `FlowFieldBatch::defer()`. |
+
+Non-event paths (`upsert()`, `*Quietly()`, query-builder `where()->increment()` / `decrement()` / `update()` / `delete()`, `Model::insert()`, raw SQL, and standard pivots without `->using(...)`) bypass model events and still require [Batch Deferral and Mass Query Invalidations](#batch-deferral-and-mass-query-invalidations-flowfieldbatch) or [Pivot Invalidation](#pivot-invalidation).
+
+Verified against `laravel/framework v13.49.0` source code (`HasOneOrMany`, `BelongsTo`, `BelongsToMany`, `InteractsWithPivotTable`, and `Model`).
+
+#### Reassigning Parents and Updating Counters
+
+`associate()`, `dissociate()`, and persisted-model counter helpers fire `updated` events automatically when saved, while query-builder increments bypass events and need explicit recording:
+
+```php
+use Schtzie\FlowField\Support\FlowFieldBatch;
+
+// BelongsTo: move a child entry from parent A to parent B, then detach it.
+// Both old and new parents are invalidated on save().
+$entry->customer()->associate($newCustomer)->save();
+$entry->customer()->dissociate()->save();
+
+// MorphTo: move a polymorphic comment from Post to Video, then detach it.
+// Both Post and Video FlowFields are invalidated on save().
+$comment->commentable()->associate($video)->save();
+$comment->commentable()->dissociate()->save();
+
+// Persisted model instance ($entry->exists === true):
+// Laravel calls syncChanges() before firing updated, so invalidation is automatic.
+$entry->increment('amount', 25);
+$entry->decrement('amount', 5);
+$entry->incrementEach(['amount' => 10, 'quantity' => 2]);
+
+// Query-builder increment bypasses model events: record affected parent IDs explicitly.
+FlowFieldBatch::defer(function () use ($customerId): void {
+    LedgerEntry::query()
+        ->where('customer_id', $customerId)
+        ->increment('amount', 10);
+
+    FlowFieldBatch::record(Customer::class, $customerId);
+});
+```
+
+## Batch Deferral and Mass Query Invalidations (`FlowFieldBatch`)
+
+Because `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL bypass Eloquent model events, use `FlowFieldBatch::defer()` or `FlowFieldCache::invalidateMany()` when bulk-writing:
+
+```php
+use Illuminate\Support\Facades\DB;
+use Schtzie\FlowField\Support\FlowFieldBatch;
+
+// Deduplicate event-driven invalidations during bulk Eloquent writes
+FlowFieldBatch::defer(function (): void {
+    foreach ($rows as $row) {
+        OrderLine::create($row);
+    }
+});
+
+// Manually record affected parents after mass query builder or raw SQL updates
+// so invalidations stay deferred until the batch exits and the transaction commits.
+FlowFieldBatch::defer(function () use ($customerIds): void {
+    DB::table('ledger_entries')
+        ->whereIn('customer_id', $customerIds)
+        ->update(['type' => 'archived']);
+
+    foreach ($customerIds as $customerId) {
+        FlowFieldBatch::record(Customer::class, $customerId);
+    }
+});
+
+// Idempotent ETL / sync upsert: collect parent IDs from the payload
+// instead of running an extra SELECT before upsert(), and defer invalidation
+// until after commit (or wrap FlowFieldCache::invalidateMany() in DB::afterCommit()).
+$affectedOrderIds = array_values(array_unique(array_column($rows, 'order_id')));
+
+DB::transaction(function () use ($rows, $affectedOrderIds): void {
+    FlowFieldBatch::defer(function () use ($rows, $affectedOrderIds): void {
+        OrderLine::upsert($rows, ['external_id'], ['amount', 'status']);
+
+        foreach ($affectedOrderIds as $orderId) {
+            FlowFieldBatch::record(Order::class, $orderId);
+        }
+    });
+});
+```
+
+- **Column-scoped selective invalidation and warming**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Unfiltered `count`, `exists`, and `doesnt_exist` fields over `'*'` (without `distinct` or `where`) also skip updates. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. On a non-pointer Eloquent update outside `FlowFieldBatch::defer()`, only affected fields are invalidated (and re-warmed when `auto_warm` is enabled). When `auto_warm` is off, multi-hop propagation selects only primary key and foreign/morph pointer columns instead of `SELECT *`.
+- **Batch flush scope**: `FlowFieldBatch::record()` deduplicates by `(class, connection, id)` without per-field lists, so flushing a `defer()` block calls `invalidateAll()` on each recorded target (and `auto_warm` re-warms all cacheable fields on that target).
+- **Foreign key reassignment**: moving a child record to another parent bypasses column-diff filtering and invalidates both the old and new parent after commit.
+
+## Pivot Invalidation
+
+For standard many-to-many pivots (without `->using(CustomPivot::class)`), Eloquent's `attach()`, `detach()`, `sync()`, `toggle()`, and `updateExistingPivot()` write directly to the pivot table and bypass model events (`created`, `updated`, `deleted`), so `InvalidatesFlowFields` does not fire automatically.
+
+Wrap standard pivot mutations in `FlowFieldBatch::defer()` with `FlowFieldBatch::record()` to deduplicate invalidations and execute them after commit, or call `FlowFieldCache::invalidateMany()` directly after the pivot operation:
+
+```php
+use Schtzie\FlowField\Support\FlowFieldBatch;
+use Schtzie\FlowField\Support\FlowFieldCache;
+
+// Option 1: defer and deduplicate invalidations until the batch completes and commits
+FlowFieldBatch::defer(function () use ($post, $tagIds): void {
+    $changes = $post->tags()->sync($tagIds);
+
+    $affectedTagIds = array_merge(
+        $changes['attached'],
+        $changes['detached'],
+        $changes['updated'],
+    );
+
+    FlowFieldBatch::record(Post::class, $post->id);
+
+    foreach ($affectedTagIds as $tagId) {
+        FlowFieldBatch::record(Tag::class, $tagId);
+    }
+});
+
+// Option 2: invalidate immediately after sync()
+$changes = $post->tags()->sync($tagIds);
+$affectedTagIds = array_merge($changes['attached'], $changes['detached'], $changes['updated']);
+
+FlowFieldCache::invalidate(Post::class, $post->id);
+FlowFieldCache::invalidateMany(Tag::class, $affectedTagIds);
+```
+
+As an alternative, attach a custom `Pivot` or `MorphPivot` model with `->using(...)` and add `InvalidatesFlowFields` to that pivot model. When `->using(...)` is configured, Laravel invokes `$pivot->save()` and `$pivot->delete()` per row during `attach()`, `detach()`, `updateExistingPivot()`, `sync()`, and `toggle()`, firing `created`, `updated` (when dirty), and `deleted` automatically. Wrap bulk `sync()` or `toggle()` operations in `FlowFieldBatch::defer()` to deduplicate tag flushes. Without `->using(...)`, pivot calls bypass model events and require the explicit invalidation patterns above.
+
+```php
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
+use Illuminate\Database\Eloquent\Relations\Pivot;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
+use Schtzie\FlowField\Support\FlowFieldBatch;
+
+/**
+ * Custom Pivot with an auto-incrementing id column.
+ * Set $incrementing = true only when the pivot table has an id primary key column.
+ * Role::class only needs to be listed when Role uses HasFlowFields.
+ * Fires created, updated (when dirty), and deleted on attach/updateExistingPivot/detach/sync.
+ */
+class RoleUserPivot extends Pivot
+{
+    use InvalidatesFlowFields;
+
+    public $incrementing = true;
+
+    protected $table = 'role_user';
+
+    protected array $flowFieldTargets = [
+        User::class => 'user_id',
+        Role::class => 'role_id',
+    ];
+}
+
+/**
+ * Custom MorphPivot (works even without an id primary key column).
+ * Declares both the tag FK and the polymorphic parent target.
+ */
+class TaggablePivot extends MorphPivot
+{
+    use InvalidatesFlowFields;
+
+    protected $table = 'taggables';
+
+    protected array $flowFieldTargets = [
+        Tag::class => 'tag_id',
+    ];
+
+    protected array $morphFlowFieldTargets = ['taggable'];
+}
+
+// Inside your User model:
+class User extends Model
+{
+    use HasFlowFields;
+
+    public function roles(): BelongsToMany
+    {
+        return $this->belongsToMany(Role::class)
+            ->using(RoleUserPivot::class)
+            ->withPivot('weight')
+            ->withTimestamps();
+    }
+}
+
+// Inside your Post model:
+class Post extends Model
+{
+    use HasFlowFields;
+
+    public function tags(): MorphToMany
+    {
+        return $this->morphToMany(Tag::class, 'taggable')
+            ->using(TaggablePivot::class)
+            ->withPivot('score')
+            ->withTimestamps();
+    }
+}
+
+// Single-row writes invalidate automatically; wrap bulk sync()/toggle() in defer():
+$user->roles()->attach($roleId, ['weight' => 5]);
+$user->roles()->updateExistingPivot($roleId, ['weight' => 10]);
+
+FlowFieldBatch::defer(function () use ($post, $tagIds): void {
+    $post->tags()->sync($tagIds);
+});
+```
+
+---
+
+Previous: [Queries and API Resources](queries-and-api-resources.md) · Next: [Configuration and Octane](configuration-and-octane.md)
