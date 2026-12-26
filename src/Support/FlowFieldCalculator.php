@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Grammar;
@@ -34,6 +35,13 @@ class FlowFieldCalculator
         }
 
         $query = $parent->{$definition->relation}();
+
+        if (static::isUnresolvedMorphTo($parent, $query)) {
+            return match ($definition->method) {
+                'sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist', 'lookup' => static::normalizeAggregateValue($definition->method, null),
+                default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
+            };
+        }
 
         $definition->applyWhere($query);
 
@@ -91,6 +99,15 @@ class FlowFieldCalculator
 
             $first = $group[0];
             $query = $parent->{$first->relation}();
+
+            if (static::isUnresolvedMorphTo($parent, $query)) {
+                foreach ($group as $def) {
+                    $results[$def->name] = static::normalizeAggregateValue($def->method, null);
+                }
+
+                continue;
+            }
+
             $first->applyWhere($query);
             $grammar = $query->getQuery()->getGrammar();
 
@@ -276,6 +293,28 @@ class FlowFieldCalculator
         }
 
         return null;
+    }
+
+    /**
+     * Check whether a MorphTo relation lacks a morph type or key, so no target record can match.
+     *
+     * Prevents Laravel 10 from compiling an empty owner-key column (`table."" IS NULL`)
+     * and avoids executing a doomed SQL query on all Laravel versions.
+     *
+     * @param  Model  $parent
+     * @param  Relation<*, *, *>  $relation
+     * @return bool
+     */
+    protected static function isUnresolvedMorphTo(Model $parent, Relation $relation): bool
+    {
+        if (! $relation instanceof MorphTo) {
+            return false;
+        }
+
+        $type = $parent->getAttribute($relation->getMorphType());
+        $id = $parent->getAttribute($relation->getForeignKeyName());
+
+        return $type === null || $type === '' || $id === null;
     }
 
     /**
