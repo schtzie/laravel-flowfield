@@ -24,6 +24,9 @@ class FlowFieldCache
     /** @var array<string, bool> */
     protected static array $usesTagsCache = [];
 
+    /** @var array<class-string|string, bool> */
+    protected static array $usesFlowFieldsCache = [];
+
     /** @var array<string, mixed> */
     protected static array $l1Cache = [];
 
@@ -37,15 +40,21 @@ class FlowFieldCache
      */
     public static function usesFlowFields(Model|string $model): bool
     {
-        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
-            return false;
+        $class = is_string($model) ? $model : $model::class;
+
+        if (isset(static::$usesFlowFieldsCache[$class])) {
+            return static::$usesFlowFieldsCache[$class];
         }
 
-        return in_array(HasFlowFields::class, class_uses_recursive($model), true);
+        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
+            return static::$usesFlowFieldsCache[$class] = false;
+        }
+
+        return static::$usesFlowFieldsCache[$class] = in_array(HasFlowFields::class, class_uses_recursive($model), true);
     }
 
     /**
-     * Clear memoized model metadata, tag-support flags, and the L1 in-request cache
+     * Clear memoized model metadata, trait checks, tag-support flags, and the L1 in-request cache
      * (useful for Octane request boundaries or runtime config switches).
      *
      * @return void
@@ -54,6 +63,7 @@ class FlowFieldCache
     {
         static::$modelMetaCache = [];
         static::$usesTagsCache = [];
+        static::$usesFlowFieldsCache = [];
         static::$l1Cache = [];
     }
 
@@ -288,6 +298,8 @@ class FlowFieldCache
     /**
      * Compute and cache all (or specified) cacheable FlowFields for a model, skipping ttl: 0 fields.
      *
+     * Uses multi-aggregate coalescing via FlowFieldCalculator::calculateMany() to minimize SQL queries.
+     *
      * @param  Model  $model
      * @param  ?array<int, string>  $fields
      * @return void
@@ -298,10 +310,73 @@ class FlowFieldCache
             return;
         }
 
-        $definitions = $model->getFlowFieldDefinitions();
+        $definitions = static::filterCacheableDefinitions($model->getFlowFieldDefinitions(), $fields);
 
-        foreach ($definitions as $definition) {
-            if ($fields !== null && ! in_array($definition->name, $fields, true)) {
+        if (empty($definitions)) {
+            return;
+        }
+
+        $values = FlowFieldCalculator::calculateMany($model, $definitions);
+
+        foreach ($definitions as $name => $definition) {
+            static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+        }
+    }
+
+    /**
+     * Compute and cache FlowFields for a collection of same-class models in batched GROUP BY queries.
+     *
+     * @param  iterable<int, Model>  $models
+     * @param  ?array<int, string>  $fields
+     * @return void
+     */
+    public static function warmBatch(iterable $models, ?array $fields = null): void
+    {
+        $list = [];
+
+        foreach ($models as $model) {
+            if ($model instanceof Model) {
+                $list[] = $model;
+            }
+        }
+
+        if (empty($list) || ! static::usesFlowFields($list[0])) {
+            return;
+        }
+
+        $definitions = static::filterCacheableDefinitions($list[0]->getFlowFieldDefinitions(), $fields);
+
+        if (empty($definitions)) {
+            return;
+        }
+
+        $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
+
+        foreach ($list as $model) {
+            $modelKey = (string) $model->getKey();
+            $values = $batchValues[$modelKey] ?? [];
+
+            foreach ($definitions as $name => $definition) {
+                if (array_key_exists($name, $values)) {
+                    static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+                }
+            }
+        }
+    }
+
+    /**
+     * Filter definitions to the requested names and drop no-cache (ttl: 0) entries.
+     *
+     * @param  array<string, FlowFieldDefinition>  $definitions
+     * @param  ?array<int, string>  $fields
+     * @return array<string, FlowFieldDefinition>
+     */
+    protected static function filterCacheableDefinitions(array $definitions, ?array $fields): array
+    {
+        $filtered = [];
+
+        foreach ($definitions as $name => $definition) {
+            if ($fields !== null && ! in_array($name, $fields, true)) {
                 continue;
             }
 
@@ -309,9 +384,10 @@ class FlowFieldCache
                 continue;
             }
 
-            $value = FlowFieldCalculator::calculate($model, $definition);
-            static::put($model, $definition->getCacheKeyName(), $value, $definition->ttl);
+            $filtered[$name] = $definition;
         }
+
+        return $filtered;
     }
 
     /**
@@ -420,7 +496,13 @@ class FlowFieldCache
      */
     protected static function encodeSegment(int|string $segment): string
     {
-        return str_replace(['%', ':'], ['%25', '%3A'], (string) $segment);
+        $value = (string) $segment;
+
+        if (strpbrk($value, '%:') === false) {
+            return $value;
+        }
+
+        return str_replace(['%', ':'], ['%25', '%3A'], $value);
     }
 
     /**

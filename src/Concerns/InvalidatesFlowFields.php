@@ -72,12 +72,14 @@ trait InvalidatesFlowFields
             $parentId = $this->getAttribute($foreignKey);
             $foreignKeyChanged = $this->wasChanged($foreignKey);
 
-            if (! $foreignKeyChanged && ! $this->hasRelevantChanges($targetClass)) {
+            $affectedFields = $foreignKeyChanged ? null : $this->getAffectedFields($targetClass);
+
+            if ($affectedFields !== null && empty($affectedFields)) {
                 continue;
             }
 
             if ($parentId !== null) {
-                $this->invalidateAndMaybeWarm($targetClass, $parentId);
+                $this->invalidateAndMaybeWarm($targetClass, $parentId, $affectedFields);
             }
 
             if ($foreignKeyChanged) {
@@ -97,14 +99,15 @@ trait InvalidatesFlowFields
             $parentId = $this->getAttribute($idColumn);
             $morphChanged = $this->wasChanged($typeColumn) || $this->wasChanged($idColumn);
             $parentClass = is_string($rawType) ? $this->resolveTargetClass($rawType) : null;
+            $affectedFields = (! $morphChanged && $parentClass !== null) ? $this->getAffectedFields($parentClass) : null;
 
             // Skip if morph pointer unchanged AND no relevant column changes for this parent
-            if (! $morphChanged && $parentClass !== null && ! $this->hasRelevantChanges($parentClass)) {
+            if ($affectedFields !== null && empty($affectedFields)) {
                 continue;
             }
 
             if ($parentClass !== null && $parentId !== null) {
-                $this->invalidateAndMaybeWarm($parentClass, $parentId);
+                $this->invalidateAndMaybeWarm($parentClass, $parentId, $affectedFields);
             }
 
             // If the morph target was reassigned, also invalidate the OLD parent
@@ -123,15 +126,19 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Schedule cache invalidation (and optional auto_warm and multi-hop propagation)
+     * Schedule cache invalidation (and optional selective auto_warm and multi-hop propagation)
      * after the current DB transaction commits, or queue it inside FlowFieldBatch::defer().
      *
      * @param  class-string<Model>  $targetClass
      * @param  int|string  $parentId
+     * @param  ?array<int, string>  $affectedFields
      * @return void
      */
-    protected function invalidateAndMaybeWarm(string $targetClass, int|string $parentId): void
-    {
+    protected function invalidateAndMaybeWarm(
+        string $targetClass,
+        int|string $parentId,
+        ?array $affectedFields = null,
+    ): void {
         $hasFlowFields = FlowFieldCache::usesFlowFields($targetClass);
         $canPropagate = static::usesInvalidatesFlowFields($targetClass);
 
@@ -158,14 +165,14 @@ trait InvalidatesFlowFields
         }
 
         // Defer invalidation/warm until commit so rolled-back writes never cache phantom values.
-        $connection->afterCommit(function () use ($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited): void {
-            static::executeInvalidationChain($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited, 0);
+        $connection->afterCommit(function () use ($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited, $affectedFields): void {
+            static::executeInvalidationChain($targetClass, $parentId, $connectionName, $hasFlowFields, $canPropagate, $visited, 0, $affectedFields);
         });
     }
 
     /**
-     * Invalidate a single target and recursively follow its declared parent targets
-     * up to flowfield.max_invalidation_depth while preventing cycles.
+     * Invalidate a single target (or only its affected fields) and recursively follow
+     * its declared parent targets up to flowfield.max_invalidation_depth while preventing cycles.
      *
      * @param  class-string<Model>  $targetClass
      * @param  int|string  $parentId
@@ -174,6 +181,7 @@ trait InvalidatesFlowFields
      * @param  bool  $canPropagate
      * @param  array<string, bool>  $visited
      * @param  int  $depth
+     * @param  ?array<int, string>  $affectedFields
      * @return void
      */
     protected static function executeInvalidationChain(
@@ -184,6 +192,7 @@ trait InvalidatesFlowFields
         bool $canPropagate,
         array &$visited,
         int $depth,
+        ?array $affectedFields = null,
     ): void {
         $visitKey = static::visitedKey($targetClass, $parentId, $connectionName);
 
@@ -194,7 +203,16 @@ trait InvalidatesFlowFields
         $visited[$visitKey] = true;
 
         if ($hasFlowFields) {
-            FlowFieldCache::invalidateAll($targetClass, $parentId, $connectionName);
+            if ($affectedFields !== null) {
+                $definitions = $targetClass::getFlowFieldDefinitions();
+                foreach ($affectedFields as $fieldName) {
+                    if (isset($definitions[$fieldName])) {
+                        FlowFieldCache::invalidate($targetClass, $parentId, $definitions[$fieldName]->getCacheKeyName(), $connectionName);
+                    }
+                }
+            } else {
+                FlowFieldCache::invalidateAll($targetClass, $parentId, $connectionName);
+            }
         }
 
         $autoWarm = $hasFlowFields && (bool) config('flowfield.auto_warm', false);
@@ -205,14 +223,16 @@ trait InvalidatesFlowFields
             return;
         }
 
-        $parent = $targetClass::find($parentId);
+        $parent = $autoWarm
+            ? $targetClass::find($parentId)
+            : $targetClass::query()->select((new $targetClass)->getFlowFieldPropagationColumns())->find($parentId);
 
         if (! $parent) {
             return;
         }
 
         if ($autoWarm) {
-            FlowFieldCache::warm($parent);
+            FlowFieldCache::warm($parent, $affectedFields);
         }
 
         if (! $canPropagate || $depth >= $maxDepth) {
@@ -228,8 +248,33 @@ trait InvalidatesFlowFields
                 static::usesInvalidatesFlowFields($nextClass),
                 $visited,
                 $depth + 1,
+                null,
             );
         }
+    }
+
+    /**
+     * Compute the minimal column list needed to read this model's parent target pointers during multi-hop propagation.
+     *
+     * Must be public because traits scope protected property access to the calling class in PHP.
+     *
+     * @return array<int, string>
+     */
+    public function getFlowFieldPropagationColumns(): array
+    {
+        $cols = [$this->getKeyName()];
+
+        foreach ($this->flowFieldTargets ?? [] as $fk) {
+            $cols[] = $fk;
+        }
+
+        foreach ($this->morphFlowFieldTargets ?? [] as $target) {
+            [$typeCol, $idCol] = $this->resolveMorphColumns($target);
+            $cols[] = $typeCol;
+            $cols[] = $idCol;
+        }
+
+        return array_values(array_unique($cols));
     }
 
     /**
@@ -264,7 +309,9 @@ trait InvalidatesFlowFields
         }
 
         $visited[$visitKey] = true;
-        $parent = $targetClass::find($parentId);
+        $parent = $targetClass::query()
+            ->select((new $targetClass)->getFlowFieldPropagationColumns())
+            ->find($parentId);
 
         if (! $parent || ! static::usesInvalidatesFlowFields($parent)) {
             return;
@@ -312,11 +359,18 @@ trait InvalidatesFlowFields
      */
     protected static function usesInvalidatesFlowFields(Model|string $model): bool
     {
-        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
-            return false;
+        static $cache = [];
+        $class = is_string($model) ? $model : $model::class;
+
+        if (isset($cache[$class])) {
+            return $cache[$class];
         }
 
-        return in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
+            return $cache[$class] = false;
+        }
+
+        return $cache[$class] = in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
     }
 
     /**
@@ -340,14 +394,29 @@ trait InvalidatesFlowFields
      */
     protected function hasRelevantChanges(string $targetClass): bool
     {
+        $affected = $this->getAffectedFields($targetClass);
+
+        return $affected === null || ! empty($affected);
+    }
+
+    /**
+     * Return the specific FlowField names on the target model affected by this update,
+     * or null when all fields should be invalidated.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @return ?array<int, string>
+     */
+    protected function getAffectedFields(string $targetClass): ?array
+    {
         if (! FlowFieldCache::usesFlowFields($targetClass)) {
-            return true;
+            return null;
         }
 
         $definitions = $targetClass::getFlowFieldDefinitions();
         $changedColumns = array_keys($this->getChanges());
+        $affected = [];
 
-        foreach ($definitions as $definition) {
+        foreach ($definitions as $name => $definition) {
             // Only count/exists over '*' without distinct or where filters cannot change on update.
             if (in_array($definition->method, ['count', 'exists'], true)
                 && $definition->column === '*'
@@ -360,7 +429,9 @@ trait InvalidatesFlowFields
             $relevantColumns = $definition->getRelevantColumns();
 
             if (empty($relevantColumns)) {
-                return true;
+                $affected[] = $name;
+
+                continue;
             }
 
             foreach ($relevantColumns as $column) {
@@ -369,12 +440,14 @@ trait InvalidatesFlowFields
                     : $column;
 
                 if (in_array($unqualified, $changedColumns, true)) {
-                    return true;
+                    $affected[] = $name;
+
+                    break;
                 }
             }
         }
 
-        return false;
+        return $affected;
     }
 
     /**

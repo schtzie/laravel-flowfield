@@ -148,6 +148,45 @@ class HasFlowFieldsTest extends TestCase
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
     }
 
+    public function test_order_by_strategy_join_matches_subquery_results(): void
+    {
+        $customer2 = TestCustomer::create(['name' => 'Big Corp']);
+        $customer3 = TestCustomer::create(['name' => 'Empty Corp']);
+        TestEntry::create(['customer_id' => $customer2->id, 'amount' => 1000, 'type' => 'invoice']);
+
+        config(['flowfield.order_by_strategy' => 'subquery']);
+        $subqueryOrder = TestCustomer::orderByFlowField('balance', 'desc')->pluck('name')->toArray();
+
+        config(['flowfield.order_by_strategy' => 'join']);
+        $joinOrder = TestCustomer::orderByFlowField('balance', 'desc')->pluck('name')->toArray();
+
+        $this->assertSame($subqueryOrder, $joinOrder);
+        $this->assertSame('Empty Corp', $joinOrder[2]);
+    }
+
+    public function test_with_flow_fields_uses_batched_group_by_queries(): void
+    {
+        $customer2 = TestCustomer::create(['name' => 'Second']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $customer2->id,
+            'amount' => 50,
+            'type' => 'invoice',
+        ]));
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+
+        $rows = TestCustomer::withFlowFields('balance', 'entry_count', 'has_entries')->get();
+        $queries = count(DB::getQueryLog());
+
+        $this->assertCount(2, $rows);
+        // 1 query for customers + 1 coalesced GROUP BY query for all 3 fields sharing relation/where.
+        $this->assertSame(2, $queries);
+        $this->assertEquals(50, (float) $customer2->fresh()->balance);
+        $this->assertSame(1, $customer2->fresh()->entry_count);
+        $this->assertTrue($customer2->fresh()->has_entries);
+    }
+
     public function test_order_by_flow_field(): void
     {
         $customer2 = TestCustomer::create(['name' => 'Big Corp']);
@@ -335,6 +374,79 @@ class HasFlowFieldsTest extends TestCase
 
         $hmtOrdered = $hmtCustomer::orderByFlowField('total_points', 'desc')->pluck('name')->toArray();
         $this->assertSame(['Acme Corp', 'Tagged Heavy'], $hmtOrdered);
+    }
+
+    public function test_calculate_many_on_belongs_to_many_omits_pivot_columns(): void
+    {
+        Schema::create('btm_many_tags', function (Blueprint $table): void {
+            $table->id();
+            $table->string('label');
+            $table->integer('weight')->default(0);
+        });
+
+        Schema::create('btm_many_customer_tag', function (Blueprint $table): void {
+            $table->foreignId('customer_id')->constrained('test_customers');
+            $table->foreignId('tag_id')->constrained('btm_many_tags');
+        });
+
+        $t1 = DB::table('btm_many_tags')->insertGetId(['label' => 'alpha', 'weight' => 10]);
+        $t2 = DB::table('btm_many_tags')->insertGetId(['label' => 'beta', 'weight' => 25]);
+
+        DB::table('btm_many_customer_tag')->insert([
+            ['customer_id' => $this->customer->id, 'tag_id' => $t1],
+            ['customer_id' => $this->customer->id, 'tag_id' => $t2],
+        ]);
+
+        $tagModel = new class extends Model
+        {
+            protected $table = 'btm_many_tags';
+
+            public $timestamps = false;
+        };
+
+        $customerModel = new class($tagModel::class) extends TestCustomer
+        {
+            public static string $tagClass;
+
+            public function __construct(string $tagClass = '', array $attributes = [])
+            {
+                if ($tagClass !== '') {
+                    self::$tagClass = $tagClass;
+                }
+
+                parent::__construct($attributes);
+            }
+
+            public function tags()
+            {
+                return $this->belongsToMany(self::$tagClass, 'btm_many_customer_tag', 'customer_id', 'tag_id');
+            }
+
+            #[FlowField(method: 'sum', relation: 'tags', column: 'weight')]
+            protected function tagWeight(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'count', relation: 'tags')]
+            protected function tagCount(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        $customer = $customerModel::findOrFail($this->customer->id);
+
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $customer->calcFlowFields('tag_weight', 'tag_count');
+        $log = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(1, $log);
+        $this->assertStringNotContainsString('pivot_', $log[0]['query']);
+        $this->assertEquals(35, $customer->tag_weight);
+        $this->assertSame(2, $customer->tag_count);
     }
 
     public function test_order_by_flow_field_rejects_invalid_column_identifier(): void

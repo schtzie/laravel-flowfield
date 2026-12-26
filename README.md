@@ -74,10 +74,10 @@ flowchart LR
 | `where` filters | Equality, `null` (`IS NULL`), array (`whereIn`), `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null` | Combined with `AND`. Operator names are matched case-insensitively with arity checks. |
 | Distinct count | `distinct: true` | Uses `distinct()->count($col)` and `COUNT(DISTINCT $col)`. |
 | Cache control | `ttl` override, `ttl: 0` no-cache, `cacheKey` suffix, `tag_based` config | Keys are `{prefix}:{connection}:{table}:{id}:{field}` with `:` percent-encoded. Tagged writes attach both a root tag and an entity tag. |
-| Transaction-safe invalidation | `InvalidatesFlowFields` hooks `created`, `updated`, `deleted`, `restored` | Defers invalidation and optional `auto_warm` via `DB::afterCommit()`. Skips updates when only unreferenced columns change. |
-| Bulk and manual API | `getFlowFieldValues()`, `calcFlowFields()`, `flushFlowFields()`, `getFlowFieldDefinitions()` | `getFlowFieldDefinitions()` is callable statically or on an instance. |
-| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` uses `afterQuery()` on Laravel 11+ and a single guarded `retrieved` fallback per dispatcher on Laravel 10. `orderByFlowField()` supports `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `HasManyThrough`, `HasOneThrough`, and `lookup` / `ofMany`. |
-| Artisan commands | `flowfield:warm`, `flowfield:flush` | Scan `app/Models` (`App\Models\*`) via `chunkById(200)`. Both support `--id=0` and reject `--id` without a model argument. |
+| Transaction-safe invalidation | `InvalidatesFlowFields` hooks `created`, `updated`, `deleted`, `restored` | Defers invalidation and optional selective `auto_warm` via `DB::afterCommit()`. Only invalidates and re-warms fields affected by changed columns, and loads only pointer columns on multi-hop propagation when `auto_warm` is off. |
+| Bulk and manual API | `getFlowFieldValues()`, `calcFlowFields()`, `flushFlowFields()`, `getFlowFieldDefinitions()` | `calcFlowFields()` coalesces compatible aggregates sharing `(relation, where)` via `FlowFieldCalculator::calculateMany()`. `getFlowFieldDefinitions()` is callable statically or on an instance. |
+| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` batches `HasOneOrMany` / `MorphOneOrMany` aggregates via `GROUP BY` (`warmBatch()`) on Laravel 11+ and uses a single guarded `retrieved` fallback per dispatcher on Laravel 10. `orderByFlowField()` supports `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `HasManyThrough`, `HasOneThrough`, `lookup` / `ofMany`, and opt-in `order_by_strategy: 'join'`. |
+| Artisan commands | `flowfield:warm`, `flowfield:flush` | Scan `app/Models` (`App\Models\*`) via `chunkById(200)`. `flowfield:warm` batches aggregates with `warmBatch()`. Both support `--id=0` and reject `--id` without a model argument. |
 
 ## Requirements
 
@@ -577,7 +577,7 @@ FlowFieldBatch::defer(function () use ($customerIds): void {
 });
 ```
 
-- **Column-scoped update checks**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. When a relevant column does change, all FlowFields for that parent record are invalidated.
+- **Column-scoped selective invalidation and warming**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. When relevant columns change on a non-pointer update, only the affected fields are invalidated (and re-warmed when `auto_warm` is enabled). When `auto_warm` is off, multi-hop propagation selects only primary key and foreign/morph pointer columns instead of `SELECT *`.
 - **Foreign key reassignment**: moving a child record to another parent invalidates both the old and new parent after commit.
 
 ### Manual Operations
@@ -640,7 +640,7 @@ foreach ($customers as $customer) {
 }
 ```
 
-On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()`. On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per model class. Fields configured with `ttl: 0` still query the database on every read.
+On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany` / `MorphOneOrMany` aggregates sharing the same `(relation, where)` into grouped `WHERE fk IN (...) GROUP BY fk` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, or non-`HasOneOrMany` relations). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class. Fields configured with `ttl: 0` still query the database on every read.
 
 ### Sorting by FlowField (`orderByFlowField`)
 
@@ -655,6 +655,7 @@ $customers = Customer::where('active', true)
 ```
 
 - Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
+- Supports `order_by_strategy` (`'subquery'` default, or opt-in `'join'` using a derived-table `LEFT JOIN ... GROUP BY` for `HasOneOrMany` / `MorphOneOrMany` aggregates). On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in our 20M-row benchmark.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
 - Constrains morph type automatically for `morphMany` and `morphOne` relations.
@@ -680,6 +681,7 @@ return [
     'max_invalidation_depth' => 5,
     'l1_cache' => env('FLOWFIELD_L1_CACHE', true),
     'l1_max_entries' => 500,
+    'order_by_strategy' => env('FLOWFIELD_ORDER_BY_STRATEGY', 'subquery'),
 ];
 ```
 
@@ -692,6 +694,7 @@ return [
 - **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`; oldest entry is evicted when full).
+- **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, and `Through` relations always use `'subquery'`).
 
 ## Artisan Commands
 
@@ -904,6 +907,52 @@ References for the Dynamics NAV / Business Central FlowField concept:
 - [SIFT technology](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-sift-technology)
 - [SIFT and SQL Server](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-sift-and-sql-server)
 - [Migrating from SIFT to NCCI](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-migrating-from-sift-to-ncci)
+
+## Benchmarks
+
+A repeatable benchmark harness lives in `benchmarks/` and supports **SQLite**, **MariaDB**, and **PostgreSQL** databases alongside **array**, **file**, and **Redis** (`phpredis`) cache stores. Run it with:
+
+```bash
+php benchmarks/run.php --driver=sqlite --scale=20m
+php benchmarks/run.php --driver=mariadb --scale=small
+php benchmarks/run.php --driver=pgsql --scale=small
+```
+
+Available flags include `--scale=small|medium|20m`, `--host`, `--port`, `--database`, `--username`, `--password`, `--keep-db`, `--redis-host`, `--redis-port`, `--redis-db` (defaults to DB `15` to stay isolated from DB `0`), `--redis-password`, `--no-redis`, and `--help`. When Redis is reachable, the runner verifies tagged single-field invalidation, root-tag flush isolation, batched writes, and Artisan commands against the live Redis server, then clears DB `15` on exit.
+
+### SQLite (20M Rows)
+
+The primary scale run exercises a 20,046,720-row SQLite file-backed dataset (`10M` ledger lines, `5M` stock movements, `3M` polymorphic comments, `1.8M` tasks; `2.16 GB` indexed) with PHP `8.4.28`, Laravel `13.49.0`, SQLite `3.54.1`, and OPcache CLI disabled. See [benchmarks/PERFORMANCE_REPORT.md](benchmarks/PERFORMANCE_REPORT.md) for the full report and `EXPLAIN QUERY PLAN` output.
+
+Key measured query reductions from batching, multi-aggregate coalescing, and selective warming:
+
+| Scenario | Before Queries | After Queries | Change |
+|---|---:|---:|---:|
+| `flowfield:warm` (1,000 items, 3 fields, 5M movements) | 3,007 | 17 | -99.4% |
+| `scopeWithFlowFields()` (100 customers, 5 fields incl. 1 `lookup`) | 501 | 102 | -79.6% |
+| `auto_warm: true` (7 write operations) | 459 | 331 | -27.9% |
+
+Additional measured takeaways on 20M rows:
+
+- **L1 vs L2 `file` cache (100 customers x 2 fields)**: warm L1 took `6.75 ms` (`p95=0.11 ms`) vs `250.06 ms` (`p95=4.50 ms`) on warm L2 `file` and `1058.55 ms` on cold `file`.
+- **Composite-indexed `orderByFlowField()` (`lookup` + `ofMany`)**: scanning 5,000 customers over 10M lines took `15.74 ms` (`13.89 ms` SQL) once indexed and warm.
+- **Peak PHP memory**: `24 MB` during seeding and `40 MB` peak across the entire run (`128M` memory limit).
+
+### MariaDB, PostgreSQL, and Redis (33,530 Rows)
+
+Cross-database verification runs against **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `small` dataset (`33,530` rows, `53 / 53` functional assertions passing on both database engines). See [benchmarks/PERFORMANCE_REPORT-mariadb.md](benchmarks/PERFORMANCE_REPORT-mariadb.md) and [benchmarks/PERFORMANCE_REPORT-pgsql.md](benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
+
+| Scenario | MariaDB `12.3.4` | PostgreSQL `18.6` |
+|---|---:|---:|
+| Warm L1 over Redis (`100 x 2` reads) | `16.00 ms` (`p50=0.094 ms`) | `49.18 ms` (`p50=0.252 ms`) |
+| Warm L2 Redis tagged (`100 x 2` reads) | `203.09 ms` (`p50=1.919 ms`) | `349.61 ms` (`p50=3.357 ms`) |
+| Warm L2 `file` untagged (`100 x 2` reads) | `542.11 ms` (`p50=5.126 ms`) | `1,230.11 ms` (`p50=10.889 ms`) |
+| Redis mass writes, unbatched (100 rows) | `3,715.66 ms` (`500` tag flushes) | `4,060.18 ms` (`500` tag flushes) |
+| Redis mass writes, `FlowFieldBatch::defer()` | `2,207.21 ms` (`3` tag flushes) | `2,598.95 ms` (`3` tag flushes) |
+| `flowfield:warm` (50 items, Redis vs `file`) | `750.23 ms` vs `2,687.79 ms` | `678.55 ms` vs `5,172.60 ms` |
+| `flowfield:flush` (50 items, Redis vs `file`) | `179.72 ms` vs `1,340.24 ms` | `180.08 ms` vs `1,666.13 ms` |
+
+Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `FlowFieldCalculator::calculateMany()` against `BelongsToMany` pivot-column leakage in multi-aggregate `SELECT` queries, and confirmed on live Redis that single-field `flushFlowFields()` leaves sibling fields intact while `FlowFieldCache::flush()` preserves unrelated application keys. Note that single-run numbers reflect local container I/O variance at capture time.
 
 ## Testing and Code Style
 

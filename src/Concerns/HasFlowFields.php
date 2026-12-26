@@ -57,9 +57,9 @@ trait HasFlowFields
      */
     public function getAttribute(mixed $key)
     {
-        $definitions = static::getFlowFieldDefinitions();
+        $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
 
-        if (isset($definitions[$key])) {
+        if (is_string($key) && isset($definitions[$key])) {
             return FlowFieldCache::remember($this, $definitions[$key]->getCacheKeyName(), $definitions[$key]);
         }
 
@@ -69,19 +69,30 @@ trait HasFlowFields
     /**
      * Recalculate and store the given FlowFields (or all declared fields when omitted).
      *
+     * Coalesces compatible aggregates sharing the same relation and where filters into single queries.
+     *
      * @param  string  ...$fields
      * @return static
      */
     public function calcFlowFields(string ...$fields): static
     {
-        $definitions = static::getFlowFieldDefinitions();
+        $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
+        $selected = [];
 
         foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field])) {
-                $definition = $definitions[$field];
-                $value = FlowFieldCalculator::calculate($this, $definition);
-                FlowFieldCache::put($this, $definition->getCacheKeyName(), $value, $definition->ttl);
+                $selected[$field] = $definitions[$field];
             }
+        }
+
+        if (empty($selected)) {
+            return $this;
+        }
+
+        $values = FlowFieldCalculator::calculateMany($this, $selected);
+
+        foreach ($selected as $field => $definition) {
+            FlowFieldCache::put($this, $definition->getCacheKeyName(), $values[$field], $definition->ttl);
         }
 
         return $this;
@@ -156,9 +167,7 @@ trait HasFlowFields
     {
         if (method_exists($query, 'afterQuery')) {
             $query->afterQuery(function (iterable $models) use ($fields): void {
-                foreach ($models as $model) {
-                    $model->calcFlowFields(...$fields);
-                }
+                FlowFieldCache::warmBatch($models, empty($fields) ? null : $fields);
             });
 
             return $query;
@@ -234,6 +243,12 @@ trait HasFlowFields
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
         if ($relation instanceof HasOneOrMany) {
+            $strategy = config('flowfield.order_by_strategy', 'subquery');
+
+            if ($strategy === 'join' && $this->canUseJoinOrderBy($definition)) {
+                return $this->applyJoinOrderBy($query, $parent, $relation, $definition, $direction);
+            }
+
             $related = $relation->getRelated();
             $relatedTable = $related->getTable();
             $parentTable = $parent->getTable();
@@ -274,6 +289,78 @@ trait HasFlowFields
         $definition->applyWhere($subQuery);
 
         return $query->orderBy($subQuery, $direction);
+    }
+
+    /**
+     * Check whether a FlowFieldDefinition can be sorted with the derived-table LEFT JOIN strategy.
+     *
+     * @param  FlowFieldDefinition  $definition
+     * @return bool
+     */
+    protected function canUseJoinOrderBy(FlowFieldDefinition $definition): bool
+    {
+        if ($definition->method === 'lookup' || $definition->ofMany !== null) {
+            return false;
+        }
+
+        return in_array($definition->method, ['sum', 'count', 'avg', 'min', 'max', 'exists'], true);
+    }
+
+    /**
+     * Sort query results using a derived-table LEFT JOIN with GROUP BY instead of a correlated subquery.
+     *
+     * @param  Builder<static>  $query
+     * @param  Model  $parent
+     * @param  HasOneOrMany<*, *, *>  $relation
+     * @param  FlowFieldDefinition  $definition
+     * @param  string  $direction
+     * @return Builder<static>
+     */
+    protected function applyJoinOrderBy(
+        Builder $query,
+        Model $parent,
+        HasOneOrMany $relation,
+        FlowFieldDefinition $definition,
+        string $direction,
+    ): Builder {
+        $relatedTable = $relation->getRelated()->getTable();
+        $parentTable = $parent->getTable();
+        $foreignKey = $relation->getForeignKeyName();
+        $localKey = $relation->getLocalKeyName();
+        $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
+
+        $aggQuery = $relation->getQuery();
+        $grammar = $aggQuery->getQuery()->getGrammar();
+
+        if ($relation instanceof MorphOneOrMany) {
+            $morphType = $relation->getMorphType();
+            $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
+            $aggQuery->where($qualifiedMorph, $relation->getMorphClass());
+        }
+
+        $definition->applyWhere($aggQuery);
+
+        $expr = $this->buildAggregateExpression($definition, $aggQuery, $relatedTable);
+        $aggSub = $aggQuery->toBase()
+            ->selectRaw($grammar->wrap($qualifiedFk)." as __ff_fk, {$expr} as __ff_val")
+            ->groupBy($qualifiedFk);
+
+        $joinAlias = '__ff_agg';
+        $dir = strtolower($direction) === 'desc' ? 'desc' : 'asc';
+
+        if ($query->getQuery()->columns === null) {
+            $query->select("{$parentTable}.*");
+        }
+
+        $query->leftJoinSub($aggSub, $joinAlias, function ($join) use ($joinAlias, $parentTable, $localKey): void {
+            $join->on("{$joinAlias}.__ff_fk", '=', "{$parentTable}.{$localKey}");
+        });
+
+        $orderExpr = in_array($definition->method, ['sum', 'count', 'exists'], true)
+            ? "COALESCE({$joinAlias}.__ff_val, 0) {$dir}"
+            : "{$joinAlias}.__ff_val {$dir}";
+
+        return $query->orderByRaw($orderExpr);
     }
 
     /**

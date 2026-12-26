@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Grammar;
 use InvalidArgumentException;
 
 /**
@@ -44,6 +45,248 @@ class FlowFieldCalculator
             // Returns null when no related record matches.
             'lookup' => $query->value($definition->column),
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
+        };
+    }
+
+    /**
+     * Compute multiple FlowFieldDefinitions for one parent model, coalescing compatible
+     * aggregates that share the same relation and where signature into a single SQL query.
+     *
+     * @param  Model  $parent
+     * @param  array<string, FlowFieldDefinition>  $definitions
+     * @return array<string, mixed>
+     */
+    public static function calculateMany(Model $parent, array $definitions): array
+    {
+        $results = [];
+        $groups = [];
+
+        foreach ($definitions as $name => $definition) {
+            if (static::isCoalescibleAggregate($definition)) {
+                $signature = $definition->relation."\0".serialize($definition->where);
+                $groups[$signature][] = $definition;
+
+                continue;
+            }
+
+            $results[$name] = static::calculate($parent, $definition);
+        }
+
+        foreach ($groups as $group) {
+            if (count($group) === 1) {
+                $def = $group[0];
+                $results[$def->name] = static::calculate($parent, $def);
+
+                continue;
+            }
+
+            $first = $group[0];
+            $query = $parent->{$first->relation}();
+            $first->applyWhere($query);
+            $grammar = $query->getQuery()->getGrammar();
+
+            $selects = [];
+            foreach ($group as $idx => $def) {
+                $alias = "__ff_{$idx}";
+                $selects[] = static::buildAggregateFragment($def, $grammar)." as {$alias}";
+            }
+
+            $row = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->first();
+
+            foreach ($group as $idx => $def) {
+                $alias = "__ff_{$idx}";
+                $raw = $row?->{$alias};
+                $results[$def->name] = static::normalizeAggregateValue($def->method, $raw);
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * Compute FlowFieldDefinitions across a batch of same-class parent models using
+     * grouped WHERE fk IN (...) GROUP BY fk queries for compatible HasOneOrMany / MorphOneOrMany aggregates.
+     *
+     * @param  array<int, Model>  $models
+     * @param  array<string, FlowFieldDefinition>  $definitions
+     * @return array<string, array<string, mixed>>
+     */
+    public static function calculateBatch(array $models, array $definitions): array
+    {
+        $results = [];
+        $ids = [];
+
+        foreach ($models as $model) {
+            $key = $model->getKey();
+            if ($key !== null) {
+                $results[(string) $key] = [];
+                $ids[] = $key;
+            }
+        }
+
+        if (empty($ids) || empty($definitions)) {
+            return $results;
+        }
+
+        $sample = $models[0];
+        $groups = [];
+        $fallbacks = [];
+
+        foreach ($definitions as $name => $definition) {
+            if (! static::isCoalescibleAggregate($definition)) {
+                $fallbacks[$name] = $definition;
+
+                continue;
+            }
+
+            $signature = $definition->relation."\0".serialize($definition->where);
+            $groups[$signature][] = $definition;
+        }
+
+        foreach ($groups as $group) {
+            $first = $group[0];
+            $relation = Relation::noConstraints(fn () => $sample->{$first->relation}());
+
+            if (! $relation instanceof HasOneOrMany) {
+                foreach ($group as $def) {
+                    $fallbacks[$def->name] = $def;
+                }
+
+                continue;
+            }
+
+            $localKey = $relation->getLocalKeyName();
+            $parentKeys = [];
+            $localToPrimary = [];
+
+            foreach ($models as $model) {
+                $lk = $model->getAttribute($localKey);
+                $pk = $model->getKey();
+
+                if ($lk !== null && $pk !== null) {
+                    $parentKeys[] = $lk;
+                    $localToPrimary[(string) $lk][] = (string) $pk;
+                }
+            }
+
+            $parentKeys = array_values(array_unique($parentKeys, SORT_REGULAR));
+
+            if (empty($parentKeys)) {
+                continue;
+            }
+
+            $foreignKey = $relation->getForeignKeyName();
+            $relatedTable = $relation->getRelated()->getTable();
+            $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
+            $query = $relation->getQuery();
+            $grammar = $query->getQuery()->getGrammar();
+
+            if ($relation instanceof MorphOneOrMany) {
+                $morphType = $relation->getMorphType();
+                $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
+                $query->where($qualifiedMorph, $relation->getMorphClass());
+            }
+
+            $query->whereIn($qualifiedFk, $parentKeys);
+            $first->applyWhere($query);
+
+            $selects = [$grammar->wrap($qualifiedFk).' as __ff_fk'];
+            foreach ($group as $idx => $def) {
+                $selects[] = static::buildAggregateFragment($def, $grammar)." as __ff_{$idx}";
+            }
+
+            $rows = $query->toBase()->selectRaw(implode(', ', $selects))->groupBy($qualifiedFk)->get();
+            $mapped = [];
+
+            foreach ($rows as $row) {
+                $mapped[(string) $row->__ff_fk] = $row;
+            }
+
+            foreach ($localToPrimary as $lkStr => $primaryKeys) {
+                $row = $mapped[$lkStr] ?? null;
+
+                foreach ($primaryKeys as $pkStr) {
+                    foreach ($group as $idx => $def) {
+                        $alias = "__ff_{$idx}";
+                        $raw = $row !== null ? $row->{$alias} : null;
+                        $results[$pkStr][$def->name] = static::normalizeAggregateValue($def->method, $raw);
+                    }
+                }
+            }
+        }
+
+        if (! empty($fallbacks)) {
+            foreach ($models as $model) {
+                $pk = $model->getKey();
+                if ($pk === null) {
+                    continue;
+                }
+
+                $computed = static::calculateMany($model, $fallbacks);
+                foreach ($computed as $name => $value) {
+                    $results[(string) $pk][$name] = $value;
+                }
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * Check whether a definition can safely be combined into a multi-aggregate SELECT.
+     *
+     * @param  FlowFieldDefinition  $definition
+     * @return bool
+     */
+    protected static function isCoalescibleAggregate(FlowFieldDefinition $definition): bool
+    {
+        if ($definition->ofMany !== null) {
+            return false;
+        }
+
+        if (! in_array($definition->method, ['sum', 'count', 'avg', 'min', 'max', 'exists'], true)) {
+            return false;
+        }
+
+        return (bool) preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $definition->column);
+    }
+
+    /**
+     * Build a grammar-wrapped SQL aggregate fragment for coalesced multi-aggregate queries.
+     *
+     * @param  FlowFieldDefinition  $definition
+     * @param  Grammar  $grammar
+     * @return string
+     */
+    protected static function buildAggregateFragment(FlowFieldDefinition $definition, Grammar $grammar): string
+    {
+        $column = $definition->column === '*' ? '*' : $grammar->wrap($definition->column);
+
+        return match ($definition->method) {
+            'sum' => "SUM({$column})",
+            'count' => $definition->distinct ? "COUNT(DISTINCT {$column})" : "COUNT({$column})",
+            'avg' => "AVG({$column})",
+            'min' => "MIN({$column})",
+            'max' => "MAX({$column})",
+            'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
+            default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
+        };
+    }
+
+    /**
+     * Normalize raw SQL aggregate outputs to match Eloquent's per-method return semantics.
+     *
+     * @param  string  $method
+     * @param  mixed  $raw
+     * @return mixed
+     */
+    protected static function normalizeAggregateValue(string $method, mixed $raw): mixed
+    {
+        return match ($method) {
+            'sum' => $raw ?? 0,
+            'count' => (int) ($raw ?? 0),
+            'exists' => (bool) ($raw ?? false),
+            default => $raw,
         };
     }
 

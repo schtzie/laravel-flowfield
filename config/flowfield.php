@@ -86,4 +86,18 @@ return [
     */
     'l1_cache' => env('FLOWFIELD_L1_CACHE', true),
     'l1_max_entries' => 500,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Order-By Query Strategy
+    |--------------------------------------------------------------------------
+    |
+    | Controls how scopeOrderByFlowField() computes aggregate sorting on
+    | HasOneOrMany / MorphOneOrMany relations:
+    |   'subquery' - correlated scalar subquery (default, works for all types)
+    |   'join'     - derived-table LEFT JOIN with GROUP BY for large aggregates
+    |                (lookup, ofMany, BelongsToMany, and Through always use subquery)
+    |
+    */
+    'order_by_strategy' => env('FLOWFIELD_ORDER_BY_STRATEGY', 'subquery'),
 ];

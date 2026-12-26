@@ -113,10 +113,8 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
         $bar->start();
 
         $modelClass::query()->chunkById(200, function (Collection $records) use ($bar, $fields): void {
-            foreach ($records as $record) {
-                FlowFieldCache::warm($record, $fields);
-                $bar->advance();
-            }
+            FlowFieldCache::warmBatch($records, $fields);
+            $bar->advance($records->count());
         });
 
         $bar->finish();
