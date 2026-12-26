@@ -10,6 +10,10 @@ use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 
+/**
+ * Manages cache reads, writes, tag resolution, connection-scoped key generation,
+ * warming, and invalidation for FlowField values.
+ */
 class FlowFieldCache
 {
     /** @var array<class-string<Model>, array{table: string, connection: string|null}> */
@@ -20,6 +24,12 @@ class FlowFieldCache
 
     private const CACHE_MISS = '__flowfield_miss__';
 
+    /**
+     * Check whether a model instance or class string is a concrete Eloquent Model using HasFlowFields.
+     *
+     * @param  Model|class-string  $model
+     * @return bool
+     */
     public static function usesFlowFields(Model|string $model): bool
     {
         if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
@@ -29,12 +39,24 @@ class FlowFieldCache
         return in_array(HasFlowFields::class, class_uses_recursive($model), true);
     }
 
+    /**
+     * Clear memoized model metadata and tag-support flags (useful for Octane or runtime config switches).
+     *
+     * @return void
+     */
     public static function resetMemoizedState(): void
     {
         static::$modelMetaCache = [];
         static::$usesTagsCache = [];
     }
 
+    /**
+     * Read a cached FlowField value for a model without triggering recalculation.
+     *
+     * @param  Model  $model
+     * @param  string  $field
+     * @return mixed
+     */
     public static function get(Model $model, string $field): mixed
     {
         $key = static::buildKey($model, $field);
@@ -42,9 +64,17 @@ class FlowFieldCache
         return static::taggedStore($model)->get($key);
     }
 
+    /**
+     * Store a FlowField value using the given TTL or config default; skips writes when TTL is 0.
+     *
+     * @param  Model  $model
+     * @param  string  $field
+     * @param  mixed  $value
+     * @param  ?int  $ttl
+     * @return void
+     */
     public static function put(Model $model, string $field, mixed $value, ?int $ttl = null): void
     {
-        // ttl: 0 = no-cache mode — never store, always compute fresh
         if ($ttl === 0) {
             return;
         }
@@ -60,9 +90,18 @@ class FlowFieldCache
         }
     }
 
+    /**
+     * Return a cached FlowField value or compute and store it on miss; bypasses cache when TTL is 0.
+     *
+     * Uses a sentinel value so cached null, false, and 0 results count as cache hits.
+     *
+     * @param  Model  $model
+     * @param  string  $field
+     * @param  FlowFieldDefinition  $definition
+     * @return mixed
+     */
     public static function remember(Model $model, string $field, FlowFieldDefinition $definition): mixed
     {
-        // ttl: 0 = no-cache mode — always calculate fresh, skip cache entirely
         if ($definition->ttl === 0) {
             return FlowFieldCalculator::calculate($model, $definition);
         }
@@ -81,6 +120,15 @@ class FlowFieldCache
         return $value;
     }
 
+    /**
+     * Invalidate one FlowField key (respecting tags when enabled) or all fields when $field is null.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $field
+     * @param  ?string  $connection
+     * @return void
+     */
     public static function invalidate(string $modelClass, int|string $id, ?string $field = null, ?string $connection = null): void
     {
         if ($field !== null) {
@@ -104,6 +152,14 @@ class FlowFieldCache
         static::invalidateAll($modelClass, $id, $connection);
     }
 
+    /**
+     * Invalidate every cached FlowField belonging to the given model class and record ID.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @return void
+     */
     public static function invalidateAll(string $modelClass, int|string $id, ?string $connection = null): void
     {
         if (! static::usesFlowFields($modelClass)) {
@@ -125,6 +181,13 @@ class FlowFieldCache
         }
     }
 
+    /**
+     * Compute and cache all (or specified) cacheable FlowFields for a model, skipping ttl: 0 fields.
+     *
+     * @param  Model  $model
+     * @param  ?array<int, string>  $fields
+     * @return void
+     */
     public static function warm(Model $model, ?array $fields = null): void
     {
         if (! static::usesFlowFields($model)) {
@@ -147,6 +210,12 @@ class FlowFieldCache
         }
     }
 
+    /**
+     * Flush all FlowField entries via the root tag on tag-capable stores;
+     * throws LogicException on untagged stores to avoid wiping unrelated app cache.
+     *
+     * @return void
+     */
     public static function flush(): void
     {
         if (static::usesTags()) {
@@ -161,6 +230,13 @@ class FlowFieldCache
         );
     }
 
+    /**
+     * Build the cache key for a persisted model instance using its connection and table.
+     *
+     * @param  Model  $model
+     * @param  string  $field
+     * @return string
+     */
     public static function buildKey(Model $model, string $field): string
     {
         return static::buildKeyFromParts(
@@ -172,6 +248,16 @@ class FlowFieldCache
         );
     }
 
+    /**
+     * Build a cache key from explicit parts as {prefix}:{connection}:{table}:{id}:{field}.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  string  $field
+     * @param  ?string  $connection
+     * @param  ?string  $table
+     * @return string
+     */
     public static function buildKeyFromParts(
         string $modelClass,
         int|string $id,
@@ -182,6 +268,15 @@ class FlowFieldCache
         return static::buildTag($modelClass, $id, $connection, $table).':'.static::encodeSegment($field);
     }
 
+    /**
+     * Build the per-entity cache tag as {prefix}:{connection}:{table}:{id}.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @param  ?string  $table
+     * @return string
+     */
     public static function buildTag(
         string $modelClass,
         int|string $id,
@@ -196,6 +291,11 @@ class FlowFieldCache
         return "{$prefix}:{$conn}:{$tbl}:{$encodedId}";
     }
 
+    /**
+     * Return the global root tag ({prefix}:all) attached to every tagged FlowField write.
+     *
+     * @return string
+     */
     protected static function rootTag(): string
     {
         $prefix = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield'));
@@ -203,11 +303,23 @@ class FlowFieldCache
         return "{$prefix}:all";
     }
 
+    /**
+     * Percent-encode '%' and ':' so segment values cannot create ambiguous key boundaries.
+     *
+     * @param  int|string  $segment
+     * @return string
+     */
     protected static function encodeSegment(int|string $segment): string
     {
         return str_replace(['%', ':'], ['%25', '%3A'], (string) $segment);
     }
 
+    /**
+     * Return the model primary key or throw if the model has not been persisted.
+     *
+     * @param  Model  $model
+     * @return int|string
+     */
     protected static function requireModelKey(Model $model): int|string
     {
         $key = $model->getKey();
@@ -222,6 +334,9 @@ class FlowFieldCache
     }
 
     /**
+     * Memoize and return the default table and connection names for a model class.
+     *
+     * @param  class-string<Model>  $modelClass
      * @return array{table: string, connection: string|null}
      */
     protected static function resolveModelMeta(string $modelClass): array
@@ -237,16 +352,34 @@ class FlowFieldCache
         return static::$modelMetaCache[$modelClass];
     }
 
+    /**
+     * Resolve the default table name for a model class from memoized metadata.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @return string
+     */
     protected static function resolveTableName(string $modelClass): string
     {
         return static::resolveModelMeta($modelClass)['table'];
     }
 
+    /**
+     * Resolve the connection name for a model class, falling back to config('database.default').
+     *
+     * @param  class-string<Model>  $modelClass
+     * @return string
+     */
     protected static function resolveConnectionName(string $modelClass): string
     {
         return static::resolveModelMeta($modelClass)['connection'] ?? (string) config('database.default', 'default');
     }
 
+    /**
+     * Return a cache repository scoped to the root and entity tags when tagging is active.
+     *
+     * @param  Model  $model
+     * @return Repository
+     */
     protected static function taggedStore(Model $model): Repository
     {
         if (static::usesTags()) {
@@ -263,6 +396,14 @@ class FlowFieldCache
         return static::store();
     }
 
+    /**
+     * Return a tagged cache repository built from raw class, ID, and connection parts.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @return Repository
+     */
     protected static function taggedStoreForParts(string $modelClass, int|string $id, ?string $connection = null): Repository
     {
         $tag = static::buildTag($modelClass, $id, $connection);
@@ -270,16 +411,33 @@ class FlowFieldCache
         return Cache::store(static::storeName())->tags([static::rootTag(), $tag]);
     }
 
+    /**
+     * Return the configured untagged cache repository.
+     *
+     * @return Repository
+     */
     protected static function store(): Repository
     {
         return Cache::store(static::storeName());
     }
 
+    /**
+     * Return the configured cache store name, or null for Laravel's default store.
+     *
+     * @return ?string
+     */
     protected static function storeName(): ?string
     {
         return config('flowfield.cache.store');
     }
 
+    /**
+     * Check whether tag-based caching is enabled and supported by the configured store.
+     *
+     * Results are memoized per store name and flag state; driver resolution failures fall back to false.
+     *
+     * @return bool
+     */
     protected static function usesTags(): bool
     {
         $storeName = static::storeName();

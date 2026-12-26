@@ -4,9 +4,25 @@ namespace Schtzie\FlowField\Attributes;
 
 use Attribute;
 
+/**
+ * Declares a cache-backed aggregate or lookup FlowField on an Eloquent model method.
+ *
+ * Non-repeatable and method-targeted; HasFlowFields indexes each attribute under
+ * the snake_case form of its method name.
+ */
 #[Attribute(Attribute::TARGET_METHOD)]
 class FlowField
 {
+    /**
+     * @param  string  $method  Aggregate or lookup method: sum, count, avg, min, max, exists, or lookup.
+     * @param  string  $relation  Name of the Eloquent relationship method on the parent model.
+     * @param  string  $column  Target column to aggregate or fetch (defaults to '*').
+     * @param  array<string, mixed>  $where  AND-combined filter conditions (equality, null, whereIn, or operator clauses).
+     * @param  ?int  $ttl  Cache TTL override in seconds; null uses config default and 0 bypasses cache entirely.
+     * @param  ?string  $cacheKey  Optional suffix replacing the snake_case method name in cache keys.
+     * @param  bool  $distinct  When true on count fields, computes COUNT(DISTINCT column).
+     * @param  string|array<int, string>|null  $ofMany  One-of-many selector for lookup fields ('latest', 'oldest', 'max', 'min', or ['column', 'min'|'max']).
+     */
     public function __construct(
         public string $method,
         public string $relation,
@@ -15,17 +31,6 @@ class FlowField
         public ?int $ttl = null,
         public ?string $cacheKey = null,
         public bool $distinct = false,
-        /**
-         * Enables "one of many" selection without a dedicated relation method.
-         * Only valid with method: 'lookup'.
-         *
-         * Accepted values:
-         *   'latest'        → hasOne()->latestOfMany()
-         *   'oldest'        → hasOne()->oldestOfMany()
-         *   'max'           → hasOne()->ofMany($column, 'max')
-         *   'min'           → hasOne()->ofMany($column, 'min')
-         *   ['col', 'agg']  → hasOne()->ofMany($col, $agg)   (custom aggregate column)
-         */
         public string|array|null $ofMany = null,
     ) {}
 }

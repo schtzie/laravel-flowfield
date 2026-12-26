@@ -9,11 +9,21 @@ use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use InvalidArgumentException;
 
+/**
+ * Executes aggregate, lookup, and inline ofMany queries for a FlowFieldDefinition
+ * against a parent Eloquent model's relationship.
+ */
 class FlowFieldCalculator
 {
+    /**
+     * Evaluate a FlowFieldDefinition against the parent model and return its raw query result.
+     *
+     * @param  Model  $parent
+     * @param  FlowFieldDefinition  $definition
+     * @return mixed
+     */
     public static function calculate(Model $parent, FlowFieldDefinition $definition): mixed
     {
-        // Route through the ofMany path when the inline selector is declared.
         if ($definition->ofMany !== null) {
             return static::calculateOfMany($parent, $definition);
         }
@@ -31,22 +41,19 @@ class FlowFieldCalculator
             'min' => $query->min($definition->column),
             'max' => $query->max($definition->column),
             'exists' => $query->exists(),
-            // Lookup: the 7th Navision FlowField type — fetches a single column
-            // value from the first matching related record. Returns null when
-            // no related record exists.
+            // Returns null when no related record matches.
             'lookup' => $query->value($definition->column),
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
         };
     }
 
     /**
-     * Handle the ofMany shorthand: converts a hasMany relation into a
-     * hasOneOfMany relation and reads a single column value from the
-     * selected record.
+     * Execute an inline one-of-many lookup on a non-morph HasOneOrMany relation,
+     * applying base relation constraints and definition filters inside the selection subquery.
      *
-     * Only valid with method: 'lookup'. Polymorphic (morphMany) relations
-     * are not supported — define a dedicated hasOne()->ofMany() relation
-     * method on the model instead.
+     * @param  Model  $parent
+     * @param  FlowFieldDefinition  $definition
+     * @return mixed
      */
     protected static function calculateOfMany(Model $parent, FlowFieldDefinition $definition): mixed
     {
@@ -103,6 +110,12 @@ class FlowFieldCalculator
     }
 
     /**
+     * Map an ofMany selector ('latest', 'oldest', 'max', 'min', or ['column', 'min'|'max'])
+     * to the column-to-aggregate array expected by Eloquent's HasOne::ofMany().
+     *
+     * @param  string|array<int, string>  $ofMany
+     * @param  string  $column
+     * @param  string  $keyName
      * @return array<string, string>
      */
     protected static function resolveOfManyColumns(string|array $ofMany, string $column, string $keyName): array

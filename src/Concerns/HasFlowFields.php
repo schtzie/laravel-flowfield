@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Concerns;
 
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
@@ -15,8 +16,14 @@ use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
 
+/**
+ * Resolves #[FlowField] attributes on an Eloquent model and serves reads
+ * through FlowFieldCache, while providing manual calc, flush, bulk-read,
+ * and query-scope helpers.
+ */
 trait HasFlowFields
 {
+    /** @var array<class-string, array<string, FlowFieldDefinition>> */
     protected static array $flowFieldRegistry = [];
 
     /** @var array<class-string, array<int, string>> */
@@ -25,12 +32,24 @@ trait HasFlowFields
     /** @var array<class-string, bool> */
     protected static array $retrievedFallbackRegistered = [];
 
+    /**
+     * Populate the per-class FlowField definition registry when the model boots.
+     *
+     * @return void
+     */
     public static function bootHasFlowFields(): void
     {
         static::resolveFlowFieldDefinitions();
     }
 
-    public function getAttribute($key)
+    /**
+     * Intercept reads for registered FlowField keys and resolve them via cache;
+     * delegate all other keys to Eloquent's standard attribute resolver.
+     *
+     * @param  mixed  $key
+     * @return mixed
+     */
+    public function getAttribute(mixed $key)
     {
         $definitions = static::getFlowFieldDefinitions();
 
@@ -41,6 +60,12 @@ trait HasFlowFields
         return parent::getAttribute($key);
     }
 
+    /**
+     * Recalculate and store the given FlowFields (or all declared fields when omitted).
+     *
+     * @param  string  ...$fields
+     * @return static
+     */
     public function calcFlowFields(string ...$fields): static
     {
         $definitions = static::getFlowFieldDefinitions();
@@ -56,6 +81,12 @@ trait HasFlowFields
         return $this;
     }
 
+    /**
+     * Invalidate cached values for the given FlowFields (or all declared fields when omitted).
+     *
+     * @param  string  ...$fields
+     * @return static
+     */
     public function flushFlowFields(string ...$fields): static
     {
         $definitions = static::getFlowFieldDefinitions();
@@ -75,14 +106,9 @@ trait HasFlowFields
     }
 
     /**
-     * Return all (or specified) FlowField values as an associative array.
+     * Return all or specified FlowField values as an associative array using normal cache lookup semantics.
      *
-     * Useful for API serialization, audit logging, or comparing field sets
-     * without individually accessing each attribute.
-     *
-     * Cache behaviour is identical to normal attribute access:
-     * values are served from cache when warm, calculated on miss.
-     *
+     * @param  string  ...$fields
      * @return array<string, mixed>
      */
     public function getFlowFieldValues(string ...$fields): array
@@ -100,6 +126,8 @@ trait HasFlowFields
     }
 
     /**
+     * Return all FlowFieldDefinition instances declared on this model class, keyed by snake_case name.
+     *
      * @return array<string, FlowFieldDefinition>
      */
     public static function getFlowFieldDefinitions(): array
@@ -109,10 +137,19 @@ trait HasFlowFields
         return static::$flowFieldRegistry[static::class] ?? [];
     }
 
+    /**
+     * Eagerly calculate and cache FlowFields for every model returned by this query.
+     *
+     * Uses Builder::afterQuery() on Laravel 11+ and a single guarded retrieved listener on Laravel 10.
+     *
+     * @param  Builder<static>  $query
+     * @param  string  ...$fields
+     * @return Builder<static>
+     */
     public function scopeWithFlowFields(Builder $query, string ...$fields): Builder
     {
         if (method_exists($query, 'afterQuery')) {
-            $query->afterQuery(function ($models) use ($fields) {
+            $query->afterQuery(function (iterable $models) use ($fields): void {
                 foreach ($models as $model) {
                     $model->calcFlowFields(...$fields);
                 }
@@ -129,7 +166,7 @@ trait HasFlowFields
         if (! isset(static::$retrievedFallbackRegistered[$modelClass])) {
             static::$retrievedFallbackRegistered[$modelClass] = true;
 
-            $modelClass::retrieved(function ($model) use ($modelClass) {
+            $modelClass::retrieved(function (Model $model) use ($modelClass): void {
                 if ($model::class !== $modelClass) {
                     return;
                 }
@@ -145,6 +182,17 @@ trait HasFlowFields
         return $query;
     }
 
+    /**
+     * Order query results by a FlowField aggregate using a correlated subquery.
+     *
+     * Preserves base relation constraints, isolates morph types, aliases self-referencing
+     * relations, and leaves the query unchanged when the field name is unknown.
+     *
+     * @param  Builder<static>  $query
+     * @param  string  $field
+     * @param  string  $direction
+     * @return Builder<static>
+     */
     public function scopeOrderByFlowField(Builder $query, string $field, string $direction = 'asc'): Builder
     {
         $definitions = static::getFlowFieldDefinitions();
@@ -182,10 +230,7 @@ trait HasFlowFields
 
         $subQuery->selectRaw($this->buildAggregateExpression($definition, $subQuery));
 
-        // For polymorphic relations (morphMany / morphOne), the correlated subquery
-        // must also constrain on the morph-type column. Without this, the aggregate
-        // spans ALL morph parent types — e.g. Post comments and Video comments would
-        // be mixed together when ordering posts by comment_count.
+        // Constrain morph type so aggregates stay isolated per parent model class.
         if ($relation instanceof MorphOneOrMany) {
             $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
         }
@@ -195,6 +240,14 @@ trait HasFlowFields
         return $query->orderBy($subQuery, $direction);
     }
 
+    /**
+     * Build the SQL aggregate expression for a correlated orderByFlowField subquery
+     * after validating and grammar-wrapping the column identifier.
+     *
+     * @param  FlowFieldDefinition  $definition
+     * @param  Builder<Model>  $subQuery
+     * @return string
+     */
     protected function buildAggregateExpression(FlowFieldDefinition $definition, Builder $subQuery): string
     {
         if (! preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $definition->column)) {
@@ -225,6 +278,8 @@ trait HasFlowFields
     }
 
     /**
+     * Default an empty field list to all FlowField names defined on the model.
+     *
      * @param  array<string, FlowFieldDefinition>  $definitions
      * @param  array<int, string>  $fields
      * @return array<int, string>
@@ -234,6 +289,11 @@ trait HasFlowFields
         return empty($fields) ? array_keys($definitions) : $fields;
     }
 
+    /**
+     * Reflect public and protected methods once per model class to cache #[FlowField] definitions.
+     *
+     * @return void
+     */
     protected static function resolveFlowFieldDefinitions(): void
     {
         if (isset(static::$flowFieldRegistry[static::class])) {

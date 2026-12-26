@@ -2,50 +2,49 @@
 
 namespace Schtzie\FlowField\Concerns;
 
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
+/**
+ * Hooks Eloquent lifecycle events on source models to invalidate cached FlowFields
+ * on declared $flowFieldTargets and $morphFlowFieldTargets after commit.
+ */
 trait InvalidatesFlowFields
 {
     /**
-     * Polymorphic morph-relation base names whose parent models should have
-     * their FlowFields invalidated when this model changes.
+     * Register created, updated, deleted, and (when available) restored model listeners.
      *
-     * Define this property on your model class (not here in the trait):
-     *
-     *   protected array $morphFlowFieldTargets = [
-     *       'commentable',                              // standard naming convention
-     *       ['type' => 'ref_type', 'id' => 'ref_id'],  // custom column names
-     *   ];
-     *
-     * Each entry is the base name of the morph relation (e.g. 'commentable'),
-     * and the trait automatically resolves the '{name}_type' and '{name}_id'
-     * columns to find the parent model class and ID at runtime.
+     * @return void
      */
     public static function bootInvalidatesFlowFields(): void
     {
-        static::created(function ($model) {
+        static::created(function (Model $model): void {
             $model->invalidateFlowFieldTargets();
         });
 
-        static::updated(function ($model) {
+        static::updated(function (Model $model): void {
             $model->invalidateFlowFieldTargetsOnUpdate();
         });
 
-        static::deleted(function ($model) {
+        static::deleted(function (Model $model): void {
             $model->invalidateFlowFieldTargets();
         });
 
         if (method_exists(static::class, 'restored')) {
-            static::restored(function ($model) {
+            static::restored(function (Model $model): void {
                 $model->invalidateFlowFieldTargets();
             });
         }
     }
 
+    /**
+     * Invalidate all currently linked regular and polymorphic parent targets.
+     *
+     * @return void
+     */
     protected function invalidateFlowFieldTargets(): void
     {
-        // Regular (non-polymorphic) targets
         foreach ($this->flowFieldTargets ?? [] as $targetClass => $foreignKey) {
             $parentId = $this->getAttribute($foreignKey);
 
@@ -54,15 +53,19 @@ trait InvalidatesFlowFields
             }
         }
 
-        // Polymorphic targets
         foreach ($this->resolveMorphTargets() as [$parentClass, $parentId]) {
             $this->invalidateAndMaybeWarm($parentClass, $parentId);
         }
     }
 
+    /**
+     * Invalidate targets on update, skipping unchanged pointers with no relevant column diffs
+     * and invalidating both old and new parents on reassignment.
+     *
+     * @return void
+     */
     protected function invalidateFlowFieldTargetsOnUpdate(): void
     {
-        // Regular (non-polymorphic) targets
         foreach ($this->flowFieldTargets ?? [] as $targetClass => $foreignKey) {
             $parentId = $this->getAttribute($foreignKey);
             $foreignKeyChanged = $this->wasChanged($foreignKey);
@@ -117,6 +120,13 @@ trait InvalidatesFlowFields
         }
     }
 
+    /**
+     * Schedule cache invalidation (and optional auto_warm) after the current DB transaction commits.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @param  int|string  $parentId
+     * @return void
+     */
     protected function invalidateAndMaybeWarm(string $targetClass, int|string $parentId): void
     {
         if (! FlowFieldCache::usesFlowFields($targetClass)) {
@@ -137,6 +147,12 @@ trait InvalidatesFlowFields
         });
     }
 
+    /**
+     * Determine whether any changed attribute affects a FlowField definition on the target model.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @return bool
+     */
     protected function hasRelevantChanges(string $targetClass): bool
     {
         if (! FlowFieldCache::usesFlowFields($targetClass)) {
@@ -176,6 +192,12 @@ trait InvalidatesFlowFields
         return false;
     }
 
+    /**
+     * Resolve a morph alias or class name to a concrete HasFlowFields model class, or null if invalid.
+     *
+     * @param  string  $rawType
+     * @return class-string<Model>|null
+     */
     private function resolveTargetClass(string $rawType): ?string
     {
         $resolved = Relation::getMorphedModel($rawType) ?? $rawType;
@@ -184,7 +206,7 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Resolve all current (parentClass, parentId) pairs from $morphFlowFieldTargets.
+     * Collect all valid (parentClass, parentId) pairs from $morphFlowFieldTargets.
      *
      * @return array<int, array{0: string, 1: int|string}>
      */
@@ -208,12 +230,9 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Resolve morph column names from a target declaration.
+     * Resolve a morph target entry ('name' or ['type' => ..., 'id' => ...]) to its [typeColumn, idColumn] pair.
      *
-     * Supports:
-     *   'commentable'                            → ['commentable_type', 'commentable_id']
-     *   ['type' => 'ref_type', 'id' => 'ref_id'] → ['ref_type', 'ref_id']
-     *
+     * @param  string|array{type: string, id: string}  $target
      * @return array{0: string, 1: string}
      */
     private function resolveMorphColumns(string|array $target): array

@@ -2,8 +2,13 @@
 
 namespace Schtzie\FlowField\Console\Commands;
 
+use Illuminate\Database\Eloquent\Collection;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
+/**
+ * Precomputes and caches FlowField values for discovered models or a targeted model,
+ * record ID, and optional field name (skipping no-cache ttl: 0 fields).
+ */
 class FlowFieldWarmCommand extends BaseFlowFieldCommand
 {
     protected $signature = 'flowfield:warm
@@ -13,6 +18,11 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
 
     protected $description = 'Warm FlowField cache for all or specific models';
 
+    /**
+     * Execute flowfield:warm for a single model argument or all discovered App\Models classes.
+     *
+     * @return int
+     */
     public function handle(): int
     {
         $modelClass = $this->argument('model');
@@ -48,6 +58,14 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
         return $exitCode;
     }
 
+    /**
+     * Validate options and warm cache entries for one record ID or chunk through the table in batches of 200.
+     *
+     * @param  string  $modelClass
+     * @param  ?string  $id
+     * @param  ?string  $field
+     * @return int
+     */
     protected function warmModel(string $modelClass, ?string $id, ?string $field): int
     {
         if (! $this->validateModelClass($modelClass)) {
@@ -94,7 +112,7 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
         $bar = $this->output->createProgressBar($total);
         $bar->start();
 
-        $modelClass::query()->chunkById(200, function ($records) use ($bar, $fields) {
+        $modelClass::query()->chunkById(200, function (Collection $records) use ($bar, $fields): void {
             foreach ($records as $record) {
                 FlowFieldCache::warm($record, $fields);
                 $bar->advance();

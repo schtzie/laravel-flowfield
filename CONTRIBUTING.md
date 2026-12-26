@@ -41,10 +41,11 @@ Please add tests for any new features or bug fixes. All pull requests must have 
 
 ### Code Style
 
-We follow PSR-12 / Laravel coding standards. Run Laravel Pint to format your code:
+We follow PSR-12 / Laravel coding standards. Run Laravel Pint to format or check your code:
 
 ```bash
-vendor/bin/pint
+composer lint
+composer lint:check
 ```
 
 All pull requests must pass Pint checks.
@@ -126,7 +127,7 @@ When reporting bugs, please include:
 1. Define a sum FlowField on Customer
 2. Access $customer->balance (caches the value)
 3. Create a new entry for that customer
-4. Access $customer->balance again — returns null instead of recalculating
+4. Access $customer->balance again, returns null instead of recalculating
 
 **Expected:** Returns the updated sum
 **Actual:** Returns null
@@ -174,14 +175,15 @@ Maintainers have the right to remove, edit, or reject comments, commits, code, i
 ## Questions?
 
 - **Documentation** - Check the [README.md](README.md) first
-- **Issues** - Search existing issues before creating a new one
-- **Discussions** - Use GitHub Discussions for general questions
-- **Email** - Reach out to hello@openplain.dev for private inquiries
+- **Issues** - Search [existing issues](https://github.com/schtzie/laravel-flowfield/issues) before creating a new one
+- **Discussions** - Use GitHub Discussions for general questions about this fork
+
+This repository is a fork of [openplain/laravel-flowfield](https://github.com/openplain/laravel-flowfield). Please direct fork-specific questions and bug reports to this repository rather than the upstream maintainers.
 
 ## Recognition
 
 Contributors will be recognized in:
 - Release notes for their contributions
-- The README credits section (for significant contributions)
+- The README Contributors section (for significant contributions)
 
 Thank you for helping make Laravel FlowField better!

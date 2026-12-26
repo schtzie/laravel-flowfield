@@ -1,6 +1,6 @@
 {
     "name": "schtzie/laravel-flowfield",
-    "description": "Cache-backed computed aggregate fields for Eloquent — inspired by Navision's FlowField concept.",
+    "description": "Cache-backed aggregate and lookup fields for Laravel Eloquent using PHP 8.1 attributes and event-driven invalidation.",
     "keywords": ["laravel", "eloquent", "flowfield", "cache", "aggregate", "computed", "navision", "sift"],
     "homepage": "https://github.com/schtzie/laravel-flowfield",
     "license": "MIT",
@@ -8,7 +8,13 @@
         {
             "name": "Openplain",
             "email": "hello@openplain.dev",
-            "homepage": "https://openplain.dev"
+            "homepage": "https://openplain.dev",
+            "role": "Original Author"
+        },
+        {
+            "name": "schtzie",
+            "homepage": "https://github.com/schtzie",
+            "role": "Fork Maintainer"
         }
     ],
     "require": {

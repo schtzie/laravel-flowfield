@@ -7,14 +7,28 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use InvalidArgumentException;
 use Schtzie\FlowField\Attributes\FlowField;
 
+/**
+ * Immutable value object representing a parsed #[FlowField] attribute, including
+ * where-clause application, cache key naming, and relevant-column extraction.
+ */
 class FlowFieldDefinition
 {
     /**
-     * Recognized comparison operators for where conditions.
-     * Used to disambiguate operator arrays from whereIn arrays.
+     * Comparison operators recognized inside array where values to separate them from whereIn lists.
      */
     private const OPERATORS = ['>', '<', '>=', '<=', '!=', '<>', 'like', 'between', 'not_null'];
 
+    /**
+     * @param  string  $name
+     * @param  string  $method
+     * @param  string  $relation
+     * @param  string  $column
+     * @param  array<string, mixed>  $where
+     * @param  ?int  $ttl
+     * @param  ?string  $cacheKey
+     * @param  bool  $distinct
+     * @param  string|array<int, string>|null  $ofMany
+     */
     public function __construct(
         public readonly string $name,
         public readonly string $method,
@@ -27,6 +41,13 @@ class FlowFieldDefinition
         public readonly string|array|null $ofMany = null,
     ) {}
 
+    /**
+     * Construct a FlowFieldDefinition from a resolved #[FlowField] attribute instance.
+     *
+     * @param  string  $name
+     * @param  FlowField  $attribute
+     * @return static
+     */
     public static function fromAttribute(string $name, FlowField $attribute): static
     {
         return new static(
@@ -42,25 +63,21 @@ class FlowFieldDefinition
         );
     }
 
+    /**
+     * Return the custom cacheKey suffix when configured, otherwise the snake_case field name.
+     *
+     * @return string
+     */
     public function getCacheKeyName(): string
     {
         return $this->cacheKey ?? $this->name;
     }
 
     /**
-     * Apply all where conditions to the query.
+     * Apply all AND-combined where conditions (equality, null, whereIn, or operator clauses) to the query.
      *
-     * Supported syntaxes:
-     *   ['column' => 'value']                     → WHERE column = 'value'
-     *   ['column' => null]                         → WHERE column IS NULL
-     *   ['column' => ['val1', 'val2']]             → WHERE column IN (val1, val2)
-     *   ['column' => ['>', 100]]                   → WHERE column > 100
-     *   ['column' => ['>=', 100]]                  → WHERE column >= 100
-     *   ['column' => ['<=', 100]]                  → WHERE column <= 100
-     *   ['column' => ['!=', 'x']]                  → WHERE column != 'x'
-     *   ['column' => ['like', '%foo%']]             → WHERE column LIKE '%foo%'
-     *   ['column' => ['between', 10, 99]]           → WHERE column BETWEEN 10 AND 99
-     *   ['column' => ['not_null']]                  → WHERE column IS NOT NULL
+     * @param  Builder<*>|Relation<*, *, *>  $query
+     * @return Builder<*>|Relation<*, *, *>
      */
     public function applyWhere(Builder|Relation $query): Builder|Relation
     {
@@ -85,6 +102,11 @@ class FlowFieldDefinition
         return $query;
     }
 
+    /**
+     * Return unique column names referenced by aggregation, ofMany ordering, or where filters.
+     *
+     * @return array<int, string>
+     */
     public function getRelevantColumns(): array
     {
         $columns = $this->column !== '*' ? [$this->column] : [];
@@ -98,6 +120,16 @@ class FlowFieldDefinition
         return array_values(array_unique(array_merge($columns, array_keys($this->where))));
     }
 
+    /**
+     * Apply an operator array clause when valid, returning false so callers can fall back to whereIn().
+     *
+     * Throws InvalidArgumentException for exact lowercase operators with the wrong element count.
+     *
+     * @param  Builder<*>|Relation<*, *, *>  $query
+     * @param  string  $column
+     * @param  array<int|string, mixed>  $value
+     * @return bool
+     */
     protected function applyOperatorClause(Builder|Relation $query, string $column, array $value): bool
     {
         if (! isset($value[0]) || ! is_string($value[0]) || ! array_is_list($value)) {

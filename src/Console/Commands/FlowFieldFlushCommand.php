@@ -2,8 +2,13 @@
 
 namespace Schtzie\FlowField\Console\Commands;
 
+use Illuminate\Database\Eloquent\Collection;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
+/**
+ * Invalidates cached FlowField entries for discovered models or a targeted model
+ * and optional record ID without wiping unrelated cache store keys.
+ */
 class FlowFieldFlushCommand extends BaseFlowFieldCommand
 {
     protected $signature = 'flowfield:flush
@@ -12,6 +17,11 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
     protected $description = 'Flush cached FlowField values';
 
+    /**
+     * Execute flowfield:flush for a single model argument or all discovered App\Models classes.
+     *
+     * @return int
+     */
     public function handle(): int
     {
         $modelClass = $this->argument('model');
@@ -50,6 +60,13 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
         return $exitCode;
     }
 
+    /**
+     * Invalidate FlowField caches for one record ID or chunk through all primary keys in batches of 200.
+     *
+     * @param  string  $modelClass
+     * @param  ?string  $id
+     * @return int
+     */
     protected function flushModel(string $modelClass, ?string $id): int
     {
         if (! $this->validateModelClass($modelClass)) {
@@ -67,7 +84,7 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
         $keyName = (new $modelClass)->getKeyName();
 
-        $modelClass::query()->select($keyName)->chunkById(200, function ($records) use ($modelClass) {
+        $modelClass::query()->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass): void {
             foreach ($records as $record) {
                 FlowFieldCache::invalidateAll($modelClass, $record->getKey(), $record->getConnectionName());
             }

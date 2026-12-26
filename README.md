@@ -6,48 +6,78 @@
 [![License](https://img.shields.io/packagist/l/schtzie/laravel-flowfield.svg?style=flat-square)](LICENSE.md)
 [![Tests](https://img.shields.io/github/actions/workflow/status/schtzie/laravel-flowfield/tests.yml?style=flat-square&label=tests)](https://github.com/schtzie/laravel-flowfield/actions/workflows/tests.yml)
 
+Cache-backed aggregate and lookup fields for Laravel Eloquent, declared with PHP 8.1 attributes and invalidated on model events.
 
-Cache-backed computed aggregate fields for Eloquent — inspired by Navision's FlowField concept.
-
-## Based on
-This project is a fork of
-[openplain/laravel-flowfield](https://github.com/openplain/laravel-flowfield).
-The original project is created and maintained by [Openplain](https://openplain.dev)
-and is licensed under the MIT License.
-This fork contains modifications and enhancements maintained by
-[schtzie](https://github.com/schtzie).
+Laravel FlowField lets you define virtual `sum`, `count`, `avg`, `min`, `max`, `exists`, and `lookup` fields on Eloquent models without adding denormalized columns. Values are computed from Eloquent relationships (`hasMany`, `hasOne`, `morphMany`, `morphOne`), stored in your configured Laravel cache store, and invalidated after commit when related source models are created, updated, deleted, or restored. Use `ttl: 0` when a field must bypass cache and query the database on every read, or `orderByFlowField()` to sort with a correlated subquery.
 
 ## Why This Package?
 
-When your `Customer` model needs to show a balance (sum of all ledger entries), or your `Item` needs `inventory_quantity` (sum of stock movements), you have two bad options: run the aggregate query every time (slow with thousands of entries), or store a denormalized total and keep it in sync manually (fragile — things drift, you build a "recalc" button).
+When a `Customer` model needs a balance (the sum of ledger entries) or an `Item` needs `inventory_quantity` (the sum of stock movements), you usually choose between running the aggregate query on every read or maintaining a denormalized column that can drift out of sync.
 
-In the late 1980s, three Danish engineers at PC&C (later Navision, now Microsoft Business Central) solved this exact problem. Their answer was **FlowFields** — virtual fields that compute aggregates on demand without storing the result in the database. Navision defined seven FlowField types: Sum, Count, Average, Min, Max, Exist, and Lookup. For Sum fields specifically, they built **SIFT** (Sum Index Field Technology) — pre-calculated indexes maintained on every write to make sum lookups instant. This concept has powered millions of ERP installations for over 35 years.
+In the late 1980s, PC&C (later Navision, now Microsoft Dynamics 365 Business Central) introduced **FlowFields**: virtual fields that compute aggregates on demand without storing the result in the main table. Navision defined seven FlowField types (Sum, Count, Average, Min, Max, Exist, and Lookup) and backed Sum fields with **SIFT** (Sum Index Field Technology).
 
-We brought the FlowField concept to Laravel. Where Navision uses SIFT indexes for sums and live queries for the rest, we use your cache layer (Redis/Memcached) as the performance layer for all aggregate types.
+This package adapts that model to Laravel using your configured cache store (Redis or Memcached recommended) as the read layer, PHP 8.1 attributes for declarations, and Eloquent model events for invalidation.
 
-**Our Goal:** Declare aggregate fields as model attributes. Computed once, cached in Redis/Memcached, automatically invalidated when data changes. Instant reads. Zero maintenance. No stale data.
+## Architecture
 
-### Built on Proven Technology
+```mermaid
+flowchart LR
+    subgraph Model["Parent Model (HasFlowFields)"]
+        Attr["#[FlowField] method"]
+        Read["$model->field / getFlowFieldValues()"]
+        Def["FlowFieldDefinition"]
+        Scope["scopeWithFlowFields() / scopeOrderByFlowField()"]
+    end
 
-- **Laravel Cache** — Uses your existing in-memory cache (Redis or Memcached) for instant lookups
-- **PHP 8.1 Attributes** — Clean, declarative syntax for defining computed fields
-- **Eloquent Events** — Automatic cache invalidation via model observers
+    subgraph Runtime["Core Support"]
+        Cache["FlowFieldCache (connection-scoped keys, root + entity tags)"]
+        Calc["FlowFieldCalculator (aggregates, lookup, ofMany)"]
+    end
 
-## Features
+    subgraph Source["Child Model (InvalidatesFlowFields)"]
+        Events["created / updated / deleted / restored"]
+        Commit["DB::afterCommit() + morphMap resolution"]
+        Filter["Column-diff check ($flowFieldTargets & $morphFlowFieldTargets)"]
+    end
 
-- ⚡ **Instant Reads** — Aggregate values served from cache, not computed on every request
-- 🔄 **Auto-Invalidation** — Cache busts automatically when related records change
-- 🎯 **Declarative Syntax** — Define FlowFields with PHP attributes, no boilerplate
-- 📊 **All 7 Navision Types** — `sum`, `count`, `avg`, `min`, `max`, `exists`, and `lookup`
-- 🔍 **Lookup FlowField** — Fetch a single column value from a related record
-- 🔗 **One-of-Many** — Inline `ofMany` selection without extra relation methods
-- 🧩 **Polymorphic Relations** — Full `morphMany` / `morphOne` support with automatic invalidation
-- 🔧 **Advanced Filtering** — Comparison operators, `whereNull`, `whereNotNull`, `between`, `like`
-- 🔢 **Distinct Count** — `COUNT(DISTINCT column)` with a single flag
-- 🚫 **No-Cache Mode** — Per-field opt-out for always-fresh values
-- 📦 **Bulk Access** — `getFlowFieldValues()` for API serialization
-- 🛡️ **Fault Tolerant** — Falls back to live queries if cache is unavailable
-- 🔑 **Smart Invalidation** — Only invalidates when relevant columns actually change
+    subgraph CLI["Artisan Commands"]
+        Warm["flowfield:warm"]
+        Flush["flowfield:flush"]
+    end
+
+    Store[("Laravel Cache Store")]
+    DB[("Database")]
+
+    Attr --> Def
+    Read --> Cache
+    Cache -- "cache hit (ttl != 0)" --> Read
+    Cache -- "miss or ttl = 0" --> Calc
+    Calc --> DB
+    Calc --> Cache
+    Cache <--> Store
+    Scope --> Calc
+    Scope --> DB
+    Events --> Filter
+    Filter --> Commit
+    Commit -- "invalidateAll() (+ warm if auto_warm)" --> Cache
+    Warm --> Cache
+    Flush --> Cache
+```
+
+## Capabilities
+
+| Capability | Implementation | Notes |
+|---|---|---|
+| 7 field methods | `sum`, `count`, `avg`, `min`, `max`, `exists`, `lookup` | Declared via `#[FlowField]` on `protected` or `public` model methods. |
+| Inline `ofMany` lookup | `latest`, `oldest`, `max`, `min`, `['col', 'agg']` | `lookup` only on non-morph `HasOneOrMany` relations. Base constraints and `where` apply inside the subquery. |
+| Polymorphic relations | `morphMany`, `morphOne`, `$morphFlowFieldTargets` | Supports `'commentable'` and `['type' => ..., 'id' => ...]`. Resolves `Relation::morphMap()` aliases and invalidates old and new parents on reassignment. |
+| `where` filters | Equality, `null` (`IS NULL`), array (`whereIn`), `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null` | Combined with `AND`. Operator names are matched case-insensitively with arity checks. |
+| Distinct count | `distinct: true` | Uses `distinct()->count($col)` and `COUNT(DISTINCT $col)`. |
+| Cache control | `ttl` override, `ttl: 0` no-cache, `cacheKey` suffix, `tag_based` config | Keys are `{prefix}:{connection}:{table}:{id}:{field}` with `:` percent-encoded. Tagged writes attach both a root tag and an entity tag. |
+| Transaction-safe invalidation | `InvalidatesFlowFields` hooks `created`, `updated`, `deleted`, `restored` | Defers invalidation and optional `auto_warm` via `DB::afterCommit()`. Skips updates when only unreferenced columns change. |
+| Bulk and manual API | `getFlowFieldValues()`, `calcFlowFields()`, `flushFlowFields()`, `getFlowFieldDefinitions()` | `getFlowFieldDefinitions()` is callable statically or on an instance. |
+| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` uses `afterQuery()` on Laravel 11+ and a single guarded `retrieved` fallback on Laravel 10. `orderByFlowField()` wraps identifiers, aliases self-referencing tables, and rejects `lookup`. |
+| Artisan commands | `flowfield:warm`, `flowfield:flush` | Scan `app/Models` (`App\Models\*`) via `chunkById(200)`. Both support `--id=0` and reject `--id` without a model argument. |
 
 ## Requirements
 
@@ -66,13 +96,11 @@ Optionally publish the configuration file:
 php artisan vendor:publish --tag=flowfield-config
 ```
 
----
-
 ## Quick Start
 
 ### 1. Define FlowFields on Your Parent Model
 
-Add the `HasFlowFields` trait and use the `#[FlowField]` attribute on accessor methods:
+Add the `HasFlowFields` trait and attach `#[FlowField]` to `protected` or `public` methods on the model. `HasFlowFields` intercepts attribute access in `getAttribute()` using `Str::snake()` of the method name, so stub `Attribute` callbacks are not invoked:
 
 ```php
 <?php
@@ -81,8 +109,8 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
-use Openplain\FlowField\Attributes\FlowField;
-use Openplain\FlowField\Concerns\HasFlowFields;
+use Schtzie\FlowField\Attributes\FlowField;
+use Schtzie\FlowField\Concerns\HasFlowFields;
 
 class Customer extends Model
 {
@@ -117,7 +145,7 @@ Add the `InvalidatesFlowFields` trait to models that contribute data:
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
-use Openplain\FlowField\Concerns\InvalidatesFlowFields;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 
 class CustomerLedgerEntry extends Model
 {
@@ -134,92 +162,86 @@ class CustomerLedgerEntry extends Model
 ```php
 $customer = Customer::find(1);
 
-// First access: computes via SQL, caches the result
-$customer->balance;    // 1250.75
+// First access: computes via SQL and stores the result in cache
+$customer->balance; // 1250.75
 
-// Second access: instant cache hit, no query
-$customer->balance;    // 1250.75
+// Second access: served from cache
+$customer->balance; // 1250.75
 
-// Create a new entry — cache is automatically invalidated
+// Create a new entry: cache is invalidated after the transaction commits
 CustomerLedgerEntry::create(['customer_id' => 1, 'amount' => 500]);
 
-// Next access: recalculates transparently
-$customer->balance;    // 1750.75
+// Next access: recalculates from SQL and caches the new value
+$customer->balance; // 1750.75
 ```
-
----
 
 ## Usage
 
-### The `#[FlowField]` Attribute — Full Reference
+### The `#[FlowField]` Attribute Reference
+
+`#[FlowField]` is non-repeatable and targets methods (`Attribute::TARGET_METHOD`).
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `method` | `string` | *(required)* | `sum`, `count`, `avg`, `min`, `max`, `exists`, `lookup` |
+|---|---|---|---|
+| `method` | `string` | *(required)* | `sum`, `count`, `avg`, `min`, `max`, `exists`, or `lookup` |
 | `relation` | `string` | *(required)* | Name of the Eloquent relationship method |
 | `column` | `string` | `'*'` | Column to aggregate or fetch |
-| `where` | `array` | `[]` | Filter conditions (see [Advanced Filtering](#advanced-filtering)) |
-| `ttl` | `?int` | `null` | Cache TTL override; `0` = no-cache mode |
+| `where` | `array` | `[]` | Filter conditions (see [Filtering](#filtering)) |
+| `ttl` | `?int` | `null` | Cache TTL override in seconds; `0` disables caching |
 | `cacheKey` | `?string` | `null` | Custom cache key suffix |
 | `distinct` | `bool` | `false` | Use `COUNT(DISTINCT column)` instead of `COUNT(column)` |
 | `ofMany` | `string\|array\|null` | `null` | One-of-many selector for `lookup` fields |
-
----
 
 ### Aggregate Methods
 
 All seven Navision FlowField types are supported:
 
 ```php
-// Sum — add up all values (Navision: Sum FlowField)
+// Sum: add up all values
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount')]
 protected function balance(): Attribute { ... }
 
-// Count — number of related records (Navision: Count FlowField)
+// Count: number of related records
 #[FlowField(method: 'count', relation: 'entries')]
 protected function entryCount(): Attribute { ... }
 
-// Average (Navision: Average FlowField)
+// Average
 #[FlowField(method: 'avg', relation: 'entries', column: 'amount')]
 protected function averageAmount(): Attribute { ... }
 
-// Minimum (Navision: Min FlowField)
+// Minimum
 #[FlowField(method: 'min', relation: 'entries', column: 'amount')]
 protected function minAmount(): Attribute { ... }
 
-// Maximum (Navision: Max FlowField)
+// Maximum
 #[FlowField(method: 'max', relation: 'entries', column: 'amount')]
 protected function maxAmount(): Attribute { ... }
 
-// Exists — true/false whether any related records exist (Navision: Exist FlowField)
+// Exists: boolean indicating whether any related records exist
 #[FlowField(method: 'exists', relation: 'entries')]
 protected function hasEntries(): Attribute { ... }
 
-// Lookup — fetch a single column value from a related record (Navision: Lookup FlowField)
+// Lookup: fetch a single column value from a related record
 #[FlowField(method: 'lookup', relation: 'latestEntry', column: 'status')]
 protected function latestEntryStatus(): Attribute { ... }
 ```
 
-> The `lookup` method calls `->value($column)` on the relation query. It returns `null` when no related record exists.
-
----
+The `lookup` method calls `->value($column)` on the relation query and returns `null` when no related record exists.
 
 ### Lookup FlowField
 
-The **Lookup** is the 7th Navision FlowField type. It fetches a single column value from a related record — cached just like aggregates.
+The **Lookup** field fetches a single column value from a related record and caches it like other FlowFields:
 
 ```php
 class Customer extends Model
 {
     use HasFlowFields;
 
-    // Define a hasOne relation to use with lookup
     public function latestEntry()
     {
         return $this->hasOne(LedgerEntry::class)->latestOfMany();
     }
 
-    // Fetch the 'status' of the most recent entry
     #[FlowField(method: 'lookup', relation: 'latestEntry', column: 'status')]
     protected function latestEntryStatus(): Attribute
     {
@@ -230,49 +252,43 @@ class Customer extends Model
 $customer->latest_entry_status; // 'paid' | 'pending' | null
 ```
 
----
-
 ### One-of-Many (`ofMany`)
 
-The `ofMany` parameter lets you declare "pick one record from many" lookups **without defining a separate relation method**. It converts the `hasMany` relation into a `hasOneOfMany` internally.
+The `ofMany` parameter declares a one-of-many lookup without defining an extra `hasOne()->ofMany()` method on the model. It is only valid with `method: 'lookup'`.
 
-Only valid with `method: 'lookup'`.
+Base constraints defined on the original relation method and filters passed via `where` are applied inside the `ofMany` subquery, so Laravel picks the best matching row instead of returning `null` when the overall latest row does not match the filter.
 
 ```php
 class Customer extends Model
 {
     use HasFlowFields;
 
-    // Only this one relation method is needed for all ofMany variants below:
     public function entries()
     {
         return $this->hasMany(LedgerEntry::class);
     }
 
-    // Pick the most recently created entry → return its 'status'
+    // Most recently created entry -> return 'status'
     #[FlowField(method: 'lookup', relation: 'entries', column: 'status', ofMany: 'latest')]
     protected function latestEntryStatus(): Attribute { ... }
 
-    // Pick the oldest entry → return its 'type'
+    // Oldest entry -> return 'type'
     #[FlowField(method: 'lookup', relation: 'entries', column: 'type', ofMany: 'oldest')]
     protected function firstEntryType(): Attribute { ... }
 
-    // Pick the entry with the highest amount → return that amount
+    // Highest amount -> return 'amount'
     #[FlowField(method: 'lookup', relation: 'entries', column: 'amount', ofMany: 'max')]
     protected function largestEntryAmount(): Attribute { ... }
 
-    // Pick the entry with the lowest amount → return that amount
+    // Lowest amount -> return 'amount'
     #[FlowField(method: 'lookup', relation: 'entries', column: 'amount', ofMany: 'min')]
     protected function smallestEntryAmount(): Attribute { ... }
 
-    // Pick by one column, return a different column:
-    // Find the entry with the max 'amount', return its 'type'
+    // Pick by max 'amount', return 'type'
     #[FlowField(method: 'lookup', relation: 'entries', column: 'type', ofMany: ['amount', 'max'])]
     protected function typeOfLargestEntry(): Attribute { ... }
 }
 ```
-
-**`ofMany` values:**
 
 | Value | Equivalent relation | Description |
 |---|---|---|
@@ -280,15 +296,13 @@ class Customer extends Model
 | `'oldest'` | `hasOne()->oldestOfMany()` | Record with the lowest primary key |
 | `'max'` | `hasOne()->ofMany($column, 'max')` | Record with the maximum `$column` value |
 | `'min'` | `hasOne()->ofMany($column, 'min')` | Record with the minimum `$column` value |
-| `['col', 'agg']` | `hasOne()->ofMany($col, $agg)` | Custom aggregate column |
+| `['col', 'agg']` | `hasOne()->ofMany($col, $agg)` | Custom aggregate column (`'min'` or `'max'`) |
 
-> **Note:** `ofMany` requires a regular `hasMany` relation. Polymorphic (`morphMany`) relations are not supported — define a dedicated `hasOne()->ofMany()` method instead.
+`ofMany` requires a non-morph `HasOneOrMany` relation. Polymorphic relations throw `InvalidArgumentException`; define a dedicated `hasOne()->ofMany()` relation method instead.
 
----
+### Filtering
 
-### Advanced Filtering
-
-The `where` parameter supports multiple syntaxes for powerful filtering:
+All conditions in `where` are combined with `AND`.
 
 #### Scalar equality
 
@@ -298,7 +312,7 @@ The `where` parameter supports multiple syntaxes for powerful filtering:
 protected function totalInvoiced(): Attribute { ... }
 ```
 
-#### Array → `whereIn`
+#### Array (`whereIn`)
 
 ```php
 // WHERE status IN ('pending', 'processing')
@@ -326,7 +340,7 @@ protected function nonZeroEntryCount(): Attribute { ... }
 protected function invoiceCount(): Attribute { ... }
 ```
 
-**Supported operators:** `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null`
+Supported operators (matched case-insensitively): `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null`.
 
 #### Between
 
@@ -336,21 +350,19 @@ protected function invoiceCount(): Attribute { ... }
 protected function midRangeCount(): Attribute { ... }
 ```
 
-#### `whereNull` / `whereNotNull`
+#### `whereNull` and `whereNotNull`
 
 ```php
-// WHERE voided_at IS NULL (active entries only)
+// WHERE voided_at IS NULL
 #[FlowField(method: 'count', relation: 'entries', where: ['voided_at' => null])]
 protected function activeEntryCount(): Attribute { ... }
 
-// WHERE voided_at IS NOT NULL (voided entries)
+// WHERE voided_at IS NOT NULL
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', where: ['voided_at' => ['not_null']])]
 protected function voidedTotal(): Attribute { ... }
 ```
 
 #### Combining conditions
-
-All conditions in `where` are ANDed together:
 
 ```php
 #[FlowField(
@@ -358,65 +370,50 @@ All conditions in `where` are ANDed together:
     relation: 'entries',
     column: 'amount',
     where: [
-        'type'      => 'invoice',         // equality
-        'amount'    => ['>', 0],           // operator
-        'voided_at' => null,               // IS NULL
+        'type'      => 'invoice',
+        'amount'    => ['>', 0],
+        'voided_at' => null,
     ]
 )]
 protected function activeInvoiceTotal(): Attribute { ... }
 ```
 
----
-
 ### Distinct Count
 
-Use `distinct: true` to count unique values with `COUNT(DISTINCT column)`:
+Set `distinct: true` to count unique values with `COUNT(DISTINCT column)`:
 
 ```php
-// COUNT(DISTINCT movement_type) — how many unique movement types were used
+// COUNT(DISTINCT movement_type)
 #[FlowField(method: 'count', relation: 'stockMovements', column: 'movement_type', distinct: true)]
 protected function distinctMovementTypeCount(): Attribute { ... }
 
-// COUNT(movement_type) — total number of movements (non-distinct)
+// COUNT(movement_type)
 #[FlowField(method: 'count', relation: 'stockMovements', column: 'movement_type')]
 protected function movementCount(): Attribute { ... }
 ```
 
-```php
-$item->movement_count;              // 5 (five rows)
-$item->distinct_movement_type_count; // 2 (only 'purchase' and 'sale' types used)
-```
-
----
-
 ### No-Cache Mode (`ttl: 0`)
 
-Set `ttl: 0` to bypass the cache entirely. The value is always calculated fresh from the database on every access — never stored in or read from cache.
+Set `ttl: 0` to bypass cache reads and writes. The value is calculated directly from the database on every access:
 
 ```php
-// Always live — useful for dashboards, real-time displays, or high-frequency writes
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', ttl: 0)]
 protected function liveBalance(): Attribute { ... }
 
-// Normal cached field — served from cache
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount')]
 protected function balance(): Attribute { ... }
 ```
 
 ```php
-$customer->live_balance; // always queries DB — never cached
+$customer->live_balance; // queries DB on every read
 $customer->balance;      // served from cache, invalidated on write
 ```
 
-> **When to use:** Raw SQL bulk operations that bypass Eloquent events, real-time metrics that change faster than your cache TTL, or fields that are rarely read but must always be exact.
+`flowfield:warm` skips fields with `ttl: 0` when targeted explicitly via `--field`.
 
----
+### Bulk Access (`getFlowFieldValues`)
 
-### Bulk Access — `getFlowFieldValues()`
-
-Retrieve multiple FlowField values as an associative array. Useful for API responses, audit logging, or comparing snapshots.
-
-Cache behaviour is identical to normal attribute access — values are served from cache when warm.
+Retrieve multiple FlowField values as an associative array using the same cache semantics as normal attribute access:
 
 ```php
 // All FlowFields on the model
@@ -427,8 +424,6 @@ $values = $customer->getFlowFieldValues();
 $values = $customer->getFlowFieldValues('balance', 'entry_count');
 // ['balance' => 1250.75, 'entry_count' => 12]
 ```
-
-Perfect for API resources:
 
 ```php
 class CustomerResource extends JsonResource
@@ -444,11 +439,9 @@ class CustomerResource extends JsonResource
 }
 ```
 
----
-
 ### Polymorphic Relations (`morphMany` / `morphOne`)
 
-FlowFields work seamlessly on polymorphic parent models. Define FlowFields using a `morphMany` relation exactly as you would with `hasMany`:
+Define FlowFields on polymorphic parent models using `morphMany` or `morphOne`:
 
 ```php
 class Post extends Model
@@ -487,53 +480,42 @@ class Video extends Model
 }
 ```
 
-Laravel's morph-type constraint is automatically applied — `Post::comment_count` counts only comments where `commentable_type = 'App\Models\Post'`.
+Laravel's morph-type constraint scopes each parent type so `Post` and `Video` aggregates stay isolated.
 
-#### Polymorphic Child Invalidation — `morphFlowFieldTargets`
+#### Polymorphic Child Invalidation (`morphFlowFieldTargets`)
 
-To invalidate the morph parent's FlowFields when a child changes, declare `morphFlowFieldTargets` on the child model:
+Declare `$morphFlowFieldTargets` on the child model. Declaring an empty `$flowFieldTargets = []` is optional on morph-only models:
 
 ```php
 class Comment extends Model
 {
     use InvalidatesFlowFields;
 
-    // Regular parent invalidation (if any)
-    protected array $flowFieldTargets = [];
-
-    // Polymorphic parent invalidation:
-    // Resolves 'commentable_type' + 'commentable_id' at runtime
-    // to find the actual parent (Post, Video, etc.) and invalidate its FlowFields
     protected array $morphFlowFieldTargets = ['commentable'];
 }
 ```
 
-Each entry in `$morphFlowFieldTargets` is the base name of the morph relation. The trait automatically resolves `{name}_type` and `{name}_id` columns.
-
-**What happens on each event:**
+Each string entry resolves `{name}_type` and `{name}_id` automatically. Custom `Relation::morphMap()` aliases are resolved via `Relation::getMorphedModel()`, and resolved target classes are validated to be concrete Eloquent models using `HasFlowFields` before invalidation runs.
 
 | Event | Behaviour |
 |---|---|
-| `created` | Invalidates the current morph parent |
-| `deleted` | Invalidates the current morph parent |
-| `updated` (relevant column) | Invalidates the current morph parent |
-| `updated` (irrelevant column) | Skipped — smart invalidation applies |
-| `updated` (morph target changed) | Invalidates **both** old and new parent |
-
-**Morph parent reassignment** (moved from Post to Video):
+| `created` | Invalidates the current morph parent after commit |
+| `deleted` | Invalidates the current morph parent after commit |
+| `restored` | Invalidates the current morph parent after commit (when the model supports SoftDeletes) |
+| `updated` (relevant column) | Invalidates the current morph parent after commit |
+| `updated` (irrelevant column) | Skipped by column-diff check |
+| `updated` (morph target changed) | Invalidates both old and new parent after commit |
 
 ```php
 $comment->update([
     'commentable_type' => Video::class,
     'commentable_id'   => $video->id,
 ]);
-// → Post's FlowFields invalidated (old parent)
-// → Video's FlowFields invalidated (new parent)
+// Post's FlowFields invalidated (old parent)
+// Video's FlowFields invalidated (new parent)
 ```
 
-#### Custom morph column names
-
-If your morph columns don't follow the `{name}_type` / `{name}_id` convention, use the explicit pair syntax:
+For non-standard column names, pass an explicit pair:
 
 ```php
 protected array $morphFlowFieldTargets = [
@@ -541,22 +523,18 @@ protected array $morphFlowFieldTargets = [
 ];
 ```
 
-#### Multiple morph parents
-
-A model can invalidate multiple morph parents simultaneously:
+Multiple morph targets can be declared together:
 
 ```php
 protected array $morphFlowFieldTargets = [
-    'commentable',  // resolves commentable_type + commentable_id
-    'taggable',     // resolves taggable_type + taggable_id
+    'commentable',
+    'taggable',
 ];
 ```
 
----
-
 ### Automatic Invalidation (`InvalidatesFlowFields`)
 
-The `InvalidatesFlowFields` trait hooks into Eloquent model events to bust caches automatically.
+`InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
 
 ```php
 class OrderLine extends Model
@@ -571,180 +549,173 @@ class OrderLine extends Model
 }
 ```
 
-**Smart invalidation**: When a source record is updated, only FlowFields whose aggregated or filtered columns actually changed are invalidated. Updating `notes` (not in any FlowField) won't bust the cache.
-
-**Foreign key changes**: If a record moves from one parent to another, **both** the old and new parent's caches are invalidated.
-
----
+- **Column-scoped update checks**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. When a relevant column does change, all FlowFields for that parent record are invalidated.
+- **Foreign key reassignment**: moving a child record to another parent invalidates both the old and new parent after commit.
 
 ### Manual Operations
 
 #### Force-recalculate (`calcFlowFields`)
 
-Equivalent to NAV's `CALCFIELDS`. Computes and caches the value immediately:
+Computes and stores FlowField values immediately:
 
 ```php
-// Specific fields
 $customer->calcFlowFields('balance', 'entry_count');
-
-// All FlowFields
 $customer->calcFlowFields();
 ```
 
 #### Flush cache (`flushFlowFields`)
 
-```php
-// Specific fields
-$customer->flushFlowFields('balance');
+Invalidates cached values for one or all fields on a record (respecting tags when `tag_based` is enabled):
 
-// All FlowFields for this record
+```php
+$customer->flushFlowFields('balance');
 $customer->flushFlowFields();
 ```
 
-#### Get all definitions
+#### Inspect definitions (`getFlowFieldDefinitions`)
+
+Callable statically or on a model instance:
 
 ```php
-$definitions = $customer->getFlowFieldDefinitions();
+$definitions = Customer::getFlowFieldDefinitions();
 // ['balance' => FlowFieldDefinition, 'entry_count' => FlowFieldDefinition, ...]
 
-// Inspect a specific definition
+$definitions['balance']->name;     // 'balance'
 $definitions['balance']->method;   // 'sum'
 $definitions['balance']->relation; // 'ledgerEntries'
 $definitions['balance']->column;   // 'amount'
+$definitions['balance']->where;    // []
 $definitions['balance']->ofMany;   // null (or 'latest', 'max', etc.)
 $definitions['balance']->distinct; // false
 $definitions['balance']->ttl;      // null (uses global config)
+$definitions['balance']->cacheKey; // null
 ```
 
----
+#### Direct cache helper (`FlowFieldCache`)
 
-### Eager Computation with `withFlowFields`
+`FlowFieldCache` exposes static helpers including `get()`, `put()`, `remember()`, `invalidate()`, `invalidateAll()`, `warm()`, `flush()`, `buildKey()`, `buildKeyFromParts()`, `buildTag()`, `usesFlowFields()`, and `resetMemoizedState()`.
 
-FlowFields are **not** auto-appended to `toArray()`/`toJson()` to avoid N+1 queries. Use `withFlowFields` to compute them eagerly for a collection:
+- `FlowFieldCache::flush()` only flushes the FlowField root tag on tag-capable stores when `tag_based` is `true`. On untagged stores it throws `LogicException` rather than wiping the application's shared cache store.
+- `FlowFieldCache::resetMemoizedState()` clears memoized table-name and tag-support caches for long-running processes (such as Octane) or runtime config switches in tests.
+
+### Eager Computation (`withFlowFields`)
+
+FlowFields are not appended to `toArray()` or `toJson()`. Use `withFlowFields()` to precompute values for a query result:
 
 ```php
-// Pre-warm specific fields for all results
 $customers = Customer::withFlowFields('balance', 'entry_count')->get();
-
-// All FlowFields
 $customers = Customer::withFlowFields()->get();
 
-// After this, all reads hit cache — zero extra queries
 foreach ($customers as $customer) {
-    echo $customer->balance;      // cache hit
-    echo $customer->entry_count;  // cache hit
+    echo $customer->balance;     // cache hit (unless ttl is 0)
+    echo $customer->entry_count; // cache hit (unless ttl is 0)
 }
 ```
 
----
+On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()`. On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per model class. Fields configured with `ttl: 0` still query the database on every read.
 
 ### Sorting by FlowField (`orderByFlowField`)
 
-Sort query results by an aggregate value using a correlated subquery:
+Sort query results with a correlated subquery:
 
 ```php
-// Highest balance first
 $customers = Customer::orderByFlowField('balance', 'desc')->get();
 
-// Combine with other conditions
 $customers = Customer::where('active', true)
     ->orderByFlowField('entry_count', 'desc')
     ->paginate(25);
 ```
 
-Works correctly with **polymorphic (`morphMany`) relations** — the subquery includes the morph-type constraint automatically, so ordering posts by `comment_count` won't bleed in counts from other morph types (videos, etc.).
-
----
+- Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
+- Constrains morph type automatically for `morphMany` and `morphOne` relations.
+- Aliases the subquery table automatically for self-referencing relations.
+- Validates column identifiers and wraps non-`*` names with the query grammar.
+- Throws `InvalidArgumentException` for `lookup` fields, unsupported methods, invalid identifiers, or non-`HasOneOrMany` relations.
 
 ## Configuration
 
-All settings are in `config/flowfield.php`.
-
-### Cache Store
+All settings live in `config/flowfield.php`.
 
 ```php
-'cache' => [
-    'store' => env('FLOWFIELD_CACHE_STORE', null), // null = Laravel default
-],
+return [
+    'cache' => [
+        'store'  => env('FLOWFIELD_CACHE_STORE'),
+        'prefix' => 'flowfield',
+        'ttl'    => null,
+    ],
+
+    'auto_warm' => false,
+    'tag_based' => true,
+];
 ```
 
-### Cache TTL
-
-```php
-'cache' => [
-    'ttl' => null, // null = forever (event-driven invalidation)
-                   // Set e.g. 3600 as a safety net for raw SQL operations
-],
-```
-
-> Individual FlowFields can override TTL via the `ttl` attribute parameter. Set `ttl: 0` on a field to disable caching entirely for that field.
-
-### Cache Key Prefix
-
-```php
-'cache' => [
-    'prefix' => 'flowfield',
-],
-```
-
-Cache keys follow the pattern: `{prefix}:{table}:{id}:{field_name}`
-
-Example: `flowfield:customers:42:balance`
-
-### Auto-Warm
-
-```php
-'auto_warm' => false, // true = re-populate cache immediately after invalidation
-```
-
-> Enabling this adds a DB query on every write. Only enable if your reads are extremely latency-sensitive.
-
-### Tag-Based Invalidation
-
-```php
-'tag_based' => true, // Uses cache tags (Redis/Memcached) for bulk invalidation
-```
-
-Falls back automatically to key-by-key invalidation for drivers that don't support tags.
-
----
+- **`cache.store`**: Cache store name (`null` uses Laravel's default store).
+- **`cache.prefix`**: Prefix prepended to all FlowField cache keys and tags.
+- **`cache.ttl`**: Default TTL in seconds (`null` stores forever until invalidated). Individual fields can override via `ttl`, and `ttl: 0` disables caching for that field.
+- **`auto_warm`**: When `true`, re-warms all FlowFields on the invalidated parent model after transaction commit.
+- **`tag_based`**: Uses cache tags (root tag + per-entity tag) when the configured store implements `TaggableStore` and reports tag support. Automatically falls back to key-by-key invalidation when unsupported or if resolving the store throws.
 
 ## Artisan Commands
+
+Both commands discover concrete `App\Models\*` classes using `HasFlowFields` under `app_path('Models')` and iterate records via `chunkById(200)`. Models outside `app/Models` must be passed explicitly.
 
 ### Warm Cache
 
 ```bash
-# Warm all models in app/Models
+# Warm all discovered models in app/Models
 php artisan flowfield:warm
 
 # Warm a specific model
 php artisan flowfield:warm "App\Models\Customer"
 
-# Warm a specific record
+# Warm a specific record (supports --id=0; requires model)
 php artisan flowfield:warm "App\Models\Customer" --id=42
 
-# Warm a specific field
+# Warm a specific field (validated against definitions; skips ttl: 0)
 php artisan flowfield:warm "App\Models\Customer" --field=balance
 ```
 
 ### Flush Cache
 
 ```bash
-# Flush all FlowField caches
+# Invalidate FlowField entries for all discovered models in app/Models
 php artisan flowfield:flush
 
-# Flush a specific model
+# Invalidate FlowField entries for a specific model (selects key column only)
 php artisan flowfield:flush "App\Models\Customer"
 
-# Flush a specific record
+# Invalidate FlowField entries for a specific record (supports --id=0; requires model)
 php artisan flowfield:flush "App\Models\Customer" --id=42
 ```
 
----
+`flowfield:flush` does not call `FlowFieldCache::flush()`; it calls `FlowFieldCache::invalidateAll()` per record for discovered or targeted models.
+
+## How Cache Keys Work
+
+FlowField cache keys include the connection name and percent-encode `:` inside segments to prevent collisions across connections, IDs, or custom keys:
+
+```text
+{prefix}:{connection}:{table}:{id}:{field_name}
+
+Examples:
+  flowfield:mysql:customers:42:balance
+  flowfield:mysql:customers:42:entry_count
+  flowfield:mysql:posts:7:comment_count
+```
+
+The `cacheKey` parameter overrides `{field_name}`:
+
+```php
+#[FlowField(method: 'sum', relation: 'entries', column: 'amount', cacheKey: 'bal')]
+protected function balance(): Attribute { ... }
+// Key: flowfield:mysql:customers:42:bal
+```
+
+When `tag_based` is enabled on a taggable store, writes attach two tags: the root tag `{prefix}:all` and the entity tag `{prefix}:{connection}:{table}:{id}`.
 
 ## Real-World Use Cases
 
-### ERP: Customer Ledger (Navision-style)
+### ERP: Customer Ledger
 
 ```php
 class Customer extends Model
@@ -753,24 +724,19 @@ class Customer extends Model
 
     public function ledgerEntries() { return $this->hasMany(LedgerEntry::class); }
 
-    // Balance: sum of all amounts
     #[FlowField(method: 'sum', relation: 'ledgerEntries', column: 'amount')]
     protected function balance(): Attribute { ... }
 
-    // Invoice total: sum of positive entries only
     #[FlowField(method: 'sum', relation: 'ledgerEntries', column: 'amount',
         where: ['amount' => ['>', 0]])]
     protected function totalInvoiced(): Attribute { ... }
 
-    // Active entry count: only non-voided
     #[FlowField(method: 'count', relation: 'ledgerEntries', where: ['voided_at' => null])]
     protected function activeEntryCount(): Attribute { ... }
 
-    // Latest transaction type (Lookup FlowField — the 7th Navision type)
     #[FlowField(method: 'lookup', relation: 'ledgerEntries', column: 'type', ofMany: 'latest')]
     protected function lastTransactionType(): Attribute { ... }
 
-    // Live balance — always fresh, never cached (for real-time display)
     #[FlowField(method: 'sum', relation: 'ledgerEntries', column: 'amount', ttl: 0)]
     protected function liveBalance(): Attribute { ... }
 }
@@ -785,20 +751,16 @@ class Item extends Model
 
     public function stockMovements() { return $this->hasMany(StockMovement::class); }
 
-    // Net inventory quantity
     #[FlowField(method: 'sum', relation: 'stockMovements', column: 'quantity')]
     protected function inventoryQuantity(): Attribute { ... }
 
-    // Inbound stock only
     #[FlowField(method: 'sum', relation: 'stockMovements', column: 'quantity',
         where: ['movement_type' => 'purchase'])]
     protected function totalReceived(): Attribute { ... }
 
-    // How many distinct movement types have occurred
     #[FlowField(method: 'count', relation: 'stockMovements', column: 'movement_type', distinct: true)]
     protected function distinctMovementTypeCount(): Attribute { ... }
 
-    // Movements in a specific quantity range
     #[FlowField(method: 'count', relation: 'stockMovements',
         where: ['quantity' => ['between', 1, 100]])]
     protected function smallBatchMovementCount(): Attribute { ... }
@@ -825,7 +787,6 @@ class Tenant extends Model
     #[FlowField(method: 'exists', relation: 'invoices', where: ['status' => 'overdue'])]
     protected function hasOverdueInvoices(): Attribute { ... }
 
-    // Latest invoice status via Lookup
     #[FlowField(method: 'lookup', relation: 'invoices', column: 'status', ofMany: 'latest')]
     protected function latestInvoiceStatus(): Attribute { ... }
 }
@@ -834,8 +795,6 @@ class Tenant extends Model
 ### Content Platform: Polymorphic Comments
 
 ```php
-// Post and Video both receive comments polymorphically
-
 class Post extends Model
 {
     use HasFlowFields;
@@ -865,12 +824,10 @@ class Video extends Model
     protected function commentCount(): Attribute { ... }
 }
 
-// Comment invalidates whichever parent it belongs to
 class Comment extends Model
 {
     use InvalidatesFlowFields;
 
-    protected array $flowFieldTargets     = [];
     protected array $morphFlowFieldTargets = ['commentable'];
 
     public function commentable()
@@ -879,110 +836,57 @@ class Comment extends Model
     }
 }
 
-// Usage
 $post->comment_count;  // 12
-$video->comment_count; // 3 (completely isolated — no cross-type bleed)
+$video->comment_count; // 3 (isolated per morph type)
 
-// Moving a comment: both old and new parent caches are invalidated
 $comment->update(['commentable_type' => Video::class, 'commentable_id' => $video->id]);
+// Invalidates both Post and Video after commit
 ```
-
----
-
-## How Cache Keys Work
-
-FlowField cache keys follow a predictable pattern:
-
-```
-{prefix}:{table}:{id}:{field_name}
-
-Examples:
-  flowfield:customers:42:balance
-  flowfield:customers:42:entry_count
-  flowfield:posts:7:comment_count
-```
-
-The `cacheKey` attribute parameter overrides `{field_name}`:
-
-```php
-#[FlowField(method: 'sum', relation: 'entries', column: 'amount', cacheKey: 'bal')]
-protected function balance(): Attribute { ... }
-// Key: flowfield:customers:42:bal
-```
-
----
 
 ## Limitations
 
-- **Eventual consistency** — There's a brief window between a write and cache invalidation. For most applications this is negligible.
-- **In-memory cache recommended** — Redis or Memcached are strongly recommended. File or database cache stores defeat the purpose.
-- **No cross-database relations** — FlowFields rely on standard Eloquent relationships within a single database connection.
-- **`ofMany` is for `hasMany` only** — The `ofMany` shorthand does not support polymorphic (`morphMany`) relations. Define a dedicated `hasOne()->ofMany()` method instead.
-- **`lookup` + `orderByFlowField` not supported** — Ordering by a single-value lookup via correlated subquery is not meaningful. Order by the related model's column directly.
-- **Morph map aliases** — If you use Laravel's `Relation::morphMap()`, ensure the stored type string matches what `class_uses_recursive()` receives. Using full class names (the default) always works.
-
----
+- **Eventual consistency**: there is a brief window between a database commit and cache invalidation.
+- **No live-query fallback on cache outages**: cache driver exceptions during `get`, `put`, `remember`, or invalidation propagate. Only tag-support detection (`usesTags()`) catches exceptions and falls back to untagged mode.
+- **Mass query operations bypass Eloquent events**: `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL queries do not trigger `InvalidatesFlowFields`. Use a finite TTL or `flowfield:flush` / `flowfield:warm` when bulk-writing outside model events.
+- **In-memory cache recommended**: Redis or Memcached are suited for FlowField reads; file or database stores add I/O overhead.
+- **Single-hop invalidation**: `InvalidatesFlowFields` only invalidates direct parents declared on the mutated model.
+- **No cross-database relations**: FlowFields rely on standard Eloquent relationships on a single connection.
+- **`ofMany` supports non-morph `HasOneOrMany` only**: define a dedicated `hasOne()->ofMany()` relation for polymorphic models.
+- **`lookup` with `orderByFlowField()` is not supported**: order by the related model's column directly.
+- **`BelongsToMany` / `HasManyThrough` sorting**: `orderByFlowField()` requires a `HasOneOrMany` relation.
 
 ## Based on
 
-This project is a fork of
-[openplain/laravel-flowfield](https://github.com/openplain/laravel-flowfield).
-
-The original project is created and maintained by [Openplain](https://openplain.dev)
-and is licensed under the MIT License.
-
-This fork contains modifications and enhancements maintained by
-[schtzie](https://github.com/schtzie).
-
----
+This project is a fork of [openplain/laravel-flowfield](https://github.com/openplain/laravel-flowfield), originally created by [Openplain](https://openplain.dev) under the MIT License, with modifications and enhancements maintained by [schtzie](https://github.com/schtzie).
 
 ## Inspiration
 
-This package implements the **FlowField** concept from Microsoft Dynamics NAV/Business Central — virtual fields that display computed aggregates (Sum, Count, Average, Min, Max, Exist, Lookup) without storing the result in the table.
+References for the Dynamics NAV / Business Central FlowField concept:
 
-The performance layer behind FlowFields has evolved over the decades:
-
-- **SIFT** (Sum Index Field Technology) — the original optimization for Sum fields. On SQL Server, SIFT creates **indexed views** — materialized aggregates maintained automatically by the database engine on every insert/update/delete.
-- **NCCI** (Nonclustered Columnstore Indexes) — the modern successor to SIFT in Business Central. A single columnstore index covers all aggregation scenarios with less write overhead.
-
-We take a different approach: **cache as the performance layer**. Where Navision/Business Central relies on SQL Server features, we use Redis or Memcached. The tradeoff is simplicity — no database schema changes, works with any database — at the cost of eventual consistency during the brief invalidation window.
-
-For the curious:
 - [FlowFields overview](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-flowfields)
 - [SIFT technology](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-sift-technology)
 - [SIFT and SQL Server](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-sift-and-sql-server)
 - [Migrating from SIFT to NCCI](https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/devenv-migrating-from-sift-to-ncci)
 
----
-
-## Testing
+## Testing and Code Style
 
 ```bash
 composer test
+composer lint:check
 ```
 
 ## Contributing
 
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Security
 
-If you discover a security vulnerability, please email security@openplain.dev. All security vulnerabilities will be promptly addressed.
-
-**Please do not** open public issues for security vulnerabilities.
+Please report security vulnerabilities privately through GitHub Security Advisories for [schtzie/laravel-flowfield](https://github.com/schtzie/laravel-flowfield/security/advisories) rather than opening a public issue.
 
 ## Contributors
 
 [![Contributors](https://contrib.rocks/image?repo=schtzie/laravel-flowfield)](https://github.com/schtzie/laravel-flowfield/graphs/contributors)
 
-*Contributions of any size are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for details.*
-
----
-
 ## License
 
-The MIT License (MIT). Please see [License File](LICENSE.md) for more information.
-
----
-
-Built with ❤️ by [schtzie](https://github.com/schtzie)
+The MIT License (MIT). See [LICENSE.md](LICENSE.md) for details.
