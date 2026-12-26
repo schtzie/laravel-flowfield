@@ -11,6 +11,7 @@ use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 use Throwable;
+use WeakMap;
 
 /**
  * Manages cache reads, writes, tag resolution, connection-scoped key generation,
@@ -29,6 +30,14 @@ class FlowFieldCache
 
     /** @var array<string, mixed> */
     protected static array $l1Cache = [];
+
+    /**
+     * Tracks pending Laravel 10 withFlowFields() fallback registrations per event dispatcher
+     * across all models so request resets clear pending fields without stacking listeners.
+     *
+     * @var WeakMap<object, array<class-string, array<int, string>|null>>|null
+     */
+    protected static ?WeakMap $retrievedFallbackState = null;
 
     private const CACHE_MISS = '__flowfield_miss__';
 
@@ -55,7 +64,7 @@ class FlowFieldCache
 
     /**
      * Clear memoized model metadata, trait checks, tag-support flags, and the L1 in-request cache
-     * (useful for Octane request boundaries or runtime config switches).
+     * (useful for runtime config switches, multi-tenant switching, or tests).
      *
      * @return void
      */
@@ -65,6 +74,74 @@ class FlowFieldCache
         static::$usesTagsCache = [];
         static::$usesFlowFieldsCache = [];
         static::$l1Cache = [];
+        static::clearPendingRetrievedFallbacks();
+    }
+
+    /**
+     * Clear only the in-request L1 cache while keeping immutable trait and model metadata warm.
+     *
+     * @return void
+     */
+    public static function flushL1(): void
+    {
+        static::$l1Cache = [];
+    }
+
+    /**
+     * Record pending Laravel 10 retrieved-fallback fields for a dispatcher and model class.
+     *
+     * Returns true when a listener still needs to be registered on the dispatcher.
+     *
+     * @param  object  $dispatcher
+     * @param  class-string<Model>  $modelClass
+     * @param  array<int, string>  $fields
+     * @return bool
+     */
+    public static function recordRetrievedFallback(object $dispatcher, string $modelClass, array $fields): bool
+    {
+        static::$retrievedFallbackState ??= new WeakMap;
+        $state = static::$retrievedFallbackState[$dispatcher] ?? [];
+        $alreadyRegistered = array_key_exists($modelClass, $state);
+        $state[$modelClass] = $fields;
+        static::$retrievedFallbackState[$dispatcher] = $state;
+
+        return ! $alreadyRegistered;
+    }
+
+    /**
+     * Fetch pending Laravel 10 retrieved-fallback fields for a dispatcher and model class.
+     *
+     * @param  object  $dispatcher
+     * @param  class-string<Model>  $modelClass
+     * @return array<int, string>|null
+     */
+    public static function getPendingRetrievedFallback(object $dispatcher, string $modelClass): ?array
+    {
+        if (static::$retrievedFallbackState === null) {
+            return null;
+        }
+
+        return static::$retrievedFallbackState[$dispatcher][$modelClass] ?? null;
+    }
+
+    /**
+     * Clear pending Laravel 10 retrieved-fallback fields while keeping registration keys
+     * so subsequent requests do not stack duplicate listeners.
+     *
+     * @return void
+     */
+    public static function clearPendingRetrievedFallbacks(): void
+    {
+        if (static::$retrievedFallbackState === null) {
+            return;
+        }
+
+        foreach (static::$retrievedFallbackState as $dispatcher => $state) {
+            foreach (array_keys($state) as $modelClass) {
+                $state[$modelClass] = null;
+            }
+            static::$retrievedFallbackState[$dispatcher] = $state;
+        }
     }
 
     /**

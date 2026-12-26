@@ -10,7 +10,7 @@ Cache-backed aggregate and lookup fields for Laravel Eloquent, declared with PHP
 
 Laravel FlowField lets you define virtual `sum`, `count`, `avg`, `average` (alias for `avg`), `min`, `max`, `exists`, `doesnt_exist`, and `lookup` fields on Eloquent models without adding denormalized columns. Values are computed from Eloquent relationships (including `hasMany`, `hasOne`, `morphMany`, `morphOne`, `belongsToMany`, `morphToMany`, `morphedByMany`, `hasManyThrough`, `hasOneThrough`, `belongsTo`, and `morphTo`), stored in your configured Laravel cache store, and invalidated after commit when related source models are created, updated, deleted, or restored. Use `ttl: 0` when a field must bypass cache and query the database on every read, or `orderByFlowField()` to sort with a correlated subquery or opt-in join.
 
-[Quick Start](#quick-start) · [Attribute Reference](#the-flowfield-attribute-reference) · [Filtering](#filtering) · [Relationships](#relationship-support-matrix) · [Pivot Invalidation](#pivot-invalidation) · [Configuration](#configuration) · [Artisan](#artisan-commands) · [Benchmarks](#benchmarks) · [Testing](#testing-and-code-style)
+[Quick Start](#quick-start) · [Attribute Reference](#the-flowfield-attribute-reference) · [Filtering](#filtering) · [API Resources](#api-resources) · [Relationships](#relationship-support-matrix) · [Pivot Invalidation](#pivot-invalidation) · [Configuration](#configuration) · [Artisan](#artisan-commands) · [Benchmarks](#benchmarks) · [Testing](#testing-and-code-style)
 
 ## Why This Package?
 
@@ -521,6 +521,67 @@ class CustomerResource extends JsonResource
 }
 ```
 
+### API Resources
+
+FlowFields are not appended to `toArray()` or `toJson()`, and the package ships no `JsonResource` subclass. Use `getFlowFieldValues()` inside Laravel resources together with `withFlowFields()` or `FlowFieldCache::warmBatch()` to avoid N+1 queries on collections.
+
+#### Collections and Pagination
+
+Preload FlowFields on the query before wrapping the result with `Resource::collection()`:
+
+```php
+public function index()
+{
+    $customers = Customer::query()
+        ->where('active', true)
+        ->withFlowFields('balance', 'entry_count', 'has_entries')
+        ->orderByFlowField('balance', 'desc')
+        ->paginate(25);
+
+    return CustomerResource::collection($customers);
+}
+```
+
+On Laravel 11+, `withFlowFields()` calls `FlowFieldCache::warmBatch()` via `Builder::afterQuery()`, running one grouped `GROUP BY` query per compatible `(relation, where)` signature and populating the in-request L1 cache so each `toArray()` reads without extra SQL or Redis round-trips. If you already hold a collection or paginator in memory, call `FlowFieldCache::warmBatch($customers, ['balance', 'entry_count'])` (or `$paginator->items()` on Laravel 10) before returning the resource collection.
+
+#### Optional Request-Driven Fields
+
+Filter requested field names through an allowlist so callers can opt into metrics without exposing arbitrary attributes or computing unused fields:
+
+```php
+class CustomerResource extends JsonResource
+{
+    private const ALLOWED_METRICS = ['balance', 'entry_count', 'has_entries', 'latest_entry_type'];
+
+    public function toArray(Request $request): array
+    {
+        $requested = array_values(array_intersect(
+            explode(',', (string) $request->query('metrics', '')),
+            self::ALLOWED_METRICS,
+        ));
+
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            $this->mergeWhen(
+                ! empty($requested),
+                fn () => $this->getFlowFieldValues(...$requested),
+            ),
+        ];
+    }
+}
+```
+
+For list endpoints, apply the same allowlist in the controller and pass `$requested` to `->withFlowFields(...$requested)` before rendering the collection.
+
+#### Serialization Notes
+
+- **`DECIMAL` values**: PDO may return `sum`, `avg`, `min`, and `max` as numeric strings (for example, `'1250.75'`) and `0` when empty. Cast explicitly in `toArray()` when strict JSON numeric types are required (preserving `null` for `avg`, `average`, `min`, and `max`).
+- **Boolean and count fields**: `count` returns `int`; `exists` and `doesnt_exist` return `bool`.
+- **Empty results (`null`, `0`, `false`)**: cached via an internal miss sentinel, so repeated reads do not re-query the database.
+- **`ttl: 0` fields**: always query the database on every access, including after `withFlowFields()`. Avoid putting `ttl: 0` fields on large list endpoints.
+- **Octane / long-running workers**: call `FlowFieldCache::resetMemoizedState()` and `FlowFieldBatch::reset()` at request boundaries when `l1_cache` is enabled.
+
 ### Polymorphic Relations (`morphMany` / `morphOne`)
 
 Define FlowFields on polymorphic parent models using `morphMany` or `morphOne`:
@@ -855,6 +916,55 @@ return [
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`; oldest entry is evicted when full).
 - **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations always use `'subquery'`).
 
+### Laravel Octane (FrankenPHP, Swoole, RoadRunner)
+
+When `laravel/octane` is installed, `FlowFieldServiceProvider` automatically registers `Schtzie\FlowField\Listeners\ResetFlowFieldState` on these lifecycle events:
+
+- `Laravel\Octane\Events\RequestReceived`
+- `Laravel\Octane\Events\TaskReceived`
+- `Laravel\Octane\Events\TickReceived`
+- `Laravel\Octane\Events\OperationTerminated`
+
+On each event, `ResetFlowFieldState` calls `FlowFieldCache::flushL1()`, `FlowFieldCache::clearPendingRetrievedFallbacks()`, and `FlowFieldBatch::reset()`. Immutable trait detection and attribute registries stay warm across requests so workers avoid repeated reflection.
+
+If you register listeners explicitly in `config/octane.php`, reference the class name (never a Closure) so `php artisan config:cache` continues to work:
+
+```php
+use Laravel\Octane\Events\OperationTerminated;
+use Laravel\Octane\Events\RequestReceived;
+use Laravel\Octane\Events\TaskReceived;
+use Laravel\Octane\Events\TickReceived;
+use Schtzie\FlowField\Listeners\ResetFlowFieldState;
+
+return [
+    'listeners' => [
+        RequestReceived::class => [
+            // ...default Octane listeners
+            ResetFlowFieldState::class,
+        ],
+        TaskReceived::class => [
+            // ...default Octane listeners
+            ResetFlowFieldState::class,
+        ],
+        TickReceived::class => [
+            // ...default Octane listeners
+            ResetFlowFieldState::class,
+        ],
+        OperationTerminated::class => [
+            // ...default Octane listeners
+            ResetFlowFieldState::class,
+        ],
+    ],
+];
+```
+
+Runtime guidance:
+
+- **Shared L2 cache required**: configure Redis or Memcached for `flowfield.cache.store`. Do not use `array` on Octane because each worker owns an isolated memory array.
+- **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache` and `$usesTagsCache` are cleared alongside L1 values.
+- **Swoole coroutine mode**: concurrent coroutines inside one worker share PHP static arrays (`$l1Cache` and `FlowFieldBatch`). Set `FLOWFIELD_L1_CACHE=false` and avoid `FlowFieldBatch::defer()` across coroutine yields.
+- **FrankenPHP worker mode, RoadRunner, and Swoole non-coroutine (`SWOOLE_PROCESS`)**: safe with automatic `ResetFlowFieldState` registration and a shared L2 cache store.
+
 ## Artisan Commands
 
 Both commands discover concrete `App\Models\*` classes using `HasFlowFields` under `app_path('Models')` and iterate records via `chunkById(200)`. Models outside `app/Models` must be passed explicitly.
@@ -1053,7 +1163,7 @@ $comment->update(['commentable_type' => Video::class, 'commentable_id' => $video
 - **No cross-database relations**: FlowFields rely on standard Eloquent relationships on a single connection.
 - **No dot-notation nested relations**: `relation` must name a single Eloquent relationship method (use `hasManyThrough` / `hasOneThrough` for 2 hops). See [Why Dot-Notation Relationships Are Not Supported](#why-dot-notation-relationships-are-not-supported).
 - **`lookup` ordering index requirement**: `orderByFlowField()` on `lookup` / `ofMany` fields runs a correlated `ORDER BY ... LIMIT 1` subquery per parent row; add a composite index covering `(foreign_key, order_column, primary_key)` on large tables.
-- **Long-running workers (Octane)**: call `FlowFieldCache::resetMemoizedState()` and `FlowFieldBatch::reset()` on request boundaries when using `l1_cache`.
+- **Long-running workers (Octane)**: `ResetFlowFieldState` auto-registers when Octane is installed to clear L1 cache, buffered batches, and pending Laravel 10 `retrieved` fallbacks per operation. On Swoole coroutine mode, set `FLOWFIELD_L1_CACHE=false` and avoid `FlowFieldBatch::defer()` across coroutine yields; on multi-tenant apps switching default connections at runtime, call `FlowFieldCache::resetMemoizedState()`.
 
 ## Based on
 
@@ -1100,17 +1210,18 @@ Additional measured takeaways on 20M rows:
 
 ### MariaDB, PostgreSQL, and Redis (33,530 Rows)
 
-Cross-database verification runs against **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `small` dataset (`33,530` rows, `53 / 53` functional assertions passing on both database engines). See [benchmarks/PERFORMANCE_REPORT-mariadb.md](benchmarks/PERFORMANCE_REPORT-mariadb.md) and [benchmarks/PERFORMANCE_REPORT-pgsql.md](benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
+Cross-database verification runs against **SQLite `3.54.1`**, **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `small` dataset (`33,530` rows, `65 / 65` functional assertions passing on all three database engines). See [benchmarks/PERFORMANCE_REPORT-sqlite.md](benchmarks/PERFORMANCE_REPORT-sqlite.md), [benchmarks/PERFORMANCE_REPORT-mariadb.md](benchmarks/PERFORMANCE_REPORT-mariadb.md), and [benchmarks/PERFORMANCE_REPORT-pgsql.md](benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
 
 | Scenario | MariaDB `12.3.4` | PostgreSQL `18.6` |
 |---|---:|---:|
-| Warm L1 over Redis (`100 x 2` reads) | `16.00 ms` (`p50=0.094 ms`) | `49.18 ms` (`p50=0.252 ms`) |
-| Warm L2 Redis tagged (`100 x 2` reads) | `203.09 ms` (`p50=1.919 ms`) | `349.61 ms` (`p50=3.357 ms`) |
-| Warm L2 `file` untagged (`100 x 2` reads) | `542.11 ms` (`p50=5.126 ms`) | `1,230.11 ms` (`p50=10.889 ms`) |
-| Redis mass writes, unbatched (100 rows) | `3,715.66 ms` (`500` tag flushes) | `4,060.18 ms` (`500` tag flushes) |
-| Redis mass writes, `FlowFieldBatch::defer()` | `2,207.21 ms` (`3` tag flushes) | `2,598.95 ms` (`3` tag flushes) |
-| `flowfield:warm` (50 items, Redis vs `file`) | `750.23 ms` vs `2,687.79 ms` | `678.55 ms` vs `5,172.60 ms` |
-| `flowfield:flush` (50 items, Redis vs `file`) | `179.72 ms` vs `1,340.24 ms` | `180.08 ms` vs `1,666.13 ms` |
+| Warm L1 over Redis (`100 x 2` reads) | `25.05 ms` (`p50=0.163 ms`) | `23.26 ms` (`p50=0.131 ms`) |
+| Warm L2 Redis tagged (`100 x 2` reads) | `775.41 ms` (`p50=6.978 ms`) | `276.18 ms` (`p50=2.537 ms`) |
+| Warm L2 `file` untagged (`100 x 2` reads) | `5,215.60 ms` (`p50=48.434 ms`) | `419.52 ms` (`p50=3.955 ms`) |
+| Extended `calculateBatch()` (100 customers, BTM/HMT/HOT) | `91.48 ms` (`3` queries, `0` `pivot_`) | `207.69 ms` (`3` queries, `0` `pivot_`) |
+| Redis mass writes, unbatched (100 rows) | `1,940.03 ms` (`500` tag flushes) | `16,634.28 ms` (`500` tag flushes) |
+| Redis mass writes, `FlowFieldBatch::defer()` | `1,534.17 ms` (`3` tag flushes) | `10,990.50 ms` (`3` tag flushes) |
+| `flowfield:warm` (50 items, Redis vs `file`) | `461.03 ms` vs `2,618.94 ms` | `3,057.90 ms` vs `17,604.57 ms` |
+| `flowfield:flush` (50 items, Redis vs `file`) | `106.92 ms` vs `837.62 ms` | `670.76 ms` vs `7,844.15 ms` |
 
 Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `FlowFieldCalculator::calculateMany()` against `BelongsToMany` pivot-column leakage in multi-aggregate `SELECT` queries, and confirmed on live Redis that single-field `flushFlowFields()` leaves sibling fields intact while `FlowFieldCache::flush()` preserves unrelated application keys. Note that single-run numbers reflect local container I/O variance at capture time.
 

@@ -2,9 +2,11 @@
 
 namespace Schtzie\FlowField;
 
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\ServiceProvider;
 use Schtzie\FlowField\Console\Commands\FlowFieldFlushCommand;
 use Schtzie\FlowField\Console\Commands\FlowFieldWarmCommand;
+use Schtzie\FlowField\Listeners\ResetFlowFieldState;
 
 /**
  * Registers default FlowField configuration, the publishable config tag,
@@ -39,6 +41,31 @@ class FlowFieldServiceProvider extends ServiceProvider
                 FlowFieldWarmCommand::class,
                 FlowFieldFlushCommand::class,
             ]);
+        }
+
+        $this->registerOctaneListeners();
+    }
+
+    /**
+     * Register ResetFlowFieldState on Laravel Octane lifecycle events when Octane is installed.
+     *
+     * @return void
+     */
+    protected function registerOctaneListeners(): void
+    {
+        $events = [
+            'Laravel\Octane\Events\RequestReceived',
+            'Laravel\Octane\Events\TaskReceived',
+            'Laravel\Octane\Events\TickReceived',
+            'Laravel\Octane\Events\OperationTerminated',
+        ];
+
+        $dispatcher = $this->app->make(Dispatcher::class);
+
+        foreach ($events as $event) {
+            if (class_exists($event)) {
+                $dispatcher->listen($event, ResetFlowFieldState::class);
+            }
         }
     }
 }

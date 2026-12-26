@@ -18,7 +18,6 @@ use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
-use WeakMap;
 
 /**
  * Resolves #[FlowField] attributes on an Eloquent model and serves reads
@@ -29,14 +28,6 @@ trait HasFlowFields
 {
     /** @var array<class-string, array<string, FlowFieldDefinition>> */
     protected static array $flowFieldRegistry = [];
-
-    /**
-     * Tracks pending withFlowFields() fallback registrations per event dispatcher
-     * so Laravel 10 does not stack listeners or skip fresh dispatchers across tests.
-     *
-     * @var WeakMap<object, array<class-string, array<int, string>>>|null
-     */
-    protected static ?WeakMap $retrievedFallbackState = null;
 
     /**
      * Populate the per-class FlowField definition registry when the model boots.
@@ -194,19 +185,15 @@ trait HasFlowFields
             return;
         }
 
-        static::$retrievedFallbackState ??= new WeakMap;
-        $state = static::$retrievedFallbackState[$dispatcher] ?? [];
-        $alreadyRegistered = array_key_exists($modelClass, $state);
-        $state[$modelClass] = $fields;
-        static::$retrievedFallbackState[$dispatcher] = $state;
+        $shouldRegister = FlowFieldCache::recordRetrievedFallback($dispatcher, $modelClass, $fields);
 
-        if (! $alreadyRegistered) {
+        if ($shouldRegister) {
             $modelClass::retrieved(function (Model $model) use ($modelClass, $dispatcher): void {
                 if ($model::class !== $modelClass) {
                     return;
                 }
 
-                $pending = static::$retrievedFallbackState[$dispatcher][$modelClass] ?? null;
+                $pending = FlowFieldCache::getPendingRetrievedFallback($dispatcher, $modelClass);
 
                 if ($pending !== null) {
                     $model->calcFlowFields(...$pending);
