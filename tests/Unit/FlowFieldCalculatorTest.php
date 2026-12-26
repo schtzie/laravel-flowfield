@@ -161,6 +161,97 @@ class FlowFieldCalculatorTest extends TestCase
         $this->assertFalse($result);
     }
 
+    public function test_doesnt_exist_aggregation_returns_false(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'has_no_entries',
+            method: 'doesnt_exist',
+            relation: 'entries',
+            column: '*',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+        );
+
+        $this->assertFalse(FlowFieldCalculator::calculate($this->customer, $definition));
+    }
+
+    public function test_doesnt_exist_aggregation_returns_true(): void
+    {
+        $emptyCustomer = TestCustomer::create(['name' => 'Empty']);
+
+        $definition = new FlowFieldDefinition(
+            name: 'has_no_entries',
+            method: 'doesnt_exist',
+            relation: 'entries',
+            column: '*',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+        );
+
+        $this->assertTrue(FlowFieldCalculator::calculate($emptyCustomer, $definition));
+    }
+
+    public function test_average_alias_matches_avg(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'average_amount',
+            method: 'average',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+        );
+
+        $result = FlowFieldCalculator::calculate($this->customer, $definition);
+
+        $this->assertEqualsWithDelta(83.67, (float) $result, 0.01);
+    }
+
+    public function test_sum_with_distinct(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Distinct Sum']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 100, 'type' => 'invoice']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 100, 'type' => 'invoice']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 50, 'type' => 'invoice']);
+
+        $definition = new FlowFieldDefinition(
+            name: 'distinct_sum',
+            method: 'sum',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+            distinct: true,
+        );
+
+        $this->assertEquals(150.0, (float) FlowFieldCalculator::calculate($customer, $definition));
+    }
+
+    public function test_avg_with_distinct(): void
+    {
+        $customer = TestCustomer::create(['name' => 'Distinct Avg']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 100, 'type' => 'invoice']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 100, 'type' => 'invoice']);
+        TestEntry::create(['customer_id' => $customer->id, 'amount' => 200, 'type' => 'invoice']);
+
+        $definition = new FlowFieldDefinition(
+            name: 'distinct_avg',
+            method: 'avg',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+            distinct: true,
+        );
+
+        $this->assertEqualsWithDelta(150.0, (float) FlowFieldCalculator::calculate($customer, $definition), 0.01);
+    }
+
     public function test_where_with_array_values(): void
     {
         $definition = new FlowFieldDefinition(

@@ -4,8 +4,12 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
+use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Grammar;
 use InvalidArgumentException;
@@ -34,14 +38,19 @@ class FlowFieldCalculator
         $definition->applyWhere($query);
 
         return match ($definition->method) {
-            'sum' => $query->sum($definition->column),
+            'sum' => $definition->distinct && $definition->column !== '*'
+                ? $query->distinct()->sum($definition->column)
+                : $query->sum($definition->column),
             'count' => $definition->distinct
                 ? $query->distinct()->count($definition->column)
                 : $query->count($definition->column),
-            'avg' => $query->avg($definition->column),
+            'avg', 'average' => $definition->distinct && $definition->column !== '*'
+                ? $query->distinct()->avg($definition->column)
+                : $query->avg($definition->column),
             'min' => $query->min($definition->column),
             'max' => $query->max($definition->column),
             'exists' => $query->exists(),
+            'doesnt_exist' => ! $query->exists(),
             // Returns null when no related record matches.
             'lookup' => $query->value($definition->column),
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
@@ -105,7 +114,9 @@ class FlowFieldCalculator
 
     /**
      * Compute FlowFieldDefinitions across a batch of same-class parent models using
-     * grouped WHERE fk IN (...) GROUP BY fk queries for compatible HasOneOrMany / MorphOneOrMany aggregates.
+     * grouped WHERE key IN (...) GROUP BY key queries for compatible HasOneOrMany,
+     * MorphOneOrMany, BelongsToMany (including MorphToMany/MorphedByMany),
+     * HasManyThrough, and HasOneThrough aggregates.
      *
      * @param  array<int, Model>  $models
      * @param  array<string, FlowFieldDefinition>  $definitions
@@ -147,7 +158,9 @@ class FlowFieldCalculator
             $first = $group[0];
             $relation = Relation::noConstraints(fn () => $sample->{$first->relation}());
 
-            if (! $relation instanceof HasOneOrMany) {
+            $meta = static::resolveBatchRelationMeta($relation);
+
+            if ($meta === null) {
                 foreach ($group as $def) {
                     $fallbacks[$def->name] = $def;
                 }
@@ -155,7 +168,7 @@ class FlowFieldCalculator
                 continue;
             }
 
-            $localKey = $relation->getLocalKeyName();
+            [$localKey, $groupKey, $query] = $meta;
             $parentKeys = [];
             $localToPrimary = [];
 
@@ -175,27 +188,17 @@ class FlowFieldCalculator
                 continue;
             }
 
-            $foreignKey = $relation->getForeignKeyName();
-            $relatedTable = $relation->getRelated()->getTable();
-            $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
-            $query = $relation->getQuery();
             $grammar = $query->getQuery()->getGrammar();
 
-            if ($relation instanceof MorphOneOrMany) {
-                $morphType = $relation->getMorphType();
-                $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
-                $query->where($qualifiedMorph, $relation->getMorphClass());
-            }
-
-            $query->whereIn($qualifiedFk, $parentKeys);
+            $query->whereIn($groupKey, $parentKeys);
             $first->applyWhere($query);
 
-            $selects = [$grammar->wrap($qualifiedFk).' as __ff_fk'];
+            $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
             foreach ($group as $idx => $def) {
                 $selects[] = static::buildAggregateFragment($def, $grammar)." as __ff_{$idx}";
             }
 
-            $rows = $query->toBase()->selectRaw(implode(', ', $selects))->groupBy($qualifiedFk)->get();
+            $rows = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->groupBy($groupKey)->get();
             $mapped = [];
 
             foreach ($rows as $row) {
@@ -233,6 +236,49 @@ class FlowFieldCalculator
     }
 
     /**
+     * Resolve the parent local key, grouped SQL column, and base query for a batch-groupable relation.
+     *
+     * Returns null for relations that must fall back to per-model calculation.
+     *
+     * @param  Relation<*, *, *>  $relation
+     * @return array{0: string, 1: string, 2: Builder<*>}|null
+     */
+    protected static function resolveBatchRelationMeta(Relation $relation): ?array
+    {
+        if ($relation instanceof HasOneOrMany) {
+            $foreignKey = $relation->getForeignKeyName();
+            $relatedTable = $relation->getRelated()->getTable();
+            $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
+            $query = $relation->getQuery();
+
+            if ($relation instanceof MorphOneOrMany) {
+                $morphType = $relation->getMorphType();
+                $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
+                $query->where($qualifiedMorph, $relation->getMorphClass());
+            }
+
+            return [$relation->getLocalKeyName(), $qualifiedFk, $query];
+        }
+
+        if ($relation instanceof BelongsToMany) {
+            $query = $relation->getQuery();
+
+            // Relation::noConstraints() skips addWhereConstraints(), which carries the morph filter.
+            if ($relation instanceof MorphToMany) {
+                $query->where($relation->qualifyPivotColumn($relation->getMorphType()), $relation->getMorphClass());
+            }
+
+            return [$relation->getParentKeyName(), $relation->getQualifiedForeignPivotKeyName(), $query];
+        }
+
+        if ($relation instanceof HasManyThrough || $relation instanceof HasOneThrough) {
+            return [$relation->getLocalKeyName(), $relation->getQualifiedFirstKeyName(), $relation->getQuery()];
+        }
+
+        return null;
+    }
+
+    /**
      * Check whether a definition can safely be combined into a multi-aggregate SELECT.
      *
      * @param  FlowFieldDefinition  $definition
@@ -244,7 +290,7 @@ class FlowFieldCalculator
             return false;
         }
 
-        if (! in_array($definition->method, ['sum', 'count', 'avg', 'min', 'max', 'exists'], true)) {
+        if (! in_array($definition->method, ['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist'], true)) {
             return false;
         }
 
@@ -263,12 +309,17 @@ class FlowFieldCalculator
         $column = $definition->column === '*' ? '*' : $grammar->wrap($definition->column);
 
         return match ($definition->method) {
-            'sum' => "SUM({$column})",
+            'sum' => $definition->distinct && $definition->column !== '*'
+                ? "SUM(DISTINCT {$column})"
+                : "SUM({$column})",
             'count' => $definition->distinct ? "COUNT(DISTINCT {$column})" : "COUNT({$column})",
-            'avg' => "AVG({$column})",
+            'avg', 'average' => $definition->distinct && $definition->column !== '*'
+                ? "AVG(DISTINCT {$column})"
+                : "AVG({$column})",
             'min' => "MIN({$column})",
             'max' => "MAX({$column})",
             'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
+            'doesnt_exist' => 'CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END',
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
         };
     }
@@ -286,6 +337,7 @@ class FlowFieldCalculator
             'sum' => $raw ?? 0,
             'count' => (int) ($raw ?? 0),
             'exists' => (bool) ($raw ?? false),
+            'doesnt_exist' => (bool) ($raw ?? true),
             default => $raw,
         };
     }

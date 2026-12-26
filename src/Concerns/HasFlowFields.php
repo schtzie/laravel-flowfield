@@ -317,7 +317,7 @@ trait HasFlowFields
             return false;
         }
 
-        return in_array($definition->method, ['sum', 'count', 'avg', 'min', 'max', 'exists'], true);
+        return in_array($definition->method, ['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist'], true);
     }
 
     /**
@@ -370,9 +370,11 @@ trait HasFlowFields
             $join->on("{$joinAlias}.__ff_fk", '=', "{$parentTable}.{$localKey}");
         });
 
-        $orderExpr = in_array($definition->method, ['sum', 'count', 'exists'], true)
-            ? "COALESCE({$joinAlias}.__ff_val, 0) {$dir}"
-            : "{$joinAlias}.__ff_val {$dir}";
+        $orderExpr = match (true) {
+            $definition->method === 'doesnt_exist' => "COALESCE({$joinAlias}.__ff_val, 1) {$dir}",
+            in_array($definition->method, ['sum', 'count', 'exists'], true) => "COALESCE({$joinAlias}.__ff_val, 0) {$dir}",
+            default => "{$joinAlias}.__ff_val {$dir}",
+        };
 
         return $query->orderByRaw($orderExpr);
     }
@@ -460,14 +462,19 @@ trait HasFlowFields
             : $subQuery->getQuery()->getGrammar()->wrap($rawColumn);
 
         return match ($definition->method) {
-            'sum' => "COALESCE(SUM({$column}), 0)",
+            'sum' => $definition->distinct && $definition->column !== '*'
+                ? "COALESCE(SUM(DISTINCT {$column}), 0)"
+                : "COALESCE(SUM({$column}), 0)",
             'count' => $definition->distinct
                 ? "COUNT(DISTINCT {$column})"
                 : "COUNT({$column})",
-            'avg' => "AVG({$column})",
+            'avg', 'average' => $definition->distinct && $definition->column !== '*'
+                ? "AVG(DISTINCT {$column})"
+                : "AVG({$column})",
             'min' => "MIN({$column})",
             'max' => "MAX({$column})",
             'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
+            'doesnt_exist' => 'CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END',
             default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
         };
     }

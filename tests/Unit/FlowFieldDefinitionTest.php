@@ -206,4 +206,112 @@ class FlowFieldDefinitionTest extends TestCase
         $sql = $this->queryWithWhere(['id' => [1, 2, 3]])->toSql();
         $this->assertStringContainsString('in (?, ?, ?)', strtolower($sql));
     }
+
+    public function test_not_in_operator_produces_where_not_in(): void
+    {
+        $query = $this->queryWithWhere(['type' => ['not_in', ['draft', 'void']]]);
+        $this->assertStringContainsString('not in (?, ?)', strtolower($query->toSql()));
+        $this->assertSame(['draft', 'void'], array_slice($query->getBindings(), -2));
+    }
+
+    public function test_not_in_with_wrong_arity_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['type' => ['not_in']]);
+    }
+
+    public function test_not_in_with_non_array_second_arg_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['type' => ['not_in', 'draft']]);
+    }
+
+    public function test_not_between_operator_produces_not_between_condition(): void
+    {
+        $query = $this->queryWithWhere(['amount' => ['not_between', 50, 150]]);
+        $this->assertStringContainsString('not between ? and ?', strtolower($query->toSql()));
+        $this->assertSame([50, 150], array_slice($query->getBindings(), -2));
+    }
+
+    public function test_not_between_with_wrong_arity_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['amount' => ['not_between', 50]]);
+    }
+
+    public function test_date_two_arg_operator(): void
+    {
+        $query = $this->queryWithWhere(['created_at' => ['date', '2026-01-15']]);
+        $sql = strtolower($query->toSql());
+        $this->assertStringContainsString('created_at', $sql);
+        $this->assertStringContainsString('= cast(? as text)', $sql);
+        $this->assertSame(['2026-01-15'], array_slice($query->getBindings(), -1));
+    }
+
+    public function test_date_three_arg_operator(): void
+    {
+        $query = $this->queryWithWhere(['created_at' => ['date', '>=', '2026-01-15']]);
+        $sql = strtolower($query->toSql());
+        $this->assertStringContainsString('created_at', $sql);
+        $this->assertStringContainsString('>= cast(? as text)', $sql);
+        $this->assertSame(['2026-01-15'], array_slice($query->getBindings(), -1));
+    }
+
+    public function test_date_uppercase_is_normalized(): void
+    {
+        $twoArg = $this->queryWithWhere(['created_at' => ['DATE', '2026-01-15']]);
+        $threeArg = $this->queryWithWhere(['created_at' => ['DATE', '<', '2026-02-01']]);
+
+        $this->assertStringContainsString('= cast(? as text)', strtolower($twoArg->toSql()));
+        $this->assertStringContainsString('< cast(? as text)', strtolower($threeArg->toSql()));
+    }
+
+    public function test_date_with_invalid_operator_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['created_at' => ['date', 'like', '2026%']]);
+    }
+
+    public function test_date_with_non_string_operator_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['created_at' => ['date', 123, '2026-01-15']]);
+    }
+
+    public function test_date_with_wrong_arity_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['created_at' => ['date']]);
+    }
+
+    public function test_date_with_too_many_args_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->queryWithWhere(['created_at' => ['date', '=', '2026-01-15', 'extra']]);
+    }
+
+    public function test_uppercase_new_operators_with_wrong_arity_or_type_fall_back_to_where_in(): void
+    {
+        $notIn = $this->queryWithWhere(['type' => ['NOT_IN', 'draft']])->toSql();
+        $notBetween = $this->queryWithWhere(['type' => ['NOT_BETWEEN', 'other']])->toSql();
+        $date = $this->queryWithWhere(['type' => ['DATE', 'a', 'b', 'c']])->toSql();
+
+        $this->assertStringContainsString('in (?, ?)', strtolower($notIn));
+        $this->assertStringContainsString('in (?, ?)', strtolower($notBetween));
+        $this->assertStringContainsString('in (?, ?, ?, ?)', strtolower($date));
+    }
+
+    public function test_get_relevant_columns_includes_not_in_not_between_and_date_columns(): void
+    {
+        $def = $this->makeDefinition([
+            'status' => ['not_in', ['draft', 'void']],
+            'amount' => ['not_between', 10, 20],
+            'posted_at' => ['date', '>=', '2026-01-01'],
+        ]);
+
+        $columns = $def->getRelevantColumns();
+        $this->assertContains('status', $columns);
+        $this->assertContains('amount', $columns);
+        $this->assertContains('posted_at', $columns);
+    }
 }

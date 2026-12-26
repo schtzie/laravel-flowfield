@@ -16,7 +16,12 @@ class FlowFieldDefinition
     /**
      * Comparison operators recognized inside array where values to separate them from whereIn lists.
      */
-    private const OPERATORS = ['>', '<', '>=', '<=', '!=', '<>', 'like', 'between', 'not_null'];
+    private const OPERATORS = ['>', '<', '>=', '<=', '!=', '<>', 'like', 'between', 'not_null', 'not_in', 'not_between', 'date'];
+
+    /**
+     * Comparison operators allowed as the second element of a 3-arg date clause.
+     */
+    private const DATE_OPERATORS = ['=', '>', '<', '>=', '<=', '!=', '<>'];
 
     /**
      * @param  string  $name
@@ -123,7 +128,7 @@ class FlowFieldDefinition
     /**
      * Apply an operator array clause when valid, returning false so callers can fall back to whereIn().
      *
-     * Throws InvalidArgumentException for exact lowercase operators with the wrong element count.
+     * Throws InvalidArgumentException for exact lowercase operators with invalid arity or arguments.
      *
      * @param  Builder<*>|Relation<*, *, *>  $query
      * @param  string  $column
@@ -143,13 +148,37 @@ class FlowFieldDefinition
             return false;
         }
 
+        $count = count($value);
+
+        if ($operator === 'date') {
+            if ($count === 2) {
+                $query->whereDate($column, $value[1]);
+
+                return true;
+            }
+
+            if ($count === 3 && is_string($value[1]) && in_array($value[1], self::DATE_OPERATORS, true)) {
+                $query->whereDate($column, $value[1], $value[2]);
+
+                return true;
+            }
+
+            if ($isExact) {
+                throw new InvalidArgumentException(
+                    "FlowField 'date' operator for column '{$column}' requires 2 elements ['date', value] or 3 elements ['date', operator, value] with a valid comparison operator."
+                );
+            }
+
+            return false;
+        }
+
         $expectedArity = match ($operator) {
-            'between' => 3,
+            'between', 'not_between' => 3,
             'not_null' => 1,
             default => 2,
         };
 
-        if (count($value) !== $expectedArity) {
+        if ($count !== $expectedArity) {
             if ($isExact) {
                 throw new InvalidArgumentException(
                     "FlowField '{$value[0]}' operator for column '{$column}' requires exactly {$expectedArity} elements."
@@ -159,8 +188,20 @@ class FlowFieldDefinition
             return false;
         }
 
+        if ($operator === 'not_in' && ! is_array($value[1])) {
+            if ($isExact) {
+                throw new InvalidArgumentException(
+                    "FlowField 'not_in' operator for column '{$column}' requires its second element to be an array."
+                );
+            }
+
+            return false;
+        }
+
         match ($operator) {
             'between' => $query->whereBetween($column, [$value[1], $value[2]]),
+            'not_between' => $query->whereNotBetween($column, [$value[1], $value[2]]),
+            'not_in' => $query->whereNotIn($column, $value[1]),
             'not_null' => $query->whereNotNull($column),
             default => $query->where($column, $operator, $value[1]),
         };

@@ -8,7 +8,7 @@
 
 Cache-backed aggregate and lookup fields for Laravel Eloquent, declared with PHP 8.1 attributes and invalidated on model events.
 
-Laravel FlowField lets you define virtual `sum`, `count`, `avg`, `min`, `max`, `exists`, and `lookup` fields on Eloquent models without adding denormalized columns. Values are computed from Eloquent relationships (`hasMany`, `hasOne`, `morphMany`, `morphOne`), stored in your configured Laravel cache store, and invalidated after commit when related source models are created, updated, deleted, or restored. Use `ttl: 0` when a field must bypass cache and query the database on every read, or `orderByFlowField()` to sort with a correlated subquery.
+Laravel FlowField lets you define virtual `sum`, `count`, `avg`, `average` (alias for `avg`), `min`, `max`, `exists`, `doesnt_exist`, and `lookup` fields on Eloquent models without adding denormalized columns. Values are computed from Eloquent relationships (including `hasMany`, `hasOne`, `morphMany`, `morphOne`, `belongsToMany`, `morphToMany`, `morphedByMany`, `hasManyThrough`, `hasOneThrough`, `belongsTo`, and `morphTo`), stored in your configured Laravel cache store, and invalidated after commit when related source models are created, updated, deleted, or restored. Use `ttl: 0` when a field must bypass cache and query the database on every read, or `orderByFlowField()` to sort with a correlated subquery or opt-in join.
 
 ## Why This Package?
 
@@ -68,15 +68,15 @@ flowchart LR
 
 | Capability | Implementation | Notes |
 |---|---|---|
-| 7 field methods | `sum`, `count`, `avg`, `min`, `max`, `exists`, `lookup` | Declared via `#[FlowField]` on `protected` or `public` model methods. |
+| Field methods | `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`, `lookup` | Declared via `#[FlowField]` on `protected` or `public` model methods. `average` is an alias for `avg`. |
 | Inline `ofMany` lookup | `latest`, `oldest`, `max`, `min`, `['col', 'agg']` | `lookup` on `HasOneOrMany` and `MorphOneOrMany` relations. Base constraints and `where` apply inside the selection query. |
-| Polymorphic relations | `morphMany`, `morphOne`, `$morphFlowFieldTargets` | Supports `'commentable'` and `['type' => ..., 'id' => ...]`. Resolves `Relation::morphMap()` aliases and invalidates old and new parents on reassignment. |
-| `where` filters | Equality, `null` (`IS NULL`), array (`whereIn`), `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null` | Combined with `AND`. Operator names are matched case-insensitively with arity checks. |
-| Distinct count | `distinct: true` | Uses `distinct()->count($col)` and `COUNT(DISTINCT $col)`. |
+| Polymorphic relations | `morphMany`, `morphOne`, `morphToMany`, `morphedByMany`, `morphTo`, `$morphFlowFieldTargets` | `$morphFlowFieldTargets` supports `'commentable'` and `['type' => ..., 'id' => ...]`, resolves `Relation::morphMap()` aliases, and invalidates old and new parents on reassignment. |
+| `where` filters | Equality, `null` (`IS NULL`), array (`whereIn`), `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_between`, `not_in`, `not_null`, `date` | Combined with `AND`. Operator names are matched case-insensitively with arity checks. |
+| Distinct aggregates | `distinct: true` | Applies to `count`, `sum`, `avg`, and `average` (for `sum`, `avg`, and `average`, requires `column !== '*'`). |
 | Cache control | `ttl` override, `ttl: 0` no-cache, `cacheKey` suffix, `tag_based` config | Keys are `{prefix}:{connection}:{table}:{id}:{field}` with `:` percent-encoded. Tagged writes attach both a root tag and an entity tag. |
 | Transaction-safe invalidation | `InvalidatesFlowFields` hooks `created`, `updated`, `deleted`, `restored` | Defers invalidation and optional selective `auto_warm` via `DB::afterCommit()`. Only invalidates and re-warms fields affected by changed columns, and loads only pointer columns on multi-hop propagation when `auto_warm` is off. |
 | Bulk and manual API | `getFlowFieldValues()`, `calcFlowFields()`, `flushFlowFields()`, `getFlowFieldDefinitions()` | `calcFlowFields()` coalesces compatible aggregates sharing `(relation, where)` via `FlowFieldCalculator::calculateMany()`. `getFlowFieldDefinitions()` is callable statically or on an instance. |
-| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` batches `HasOneOrMany` / `MorphOneOrMany` aggregates via `GROUP BY` (`warmBatch()`) on Laravel 11+ and uses a single guarded `retrieved` fallback per dispatcher on Laravel 10. `orderByFlowField()` supports `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `HasManyThrough`, `HasOneThrough`, `lookup` / `ofMany`, and opt-in `order_by_strategy: 'join'`. |
+| Query scopes | `withFlowFields()`, `orderByFlowField()` | `withFlowFields()` batches `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates via `GROUP BY` (`warmBatch()`) on Laravel 11+, and uses a single guarded `retrieved` fallback per dispatcher on Laravel 10. `orderByFlowField()` supports `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, `HasOneThrough`, `lookup` / `ofMany`, and opt-in `order_by_strategy: 'join'` for `HasOneOrMany` / `MorphOneOrMany` aggregates. |
 | Artisan commands | `flowfield:warm`, `flowfield:flush` | Scan `app/Models` (`App\Models\*`) via `chunkById(200)`. `flowfield:warm` batches aggregates with `warmBatch()`. Both support `--id=0` and reject `--id` without a model argument. |
 
 ## Requirements
@@ -183,18 +183,18 @@ $customer->balance; // 1750.75
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `method` | `string` | *(required)* | `sum`, `count`, `avg`, `min`, `max`, `exists`, or `lookup` |
+| `method` | `string` | *(required)* | `sum`, `count`, `avg`, `average` (alias for `avg`), `min`, `max`, `exists`, `doesnt_exist`, or `lookup` |
 | `relation` | `string` | *(required)* | Name of the Eloquent relationship method |
 | `column` | `string` | `'*'` | Column to aggregate or fetch |
 | `where` | `array` | `[]` | Filter conditions (see [Filtering](#filtering)) |
 | `ttl` | `?int` | `null` | Cache TTL override in seconds; `0` disables caching |
 | `cacheKey` | `?string` | `null` | Custom cache key suffix |
-| `distinct` | `bool` | `false` | Use `COUNT(DISTINCT column)` instead of `COUNT(column)` |
+| `distinct` | `bool` | `false` | Apply `DISTINCT` to `count`, `sum`, `avg`, and `average` (`sum`, `avg`, and `average` require `column !== '*'`) |
 | `ofMany` | `string\|array\|null` | `null` | One-of-many selector for `lookup` fields |
 
 ### Aggregate Methods
 
-All seven Navision FlowField types are supported:
+All seven Navision FlowField types are supported, along with `doesnt_exist` and the `average` alias for `avg`:
 
 ```php
 // Sum: add up all values
@@ -205,9 +205,12 @@ protected function balance(): Attribute { ... }
 #[FlowField(method: 'count', relation: 'entries')]
 protected function entryCount(): Attribute { ... }
 
-// Average
+// Average ('average' is an alias for 'avg')
 #[FlowField(method: 'avg', relation: 'entries', column: 'amount')]
 protected function averageAmount(): Attribute { ... }
+
+#[FlowField(method: 'average', relation: 'entries', column: 'amount')]
+protected function avgAliasAmount(): Attribute { ... }
 
 // Minimum
 #[FlowField(method: 'min', relation: 'entries', column: 'amount')]
@@ -217,16 +220,20 @@ protected function minAmount(): Attribute { ... }
 #[FlowField(method: 'max', relation: 'entries', column: 'amount')]
 protected function maxAmount(): Attribute { ... }
 
-// Exists: boolean indicating whether any related records exist
+// Exists: true when at least one related record matches
 #[FlowField(method: 'exists', relation: 'entries')]
 protected function hasEntries(): Attribute { ... }
+
+// Doesnt exist: true when no related records match
+#[FlowField(method: 'doesnt_exist', relation: 'entries')]
+protected function hasNoEntries(): Attribute { ... }
 
 // Lookup: fetch a single column value from a related record
 #[FlowField(method: 'lookup', relation: 'latestEntry', column: 'status')]
 protected function latestEntryStatus(): Attribute { ... }
 ```
 
-The `lookup` method calls `->value($column)` on the relation query and returns `null` when no related record exists.
+In coalesced (`calculateMany()`) and batched (`calculateBatch()`) queries, `sum` returns `0` when no rows match, `count` returns an integer (`0` when no rows match), `exists` returns `false`, `doesnt_exist` returns `true`, and `avg`, `average`, `min`, and `max` return `null`. The `lookup` method calls `->value($column)` on the relation query and returns `null` when no related record exists.
 
 ### Lookup FlowField
 
@@ -340,14 +347,49 @@ protected function nonZeroEntryCount(): Attribute { ... }
 protected function invoiceCount(): Attribute { ... }
 ```
 
-Supported operators (matched case-insensitively): `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `not_null`.
+Supported operators:
 
-#### Between
+| Operator | Syntax | Arity / argument rule | SQL method |
+|---|---|---|---|
+| `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like` | `['>=', 1000]` | Exactly 2 elements | `where($col, $op, $val)` |
+| `between` | `['between', 100, 999]` | Exactly 3 elements | `whereBetween($col, [$min, $max])` |
+| `not_between` | `['not_between', 100, 999]` | Exactly 3 elements | `whereNotBetween($col, [$min, $max])` |
+| `not_in` | `['not_in', ['draft', 'void']]` | Exactly 2 elements; second element must be an array | `whereNotIn($col, $values)` |
+| `not_null` | `['not_null']` | Exactly 1 element | `whereNotNull($col)` |
+| `date` | `['date', '2026-01-15']` or `['date', '>=', '2026-01-15']` | 2 elements, or 3 elements where element 2 is one of `=`, `>`, `<`, `>=`, `<=`, `!=`, `<>` | `whereDate($col, ...)` |
+
+Operator names are matched case-insensitively. When an exact lowercase operator name has the wrong element count or invalid arguments (for example, a non-array value for `not_in` or an unsupported comparison operator in a 3-element `date` clause), `FlowFieldDefinition` throws `InvalidArgumentException`. Uppercase or mixed-case operator names with wrong arity or invalid arguments (for example, `['NOT_IN', 'draft']` or `['BETWEEN', 10]`) fall back to `whereIn()` instead of throwing.
+
+#### Between and Not Between
 
 ```php
 // WHERE amount BETWEEN 100 AND 999
 #[FlowField(method: 'count', relation: 'entries', where: ['amount' => ['between', 100, 999]])]
 protected function midRangeCount(): Attribute { ... }
+
+// WHERE amount NOT BETWEEN 100 AND 999
+#[FlowField(method: 'count', relation: 'entries', where: ['amount' => ['not_between', 100, 999]])]
+protected function outsideRangeCount(): Attribute { ... }
+```
+
+#### Not In
+
+```php
+// WHERE status NOT IN ('cancelled', 'draft')
+#[FlowField(method: 'count', relation: 'orders', where: ['status' => ['not_in', ['cancelled', 'draft']]])]
+protected function activeOrderCount(): Attribute { ... }
+```
+
+#### Date
+
+```php
+// 2-arg form: WHERE DATE(posted_at) = '2026-01-15'
+#[FlowField(method: 'sum', relation: 'entries', column: 'amount', where: ['posted_at' => ['date', '2026-01-15']])]
+protected function dailyTotal(): Attribute { ... }
+
+// 3-arg form: WHERE DATE(posted_at) >= '2026-01-01'
+#[FlowField(method: 'count', relation: 'entries', where: ['posted_at' => ['date', '>=', '2026-01-01']])]
+protected function entriesSinceNewYear(): Attribute { ... }
 ```
 
 #### `whereNull` and `whereNotNull`
@@ -378,19 +420,25 @@ protected function voidedTotal(): Attribute { ... }
 protected function activeInvoiceTotal(): Attribute { ... }
 ```
 
-### Distinct Count
+### Distinct Aggregates
 
-Set `distinct: true` to count unique values with `COUNT(DISTINCT column)`:
+Set `distinct: true` to apply `DISTINCT` on `count`, `sum`, `avg`, and `average`:
 
 ```php
 // COUNT(DISTINCT movement_type)
 #[FlowField(method: 'count', relation: 'stockMovements', column: 'movement_type', distinct: true)]
 protected function distinctMovementTypeCount(): Attribute { ... }
 
-// COUNT(movement_type)
-#[FlowField(method: 'count', relation: 'stockMovements', column: 'movement_type')]
-protected function movementCount(): Attribute { ... }
+// SUM(DISTINCT amount)
+#[FlowField(method: 'sum', relation: 'entries', column: 'amount', distinct: true)]
+protected function distinctAmountSum(): Attribute { ... }
+
+// AVG(DISTINCT amount) (also works with method: 'average')
+#[FlowField(method: 'avg', relation: 'entries', column: 'amount', distinct: true)]
+protected function distinctAmountAvg(): Attribute { ... }
 ```
+
+For `sum`, `avg`, and `average`, `distinct: true` applies only when `column !== '*'`. For `count`, `distinct: true` is passed to `distinct()->count($column)` / `COUNT(DISTINCT $column)`.
 
 ### No-Cache Mode (`ttl: 0`)
 
@@ -532,6 +580,29 @@ protected array $morphFlowFieldTargets = [
 ];
 ```
 
+### Relationship Support Matrix
+
+| Relationship | `calculate` / `calculateMany` | `calculateBatch` (`withFlowFields` / `flowfield:warm`) | `ofMany` | `orderByFlowField` (`subquery` vs `join`) | `InvalidatesFlowFields` |
+|---|---|---|---|---|---|
+| `HasOne` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
+| `HasMany` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
+| `MorphOne` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
+| `MorphMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
+| `BelongsTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (no back-reference FK on target) |
+| `BelongsToMany` | Yes (coalesced) | Grouped `GROUP BY` (no `pivot_*` columns) | No (throws) | `subquery` only | Manual on `attach`/`detach`/`sync`/`toggle`, or custom `Pivot` |
+| `HasManyThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop via intermediate model |
+| `HasOneThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop via intermediate model |
+| `MorphTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (no back-reference FK on target) |
+| `MorphToMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual on `attach`/`detach`/`sync`/`toggle`, or custom `MorphPivot` |
+| `MorphedByMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual on `attach`/`detach`/`sync`/`toggle`, or custom `MorphPivot` |
+
+Notes on the matrix:
+
+- `ofMany` requires `method: 'lookup'` and throws `InvalidArgumentException` for any relation other than `HasOneOrMany` or `MorphOneOrMany`.
+- `orderByFlowField()` uses the `'join'` strategy only for `HasOneOrMany` and `MorphOneOrMany` aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany`. `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` always use `'subquery'`. `BelongsTo` and `MorphTo` throw `InvalidArgumentException`.
+- `MorphedByMany` extends `MorphToMany`, so `calculateBatch()` applies its pivot morph-type constraint automatically even under `Relation::noConstraints()`.
+- `calculateMany()` and `calculateBatch()` use `->toBase()->select([])->selectRaw(...)` so `BelongsToMany`, `MorphToMany`, and `MorphedByMany` queries do not leak `pivot_*` columns under strict SQL `GROUP BY`.
+
 ### Automatic Invalidation (`InvalidatesFlowFields`)
 
 `InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
@@ -579,6 +650,43 @@ FlowFieldBatch::defer(function () use ($customerIds): void {
 
 - **Column-scoped selective invalidation and warming**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. When relevant columns change on a non-pointer update, only the affected fields are invalidated (and re-warmed when `auto_warm` is enabled). When `auto_warm` is off, multi-hop propagation selects only primary key and foreign/morph pointer columns instead of `SELECT *`.
 - **Foreign key reassignment**: moving a child record to another parent invalidates both the old and new parent after commit.
+
+### Pivot Invalidation
+
+Eloquent's `attach()`, `detach()`, `sync()`, and `toggle()` write directly to the pivot table and bypass model events (`created`, `updated`, `deleted`), so `InvalidatesFlowFields` does not fire automatically for those calls.
+
+Wrap pivot mutations in `FlowFieldBatch::defer()` with `FlowFieldBatch::record()` to deduplicate invalidations and run them after commit, or call `FlowFieldCache::invalidateMany()` directly after the pivot operation:
+
+```php
+use Schtzie\FlowField\Support\FlowFieldBatch;
+use Schtzie\FlowField\Support\FlowFieldCache;
+
+// Option 1: defer and deduplicate invalidations until the batch completes and commits
+FlowFieldBatch::defer(function () use ($post, $tagIds): void {
+    $changes = $post->tags()->sync($tagIds);
+
+    $affectedTagIds = array_merge(
+        $changes['attached'],
+        $changes['detached'],
+        $changes['updated'],
+    );
+
+    FlowFieldBatch::record(Post::class, $post->id);
+
+    foreach ($affectedTagIds as $tagId) {
+        FlowFieldBatch::record(Tag::class, $tagId);
+    }
+});
+
+// Option 2: invalidate immediately after sync()
+$changes = $post->tags()->sync($tagIds);
+$affectedTagIds = array_merge($changes['attached'], $changes['detached'], $changes['updated']);
+
+FlowFieldCache::invalidate(Post::class, $post->id);
+FlowFieldCache::invalidateMany(Tag::class, $affectedTagIds);
+```
+
+As an alternative for single-record pivot operations, attach a custom `Pivot` or `MorphPivot` model with `->using(...)` and add `InvalidatesFlowFields` to that pivot model. Direct model saves and deletes on the pivot class trigger invalidation automatically, while bulk `attach()`, `detach()`, `sync()`, and `toggle()` calls still require explicit invalidation.
 
 ### Manual Operations
 
@@ -640,7 +748,7 @@ foreach ($customers as $customer) {
 }
 ```
 
-On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany` / `MorphOneOrMany` aggregates sharing the same `(relation, where)` into grouped `WHERE fk IN (...) GROUP BY fk` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, or non-`HasOneOrMany` relations). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class. Fields configured with `ttl: 0` still query the database on every read.
+On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates sharing the same `(relation, where)` into grouped `WHERE key IN (...) GROUP BY key` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, `BelongsTo`, and `MorphTo`). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class. Fields configured with `ttl: 0` still query the database on every read.
 
 ### Sorting by FlowField (`orderByFlowField`)
 
@@ -654,14 +762,15 @@ $customers = Customer::where('active', true)
     ->paginate(25);
 ```
 
-- Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
+- Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
+- Supports `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist` (with 0-row parents sorting as `1`), `distinct: true` on `count`/`sum`/`avg`/`average`, and `lookup` / `ofMany`.
 - Supports `order_by_strategy` (`'subquery'` default, or opt-in `'join'` using a derived-table `LEFT JOIN ... GROUP BY` for `HasOneOrMany` / `MorphOneOrMany` aggregates). On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in our 20M-row benchmark.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
-- Constrains morph type automatically for `morphMany` and `morphOne` relations.
+- Constrains morph type automatically for `morphMany`, `morphOne`, `morphToMany`, and `morphedByMany` relations.
 - Aliases the subquery table automatically for self-referencing relations.
 - Validates column identifiers and wraps non-`*` names with the query grammar.
-- Throws `InvalidArgumentException` for wildcard `lookup` columns, unsupported methods, invalid identifiers, or unsupported relations (such as `BelongsTo`).
+- Throws `InvalidArgumentException` for wildcard `lookup` columns, unsupported methods, invalid identifiers, or unsupported relations (`BelongsTo` and `MorphTo`).
 
 ## Configuration
 
@@ -694,7 +803,7 @@ return [
 - **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`; oldest entry is evicted when full).
-- **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, and `Through` relations always use `'subquery'`).
+- **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations always use `'subquery'`).
 
 ## Artisan Commands
 
@@ -888,7 +997,7 @@ $comment->update(['commentable_type' => Video::class, 'commentable_id' => $video
 
 - **Eventual consistency**: there is a brief window between a database commit and cache invalidation.
 - **Fail-open cache fallback is opt-in**: by default (`fail_open: false`), cache driver exceptions propagate. Enable `fail_open: true` with a finite `cache.ttl` to fall back to live SQL queries during cache outages while bounding staleness after recovery.
-- **Mass query operations bypass Eloquent events**: `Model::insert()`, `where()->update()`, `where()->delete()`, and raw SQL queries do not trigger `InvalidatesFlowFields` automatically. Call `FlowFieldCache::invalidateMany()`, `FlowFieldBatch::defer()` with `FlowFieldBatch::record()`, a finite TTL, or `flowfield:flush` / `flowfield:warm` when bulk-writing outside model events.
+- **Mass query and pivot operations bypass Eloquent events**: `Model::insert()`, `where()->update()`, `where()->delete()`, raw SQL queries, and pivot methods (`attach()`, `detach()`, `sync()`, `toggle()`) do not trigger `InvalidatesFlowFields` automatically. Call `FlowFieldCache::invalidateMany()`, `FlowFieldBatch::defer()` with `FlowFieldBatch::record()`, a finite TTL, or `flowfield:flush` / `flowfield:warm` when bulk-writing outside model events. See [Pivot Invalidation](#pivot-invalidation) for an example.
 - **In-memory cache recommended**: Redis or Memcached are suited for FlowField reads; the built-in L1 in-request cache (`l1_cache: true`) reduces repeated lookups inside one request, but file or database stores still add I/O overhead on cold reads.
 - **Bounded multi-hop invalidation**: multi-hop propagation follows parent models that also use `InvalidatesFlowFields` up to `max_invalidation_depth` (default `5`), loading each intermediate parent record.
 - **No cross-database relations**: FlowFields rely on standard Eloquent relationships on a single connection.
