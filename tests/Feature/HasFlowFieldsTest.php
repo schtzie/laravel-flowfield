@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Support\Facades\Cache;
@@ -554,5 +555,200 @@ class HasFlowFieldsTest extends TestCase
         } finally {
             TestCustomer::setEventDispatcher($originalDispatcher);
         }
+    }
+
+    public function test_order_by_flow_field_belongs_to_many_and_through_respect_soft_deletes_scopes(): void
+    {
+        Schema::create('sd_btm_tags', function (Blueprint $table): void {
+            $table->id();
+            $table->string('label');
+            $table->integer('weight')->default(0);
+            $table->softDeletes();
+        });
+
+        Schema::create('sd_btm_customer_tag', function (Blueprint $table): void {
+            $table->foreignId('customer_id')->constrained('test_customers');
+            $table->foreignId('tag_id')->constrained('sd_btm_tags');
+        });
+
+        Schema::create('sd_hmt_projects', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('customer_id')->constrained('test_customers');
+            $table->timestamps();
+        });
+
+        Schema::create('sd_hmt_tasks', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('project_id')->constrained('sd_hmt_projects');
+            $table->integer('points')->default(0);
+            $table->timestamps();
+            $table->softDeletes();
+        });
+
+        $c1 = $this->customer;
+        $c2 = TestCustomer::create(['name' => 'Second Corp']);
+        $c3 = TestCustomer::create(['name' => 'Third Corp']);
+
+        $t1Active = DB::table('sd_btm_tags')->insertGetId(['label' => 'a-active', 'weight' => 100, 'deleted_at' => null]);
+        $t1Trashed = DB::table('sd_btm_tags')->insertGetId(['label' => 'a-trashed', 'weight' => 10, 'deleted_at' => now()]);
+        $t2Active = DB::table('sd_btm_tags')->insertGetId(['label' => 'b-active', 'weight' => 20, 'deleted_at' => null]);
+        $t2Trashed = DB::table('sd_btm_tags')->insertGetId(['label' => 'b-trashed', 'weight' => 200, 'deleted_at' => now()]);
+        $t3Active = DB::table('sd_btm_tags')->insertGetId(['label' => 'c-active', 'weight' => 50, 'deleted_at' => null]);
+
+        DB::table('sd_btm_customer_tag')->insert([
+            ['customer_id' => $c1->id, 'tag_id' => $t1Active],
+            ['customer_id' => $c1->id, 'tag_id' => $t1Trashed],
+            ['customer_id' => $c2->id, 'tag_id' => $t2Active],
+            ['customer_id' => $c2->id, 'tag_id' => $t2Trashed],
+            ['customer_id' => $c3->id, 'tag_id' => $t3Active],
+        ]);
+
+        $p1 = DB::table('sd_hmt_projects')->insertGetId(['customer_id' => $c1->id, 'created_at' => now(), 'updated_at' => now()]);
+        $p2 = DB::table('sd_hmt_projects')->insertGetId(['customer_id' => $c2->id, 'created_at' => now(), 'updated_at' => now()]);
+        $p3 = DB::table('sd_hmt_projects')->insertGetId(['customer_id' => $c3->id, 'created_at' => now(), 'updated_at' => now()]);
+
+        DB::table('sd_hmt_tasks')->insert([
+            ['project_id' => $p1, 'points' => 100, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => null],
+            ['project_id' => $p1, 'points' => 10, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => now()],
+            ['project_id' => $p2, 'points' => 20, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => null],
+            ['project_id' => $p2, 'points' => 200, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => now()],
+            ['project_id' => $p3, 'points' => 50, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => null],
+        ]);
+
+        $tagModel = new class extends Model
+        {
+            use SoftDeletes;
+
+            protected $table = 'sd_btm_tags';
+
+            public $timestamps = false;
+        };
+
+        $projectModel = new class extends Model
+        {
+            protected $table = 'sd_hmt_projects';
+        };
+
+        $taskModel = new class extends Model
+        {
+            use SoftDeletes;
+
+            protected $table = 'sd_hmt_tasks';
+        };
+
+        $customerModel = new class($tagModel::class, $projectModel::class, $taskModel::class) extends TestCustomer
+        {
+            public static string $tagClass;
+
+            public static string $projectClass;
+
+            public static string $taskClass;
+
+            public function __construct(string $tagClass = '', string $projectClass = '', string $taskClass = '', array $attributes = [])
+            {
+                if ($tagClass !== '') {
+                    self::$tagClass = $tagClass;
+                }
+                if ($projectClass !== '') {
+                    self::$projectClass = $projectClass;
+                }
+                if ($taskClass !== '') {
+                    self::$taskClass = $taskClass;
+                }
+
+                parent::__construct($attributes);
+            }
+
+            public function tags()
+            {
+                return $this->belongsToMany(self::$tagClass, 'sd_btm_customer_tag', 'customer_id', 'tag_id');
+            }
+
+            public function tagsWithTrashed()
+            {
+                return $this->belongsToMany(self::$tagClass, 'sd_btm_customer_tag', 'customer_id', 'tag_id')->withTrashed();
+            }
+
+            public function tagsOnlyTrashed()
+            {
+                return $this->belongsToMany(self::$tagClass, 'sd_btm_customer_tag', 'customer_id', 'tag_id')->onlyTrashed();
+            }
+
+            public function tasks()
+            {
+                return $this->hasManyThrough(self::$taskClass, self::$projectClass, 'customer_id', 'project_id');
+            }
+
+            public function tasksWithTrashed()
+            {
+                return $this->hasManyThrough(self::$taskClass, self::$projectClass, 'customer_id', 'project_id')->withTrashed();
+            }
+
+            public function tasksOnlyTrashed()
+            {
+                return $this->hasManyThrough(self::$taskClass, self::$projectClass, 'customer_id', 'project_id')->onlyTrashed();
+            }
+
+            #[FlowField(method: 'sum', relation: 'tags', column: 'weight')]
+            protected function tagWeight(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'sum', relation: 'tagsWithTrashed', column: 'weight')]
+            protected function tagWeightWithTrashed(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'sum', relation: 'tagsOnlyTrashed', column: 'weight')]
+            protected function tagWeightOnlyTrashed(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'sum', relation: 'tasks', column: 'points')]
+            protected function taskPoints(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'sum', relation: 'tasksWithTrashed', column: 'points')]
+            protected function taskPointsWithTrashed(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+
+            #[FlowField(method: 'sum', relation: 'tasksOnlyTrashed', column: 'points')]
+            protected function taskPointsOnlyTrashed(): Attribute
+            {
+                return Attribute::make(get: fn () => null);
+            }
+        };
+
+        // Distinct expected orders prove default, withTrashed(), and onlyTrashed() each apply correctly:
+        // default: Acme(100), Third(50), Second(20)
+        // withTrashed: Second(220), Acme(110), Third(50)
+        // onlyTrashed: Second(200), Acme(10), Third(0)
+        $this->assertSame(['Acme Corp', 'Third Corp', 'Second Corp'], $customerModel::orderByFlowField('tag_weight', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('tag_weight_with_trashed', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('tag_weight_only_trashed', 'desc')->pluck('name')->all());
+
+        // Compare ASC order so onlyTrashed (Third=0, Acme=10, Second=200) is verified distinct from withTrashed (Third=50, Acme=110, Second=220)
+        // using a where filter isn't needed if we inspect exact SQL bindings / non-trashed exclusion:
+        $this->assertSame(['Acme Corp', 'Third Corp', 'Second Corp'], $customerModel::orderByFlowField('task_points', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('task_points_with_trashed', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('task_points_only_trashed', 'desc')->pluck('name')->all());
+
+        // Assert onlyTrashed actually excludes active rows by giving Third a huge active row that must be ignored in onlyTrashed
+        $t3Huge = DB::table('sd_btm_tags')->insertGetId(['label' => 'c-huge-active', 'weight' => 999, 'deleted_at' => null]);
+        DB::table('sd_btm_customer_tag')->insert(['customer_id' => $c3->id, 'tag_id' => $t3Huge]);
+        DB::table('sd_hmt_tasks')->insert(['project_id' => $p3, 'points' => 999, 'created_at' => now(), 'updated_at' => now(), 'deleted_at' => null]);
+
+        // withTrashed: Third(1049), Second(220), Acme(110); onlyTrashed: Second(200), Acme(10), Third(0)
+        $this->assertSame(['Third Corp', 'Second Corp', 'Acme Corp'], $customerModel::orderByFlowField('tag_weight_with_trashed', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('tag_weight_only_trashed', 'desc')->pluck('name')->all());
+        $this->assertSame(['Third Corp', 'Second Corp', 'Acme Corp'], $customerModel::orderByFlowField('task_points_with_trashed', 'desc')->pluck('name')->all());
+        $this->assertSame(['Second Corp', 'Acme Corp', 'Third Corp'], $customerModel::orderByFlowField('task_points_only_trashed', 'desc')->pluck('name')->all());
     }
 }

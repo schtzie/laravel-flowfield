@@ -272,12 +272,26 @@ trait HasFlowFields
                 $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
             }
         } elseif ($relation instanceof BelongsToMany || $relation instanceof HasManyThrough || $relation instanceof HasOneThrough) {
-            $subQuery = $relation->getRelationExistenceQuery($relation->getRelated()->newQuery(), $query);
+            $relationQuery = $relation->getQuery();
+            $removedScopes = $relationQuery->removedScopes();
+            $relatedQuery = $relation->getRelated()->newQuery();
+
+            if (! empty($removedScopes)) {
+                $relatedQuery->withoutGlobalScopes($removedScopes);
+            }
+
+            $subQuery = $relation->getRelationExistenceQuery($relatedQuery, $query);
             $subQuery->getQuery()->columns = null;
             $from = $subQuery->getQuery()->from;
             $subTable = is_string($from) && stripos($from, ' as ') !== false
                 ? trim(preg_split('/\s+as\s+/i', $from)[1])
                 : $relation->getRelated()->getTable();
+
+            $baseQuery = $relationQuery->getQuery();
+            if (! empty($baseQuery->wheres)) {
+                $subQuery->getQuery()->wheres = array_merge($subQuery->getQuery()->wheres, $baseQuery->wheres);
+                $subQuery->getQuery()->addBinding($baseQuery->getRawBindings()['where'] ?? [], 'where');
+            }
         } else {
             throw new InvalidArgumentException(
                 "FlowField 'orderByFlowField' requires a HasOneOrMany, BelongsToMany, HasManyThrough, or HasOneThrough relation. "

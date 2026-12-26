@@ -330,7 +330,9 @@ class FlowFieldCalculator
             );
         }
 
-        $unconstrainedQuery = $relation->getQuery()->getQuery();
+        $relationQuery = $relation->getQuery();
+        $removedScopes = $relationQuery->removedScopes();
+        $unconstrainedQuery = $relationQuery->getQuery();
         $baseWheres = $unconstrainedQuery->wheres;
         $baseBindings = $unconstrainedQuery->getRawBindings()['where'] ?? [];
 
@@ -339,11 +341,18 @@ class FlowFieldCalculator
         $localKey = $relation->getLocalKeyName();
 
         $hasOne = $parent->hasOne($relatedClass, $foreignKey, $localKey);
+        if (! empty($removedScopes)) {
+            $hasOne->getQuery()->withoutGlobalScopes($removedScopes);
+        }
         $keyName = $hasOne->getRelated()->getKeyName();
 
         // Apply base relation constraints and definition filters inside the subquery
         // so ofMany selects the best matching record rather than filtering after selection.
-        $applyConstraints = function (Builder $subQuery) use ($definition, $baseWheres, $baseBindings): void {
+        $applyConstraints = function (Builder $subQuery) use ($definition, $removedScopes, $baseWheres, $baseBindings): void {
+            if (! empty($removedScopes)) {
+                $subQuery->withoutGlobalScopes($removedScopes);
+            }
+
             if (! empty($baseWheres)) {
                 $subQuery->getQuery()->wheres = array_merge($subQuery->getQuery()->wheres, $baseWheres);
                 $subQuery->getQuery()->addBinding($baseBindings, 'where');

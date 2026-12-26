@@ -2,8 +2,12 @@
 
 namespace Schtzie\FlowField\Tests\Feature;
 
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
@@ -466,5 +470,177 @@ class OfManyFlowFieldTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         FlowFieldCalculator::calculate($this->customer, $definition);
+    }
+
+    public function test_of_many_respects_soft_deletes_default_with_trashed_and_only_trashed(): void
+    {
+        $active = TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 100, 'type' => 'invoice',
+        ]));
+        $trashed = TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $this->customer->id, 'amount' => 999, 'type' => 'credit',
+        ]));
+        TestEntry::withoutEvents(fn () => $trashed->delete());
+
+        $model = new class extends TestCustomer
+        {
+            public function entriesWithTrashed()
+            {
+                return $this->hasMany(TestEntry::class, 'customer_id')->withTrashed();
+            }
+
+            public function entriesOnlyTrashed()
+            {
+                return $this->hasMany(TestEntry::class, 'customer_id')->onlyTrashed();
+            }
+        };
+
+        $record = $model::findOrFail($this->customer->id);
+
+        $defaultDef = new FlowFieldDefinition(
+            name: 'latest_active',
+            method: 'lookup',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+        $withTrashedDef = new FlowFieldDefinition(
+            name: 'latest_with_trashed',
+            method: 'lookup',
+            relation: 'entriesWithTrashed',
+            column: 'amount',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+        $onlyTrashedDef = new FlowFieldDefinition(
+            name: 'latest_only_trashed',
+            method: 'lookup',
+            relation: 'entriesOnlyTrashed',
+            column: 'amount',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+        $withTrashedWhereDef = new FlowFieldDefinition(
+            name: 'latest_invoice_with_trashed',
+            method: 'lookup',
+            relation: 'entriesWithTrashed',
+            column: 'amount',
+            where: ['type' => 'invoice'],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->assertEquals(100, (float) FlowFieldCalculator::calculate($record, $defaultDef));
+        $this->assertEquals(999, (float) FlowFieldCalculator::calculate($record, $withTrashedDef));
+        $this->assertEquals(999, (float) FlowFieldCalculator::calculate($record, $onlyTrashedDef));
+        $this->assertEquals(100, (float) FlowFieldCalculator::calculate($record, $withTrashedWhereDef));
+
+        // When no trashed rows exist, onlyTrashed() must return null
+        $other = $model::create(['name' => 'No Trashed']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $other->id, 'amount' => 50, 'type' => 'invoice',
+        ]));
+
+        $this->assertNull(FlowFieldCalculator::calculate($other, $onlyTrashedDef));
+        $this->assertEquals($active->amount, (float) FlowFieldCalculator::calculate($record, $defaultDef));
+    }
+
+    public function test_of_many_morph_respects_soft_deletes_with_trashed_and_only_trashed(): void
+    {
+        Schema::create('sd_morph_comments', function (Blueprint $table): void {
+            $table->id();
+            $table->morphs('commentable');
+            $table->string('body');
+            $table->timestamps();
+            $table->softDeletes();
+        });
+
+        $commentModel = new class extends Model
+        {
+            use SoftDeletes;
+
+            protected $table = 'sd_morph_comments';
+
+            protected $guarded = [];
+        };
+
+        $post = TestPost::create(['title' => 'SoftDelete Post']);
+
+        $activeId = DB::table('sd_morph_comments')->insertGetId([
+            'commentable_type' => TestPost::class,
+            'commentable_id' => $post->id,
+            'body' => 'Active comment',
+            'created_at' => now(),
+            'updated_at' => now(),
+            'deleted_at' => null,
+        ]);
+        DB::table('sd_morph_comments')->insert([
+            'commentable_type' => TestPost::class,
+            'commentable_id' => $post->id,
+            'body' => 'Trashed comment',
+            'created_at' => now(),
+            'updated_at' => now(),
+            'deleted_at' => now(),
+        ]);
+
+        $postModel = new class($commentModel::class) extends TestPost
+        {
+            public static string $commentClass;
+
+            public function __construct(string $commentClass = '', array $attributes = [])
+            {
+                if ($commentClass !== '') {
+                    self::$commentClass = $commentClass;
+                }
+
+                parent::__construct($attributes);
+            }
+
+            public function sdComments()
+            {
+                return $this->morphMany(self::$commentClass, 'commentable', null, null, 'id');
+            }
+
+            public function sdCommentsWithTrashed()
+            {
+                return $this->morphMany(self::$commentClass, 'commentable', null, null, 'id')->withTrashed();
+            }
+
+            public function sdCommentsOnlyTrashed()
+            {
+                return $this->morphMany(self::$commentClass, 'commentable', null, null, 'id')->onlyTrashed();
+            }
+
+            public function getMorphClass()
+            {
+                return TestPost::class;
+            }
+        };
+
+        $record = $postModel::findOrFail($post->id);
+
+        $makeDef = fn (string $rel) => new FlowFieldDefinition(
+            name: "latest_{$rel}",
+            method: 'lookup',
+            relation: $rel,
+            column: 'body',
+            where: [],
+            ttl: 0,
+            cacheKey: null,
+            ofMany: 'latest',
+        );
+
+        $this->assertGreaterThan(0, $activeId);
+        $this->assertSame('Active comment', FlowFieldCalculator::calculate($record, $makeDef('sdComments')));
+        $this->assertSame('Trashed comment', FlowFieldCalculator::calculate($record, $makeDef('sdCommentsWithTrashed')));
+        $this->assertSame('Trashed comment', FlowFieldCalculator::calculate($record, $makeDef('sdCommentsOnlyTrashed')));
     }
 }
