@@ -37,6 +37,7 @@ use Schtzie\FlowField\Benchmarks\Support\Metrics;
 use Schtzie\FlowField\FlowFieldServiceProvider;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Schtzie\FlowField\Support\FlowFieldCalculator;
 
 $opts = getopt('', [
     'driver::',
@@ -536,10 +537,12 @@ try {
     $c1 = BenchCustomer::find(1);
     $fields = [
         'balance', 'custom_key_balance', 'live_balance', 'short_ttl_balance',
-        'entry_count', 'avg_entry', 'min_entry', 'max_entry', 'has_entries',
+        'entry_count', 'avg_entry', 'avg_alias_entry', 'distinct_amount_sum', 'distinct_amount_avg',
+        'min_entry', 'max_entry', 'has_entries', 'has_no_entries',
         'distinct_type_count', 'positive_balance', 'large_entry_count',
         'small_entry_count', 'upto_entry_count', 'non_zero_count',
         'non_credit_count', 'invoice_like_count', 'mid_range_count',
+        'not_in_type_count', 'not_between_amount_count', 'date_created_count',
         'active_entry_count', 'voided_total', 'invoice_or_fee_count',
     ];
 
@@ -554,10 +557,22 @@ try {
     $expectedSum = (float) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->sum('amount');
     $expectedCount = (int) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->count();
     $expectedDistinct = (int) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->distinct()->count('type');
+    $expectedDistinctSum = (float) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->distinct()->sum('amount');
+    $expectedDistinctAvg = (float) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->distinct()->avg('amount');
+    $expectedNotIn = (int) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->whereNotIn('type', ['credit'])->count();
+    $expectedNotBetween = (int) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->whereNotBetween('amount', [100, 999])->count();
+    $expectedDate = (int) $db->table('bench_lines')->where('customer_id', 1)->whereNull('deleted_at')->whereDate('created_at', '>=', '2020-01-01')->count();
     $assert('All 7 methods sum exact', abs((float) $vals['balance'] - $expectedSum) < 0.01, "got={$vals['balance']} exp={$expectedSum}");
     $assert('All 7 methods count exact', (int) $vals['entry_count'] === $expectedCount);
     $assert('Distinct count exact', (int) $vals['distinct_type_count'] === $expectedDistinct);
     $assert('Exists boolean true', $vals['has_entries'] === true);
+    $assert('doesnt_exist boolean false', $vals['has_no_entries'] === false);
+    $assert('average alias matches avg', abs((float) $vals['avg_alias_entry'] - (float) $vals['avg_entry']) < 0.001);
+    $assert('Distinct sum exact', abs((float) $vals['distinct_amount_sum'] - $expectedDistinctSum) < 0.01, "got={$vals['distinct_amount_sum']} exp={$expectedDistinctSum}");
+    $assert('Distinct avg exact', abs((float) $vals['distinct_amount_avg'] - $expectedDistinctAvg) < 0.01, "got={$vals['distinct_amount_avg']} exp={$expectedDistinctAvg}");
+    $assert('not_in filter exact', (int) $vals['not_in_type_count'] === $expectedNotIn);
+    $assert('not_between filter exact', (int) $vals['not_between_amount_count'] === $expectedNotBetween);
+    $assert('date filter exact', (int) $vals['date_created_count'] === $expectedDate);
     $assert('Custom cacheKey matches balance', abs((float) $vals['custom_key_balance'] - $expectedSum) < 0.01);
 
     $db->flushQueryLog();
@@ -651,11 +666,34 @@ try {
         $assert("withFlowFields N={$limit} count", $rows->count() === $limit);
     }
 
+    // Grouped calculateBatch() on BelongsToMany, HasManyThrough, and HasOneThrough (100 customers)
+    $resetAll();
+    $extDefs = BenchCustomer::getFlowFieldDefinitions();
+    $extBatchSubset = [
+        'tag_weight' => $extDefs['tag_weight'],
+        'tag_count' => $extDefs['tag_count'],
+        'task_points' => $extDefs['task_points'],
+        'primary_task_points' => $extDefs['primary_task_points'],
+    ];
+    $m = Metrics::start();
+    $extBatchRows = FlowFieldCalculator::calculateBatch($customers->all(), $extBatchSubset);
+    $extBatchLog = $db->getQueryLog();
+    $results['scenarios']['s06b_extended_batch_100'] = Metrics::stop($m, count($customers) * count($extBatchSubset)) + Metrics::queryLogSummary('bench');
+    $noPivotLeak = true;
+    foreach ($extBatchLog as $entry) {
+        if (str_contains(strtolower($entry['query']), 'pivot_')) {
+            $noPivotLeak = false;
+        }
+    }
+    $assert('Extended calculateBatch (BTM/HMT/HOT) uses 3 grouped queries without pivot_', count($extBatchLog) === 3 && $noPivotLeak && count($extBatchRows) === count($customers), 'queries='.count($extBatchLog));
+
     // -------------------------------------------------------------------------
     // Scenario 7: scopeOrderByFlowField() across all relation types + EXPLAIN
     // -------------------------------------------------------------------------
     $orderCases = [
         'has_many_sum' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit(20)->get(),
+        'has_many_doesnt_exist' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit(20)->get(),
+        'has_many_distinct_sum' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit(20)->get(),
         'morph_many_count' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit(20)->get(),
         'self_referencing_count' => fn () => BenchCustomer::orderByFlowField('referral_count', 'desc')->limit(20)->get(),
         'belongs_to_many_sum' => fn () => BenchCustomer::orderByFlowField('tag_weight', 'desc')->limit(20)->get(),
@@ -684,6 +722,8 @@ try {
     // Compare derived-table LEFT JOIN strategy against correlated subquery
     foreach ([
         'has_many_sum_join' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit(20)->get(),
+        'has_many_doesnt_exist_join' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit(20)->get(),
+        'has_many_distinct_sum_join' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit(20)->get(),
         'morph_many_count_join' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit(20)->get(),
     ] as $caseName => $fn) {
         config(['flowfield.order_by_strategy' => 'join']);
@@ -1174,6 +1214,8 @@ try {
         ."N=10: `{$s['s06_with_flow_fields_n10']['query_count']} queries / {$s['s06_with_flow_fields_n10']['wall_ms']} ms`, "
         ."N=50: `{$s['s06_with_flow_fields_n50']['query_count']} queries / {$s['s06_with_flow_fields_n50']['wall_ms']} ms`, "
         ."N=100: `{$s['s06_with_flow_fields_n100']['query_count']} queries / {$s['s06_with_flow_fields_n100']['wall_ms']} ms`.";
+    $lines[] = '- **Extended `calculateBatch()` (100 customers: BTM/HMT/HOT, 4 fields)**: '
+        ."`{$s['s06b_extended_batch_100']['query_count']} queries / {$s['s06b_extended_batch_100']['wall_ms']} ms` ({$s['s06b_extended_batch_100']['total_sql_ms']} ms SQL).";
     $lines[] = "- **Artisan `flowfield:warm` / `flowfield:flush` ({$itemCount} items, file cache)**: "
         ."warm `{$s[$warmKey]['wall_ms']} ms` ({$s[$warmKey]['query_count']} queries, {$s[$warmKey]['file_cache_after']['files']} files, ".$fmtBytes($s[$warmKey]['file_cache_after']['bytes']).'), '
         ."flush `{$s[$flushKey]['wall_ms']} ms` ({$s[$flushKey]['file_cache_after']['files']} files remaining).";

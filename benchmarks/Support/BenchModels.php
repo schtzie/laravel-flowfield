@@ -140,6 +140,24 @@ class BenchCustomer extends Model
         return Attribute::make(get: fn () => null);
     }
 
+    #[FlowField(method: 'average', relation: 'directLines', column: 'amount')]
+    protected function avgAliasEntry(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'sum', relation: 'directLines', column: 'amount', distinct: true)]
+    protected function distinctAmountSum(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'avg', relation: 'directLines', column: 'amount', distinct: true)]
+    protected function distinctAmountAvg(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
     #[FlowField(method: 'min', relation: 'directLines', column: 'amount')]
     protected function minEntry(): Attribute
     {
@@ -154,6 +172,30 @@ class BenchCustomer extends Model
 
     #[FlowField(method: 'exists', relation: 'directLines')]
     protected function hasEntries(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'doesnt_exist', relation: 'directLines')]
+    protected function hasNoEntries(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'directLines', where: ['type' => ['not_in', ['credit']]])]
+    protected function notInTypeCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'directLines', where: ['amount' => ['not_between', 100, 999]])]
+    protected function notBetweenAmountCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'directLines', where: ['created_at' => ['date', '>=', '2020-01-01']])]
+    protected function dateCreatedCount(): Attribute
     {
         return Attribute::make(get: fn () => null);
     }

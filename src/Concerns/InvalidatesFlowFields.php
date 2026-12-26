@@ -417,8 +417,8 @@ trait InvalidatesFlowFields
         $affected = [];
 
         foreach ($definitions as $name => $definition) {
-            // Only count/exists over '*' without distinct or where filters cannot change on update.
-            if (in_array($definition->method, ['count', 'exists'], true)
+            // Only count/exists/doesnt_exist over '*' without distinct or where filters cannot change on update.
+            if (in_array($definition->method, ['count', 'exists', 'doesnt_exist'], true)
                 && $definition->column === '*'
                 && ! $definition->distinct
                 && empty($definition->where)

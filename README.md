@@ -10,6 +10,8 @@ Cache-backed aggregate and lookup fields for Laravel Eloquent, declared with PHP
 
 Laravel FlowField lets you define virtual `sum`, `count`, `avg`, `average` (alias for `avg`), `min`, `max`, `exists`, `doesnt_exist`, and `lookup` fields on Eloquent models without adding denormalized columns. Values are computed from Eloquent relationships (including `hasMany`, `hasOne`, `morphMany`, `morphOne`, `belongsToMany`, `morphToMany`, `morphedByMany`, `hasManyThrough`, `hasOneThrough`, `belongsTo`, and `morphTo`), stored in your configured Laravel cache store, and invalidated after commit when related source models are created, updated, deleted, or restored. Use `ttl: 0` when a field must bypass cache and query the database on every read, or `orderByFlowField()` to sort with a correlated subquery or opt-in join.
 
+[Quick Start](#quick-start) · [Attribute Reference](#the-flowfield-attribute-reference) · [Filtering](#filtering) · [Relationships](#relationship-support-matrix) · [Pivot Invalidation](#pivot-invalidation) · [Configuration](#configuration) · [Artisan](#artisan-commands) · [Benchmarks](#benchmarks) · [Testing](#testing-and-code-style)
+
 ## Why This Package?
 
 When a `Customer` model needs a balance (the sum of ledger entries) or an `Item` needs `inventory_quantity` (the sum of stock movements), you usually choose between running the aggregate query on every read or maintaining a denormalized column that can drift out of sync.
@@ -360,6 +362,8 @@ Supported operators:
 
 Operator names are matched case-insensitively. When an exact lowercase operator name has the wrong element count or invalid arguments (for example, a non-array value for `not_in` or an unsupported comparison operator in a 3-element `date` clause), `FlowFieldDefinition` throws `InvalidArgumentException`. Uppercase or mixed-case operator names with wrong arity or invalid arguments (for example, `['NOT_IN', 'draft']` or `['BETWEEN', 10]`) fall back to `whereIn()` instead of throwing.
 
+`ilike` is intentionally omitted because it is PostgreSQL-specific; `like` is already case-insensitive on SQLite and default MariaDB/MySQL collations. On PostgreSQL, place `->where('column', 'ilike', 'pattern')` directly inside the relationship method.
+
 #### Between and Not Between
 
 ```php
@@ -380,16 +384,46 @@ protected function outsideRangeCount(): Attribute { ... }
 protected function activeOrderCount(): Attribute { ... }
 ```
 
-#### Date
+#### Date and Date Ranges
+
+Use `date` for single-day or one-sided comparisons, and `between` / `not_between` for inclusive date or timestamp ranges:
 
 ```php
-// 2-arg form: WHERE DATE(posted_at) = '2026-01-15'
+// Single day (2-arg form): WHERE DATE(posted_at) = '2026-01-15'
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', where: ['posted_at' => ['date', '2026-01-15']])]
 protected function dailyTotal(): Attribute { ... }
 
-// 3-arg form: WHERE DATE(posted_at) >= '2026-01-01'
+// One-sided bound (3-arg form): WHERE DATE(posted_at) >= '2026-01-01'
 #[FlowField(method: 'count', relation: 'entries', where: ['posted_at' => ['date', '>=', '2026-01-01']])]
 protected function entriesSinceNewYear(): Attribute { ... }
+
+// Inclusive date/timestamp range (index-friendly on B-tree indexes)
+#[FlowField(
+    method: 'sum',
+    relation: 'entries',
+    column: 'amount',
+    where: ['posted_at' => ['between', '2026-01-01 00:00:00', '2026-12-31 23:59:59']],
+)]
+protected function year2026Total(): Attribute { ... }
+
+// Excluded date range
+#[FlowField(
+    method: 'count',
+    relation: 'entries',
+    where: ['posted_at' => ['not_between', '2026-01-01 00:00:00', '2026-01-31 23:59:59']],
+)]
+protected function entriesOutsideJanuary(): Attribute { ... }
+```
+
+Because `where` is an associative array keyed by column name, one `#[FlowField]` attribute cannot hold two separate `date` clauses on the same column (such as `>=` and `<=` on `posted_at`). Use `between` with start/end timestamps instead (which also lets SQLite, MariaDB, and PostgreSQL use standard B-tree indexes rather than wrapping the column in `DATE()`), or apply both `whereDate()` calls inside the relationship method:
+
+```php
+public function januaryEntries()
+{
+    return $this->hasMany(LedgerEntry::class)
+        ->whereDate('posted_at', '>=', '2026-01-01')
+        ->whereDate('posted_at', '<=', '2026-01-31');
+}
 ```
 
 #### `whereNull` and `whereNotNull`
@@ -602,6 +636,22 @@ Notes on the matrix:
 - `orderByFlowField()` uses the `'join'` strategy only for `HasOneOrMany` and `MorphOneOrMany` aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany`. `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` always use `'subquery'`. `BelongsTo` and `MorphTo` throw `InvalidArgumentException`.
 - `MorphedByMany` extends `MorphToMany`, so `calculateBatch()` applies its pivot morph-type constraint automatically even under `Relation::noConstraints()`.
 - `calculateMany()` and `calculateBatch()` use `->toBase()->select([])->selectRaw(...)` so `BelongsToMany`, `MorphToMany`, and `MorphedByMany` queries do not leak `pivot_*` columns under strict SQL `GROUP BY`.
+- Global scopes (`SoftDeletes` and custom `addGlobalScope()` definitions) and explicit removals (`withTrashed()`, `onlyTrashed()`, `withoutGlobalScope()`) are preserved across `calculate()`, `calculateMany()`, `calculateBatch()`, `ofMany`, and `orderByFlowField()`.
+- Bare `morphOne` and `hasOneThrough` relations without `ofMany()`, `latestOfMany()`, or a narrowing `where()` follow Eloquent SQL semantics (no implicit `LIMIT 1` in aggregate `GROUP BY` queries).
+- Laravel 11.21+ `->chaperone()` relations are compatible without changes: `chaperone()` only attaches an `afterQuery()` hydration hook and does not modify SQL, `wheres`, or `removedScopes()`. `InvalidatesFlowFields` still requires `$flowFieldTargets` or `$morphFlowFieldTargets` on the child model.
+
+#### Why Dot-Notation Relationships Are Not Supported
+
+`#[FlowField(relation: 'orders.lines')]` is intentionally not supported. Every calculation, batching, sorting, and column-diff path expects `relation` to resolve to a single Eloquent `Relation` method (`$parent->{$definition->relation}()`):
+
+- **Join complexity and fan-out risk**: multi-hop `JOIN` chains across mixed cardinalities (`HasMany -> BelongsTo`, `BelongsToMany -> HasMany`) can multiply rows and inflate `SUM` / `COUNT` totals unless constrained carefully.
+- **Intermediate scopes and polymorphism**: every hop would need to preserve global scopes (`SoftDeletes` included), `removedScopes()`, custom relation `where()` clauses, `morphType` filters, and unique aliases for self-referencing chains. `MorphTo` hops cannot be joined to a single SQL table.
+- **Column ambiguity and invalidation tracking**: unqualified `column` and `where` keys must be qualified against the leaf alias, and `InvalidatesFlowFields::getAffectedFields()` compares changes from the direct source model rather than intermediate tables.
+
+Use these alternatives instead:
+
+- **2 hops (one intermediate model)**: define a standard `hasManyThrough()` or `hasOneThrough()` relationship, which works across `calculate()`, `calculateMany()`, `calculateBatch()`, `orderByFlowField()`, and `SoftDeletes`.
+- **3+ hops**: maintain FlowFields at the intermediate level with multi-hop `InvalidatesFlowFields` (default `max_invalidation_depth: 5`), or return a single `Relation` object from a deep-relationship package.
 
 ### Automatic Invalidation (`InvalidatesFlowFields`)
 
@@ -1001,6 +1051,7 @@ $comment->update(['commentable_type' => Video::class, 'commentable_id' => $video
 - **In-memory cache recommended**: Redis or Memcached are suited for FlowField reads; the built-in L1 in-request cache (`l1_cache: true`) reduces repeated lookups inside one request, but file or database stores still add I/O overhead on cold reads.
 - **Bounded multi-hop invalidation**: multi-hop propagation follows parent models that also use `InvalidatesFlowFields` up to `max_invalidation_depth` (default `5`), loading each intermediate parent record.
 - **No cross-database relations**: FlowFields rely on standard Eloquent relationships on a single connection.
+- **No dot-notation nested relations**: `relation` must name a single Eloquent relationship method (use `hasManyThrough` / `hasOneThrough` for 2 hops). See [Why Dot-Notation Relationships Are Not Supported](#why-dot-notation-relationships-are-not-supported).
 - **`lookup` ordering index requirement**: `orderByFlowField()` on `lookup` / `ofMany` fields runs a correlated `ORDER BY ... LIMIT 1` subquery per parent row; add a composite index covering `(foreign_key, order_column, primary_key)` on large tables.
 - **Long-running workers (Octane)**: call `FlowFieldCache::resetMemoizedState()` and `FlowFieldBatch::reset()` on request boundaries when using `l1_cache`.
 
@@ -1069,6 +1120,12 @@ Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `Flo
 composer test
 composer lint:check
 ```
+
+Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`:
+
+- **Unit and feature suite**: `289 tests, 1,052 assertions` passing, covering all aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`, `lookup`/`ofMany`, and `distinct: true`), all `where` operators (including `not_in`, `not_between`, and `date`), all 11 Eloquent relationship types (including `morphOne`, `belongsTo`, and `morphTo`), `SoftDeletes` and custom `addGlobalScope()` / `withoutGlobalScope()` handling, multi-hop invalidation boundaries (`max_invalidation_depth` `0` through `6`), empty/all-`NULL`/negative/duplicate inputs, and `Relation::morphMap()` isolation.
+- **Cross-database smoke checks**: `66 / 66` assertions passing on each of SQLite `3.54.1` (`:memory:`), MariaDB `12.3.4`, and PostgreSQL `18.6` (strict-mode `GROUP BY`, zero `pivot_*` leakage, grouped batching, `SoftDeletes` scopes, and `subquery`/`join` sorting).
+- **Code style**: `composer lint:check` (Laravel Pint) passes cleanly.
 
 ## Contributing
 
