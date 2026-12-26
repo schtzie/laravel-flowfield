@@ -103,7 +103,7 @@ jobs:
             testbench: "^10.0"
 
           # Laravel 13 — Testbench 11.x
-          # PHP 8.3–8.5
+          # PHP 8.3–8.6
           - php: "8.3"
             laravel: "13.*"
             testbench: "^11.0"
@@ -113,6 +113,10 @@ jobs:
             testbench: "^11.0"
 
           - php: "8.5"
+            laravel: "13.*"
+            testbench: "^11.0"
+
+          - php: "8.6"
             laravel: "13.*"
             testbench: "^11.0"
 
