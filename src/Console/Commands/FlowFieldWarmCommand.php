@@ -25,37 +25,11 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
      */
     public function handle(): int
     {
-        $modelClass = $this->argument('model');
-        $id = $this->option('id');
         $field = $this->option('field');
 
-        if ($modelClass) {
-            return $this->warmModel($modelClass, $id, $field);
-        }
-
-        if ($id !== null && $id !== '') {
-            $this->error('You must specify a model when using --id.');
-
-            return self::FAILURE;
-        }
-
-        $models = $this->discoverModels();
-
-        if (empty($models)) {
-            $this->info('No models with HasFlowFields trait found.');
-
-            return self::SUCCESS;
-        }
-
-        $exitCode = self::SUCCESS;
-
-        foreach ($models as $model) {
-            if ($this->warmModel($model, null, $field) !== self::SUCCESS) {
-                $exitCode = self::FAILURE;
-            }
-        }
-
-        return $exitCode;
+        return $this->runForModels(
+            fn (string $model, ?string $id): int => $this->warmModel($model, $id, $field),
+        );
     }
 
     /**

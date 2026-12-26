@@ -284,4 +284,22 @@ class FlowFieldCalculatorTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         FlowFieldCalculator::calculate($this->customer, $definition);
     }
+
+    public function test_build_aggregate_fragment_rejects_invalid_column_identifier(): void
+    {
+        $definition = new FlowFieldDefinition(
+            name: 'unsafe',
+            method: 'sum',
+            relation: 'entries',
+            column: 'amount); DROP TABLE test_entries; --',
+            where: [],
+            ttl: null,
+            cacheKey: null,
+        );
+
+        $grammar = $this->customer->getConnection()->getQueryGrammar();
+
+        $this->expectException(\InvalidArgumentException::class);
+        FlowFieldCalculator::buildAggregateFragment($definition, $grammar);
+    }
 }

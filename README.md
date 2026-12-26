@@ -875,7 +875,7 @@ $customers = Customer::where('active', true)
 
 - Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
 - Supports `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist` (with 0-row parents sorting as `1`), `distinct: true` on `count`/`sum`/`avg`/`average`, and `lookup` / `ofMany`.
-- Supports `order_by_strategy` (`'subquery'` default, or opt-in `'join'` using a derived-table `LEFT JOIN ... GROUP BY` for `HasOneOrMany` / `MorphOneOrMany` aggregates). On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in our 20M-row benchmark.
+- Supports `order_by_strategy` (`'subquery'` default, or opt-in `'join'` using a derived-table `LEFT JOIN ... GROUP BY` for `HasOneOrMany` / `MorphOneOrMany` aggregates). On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in the 20M-row benchmark; on the 2.27M-row PostgreSQL run, `'join'` was `11.1x` faster on `sum` and `15.6x` faster on `doesnt_exist`.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
 - Constrains morph type automatically for `morphMany`, `morphOne`, `morphToMany`, and `morphedByMany` relations.
@@ -915,6 +915,36 @@ return [
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`; oldest entry is evicted when full).
 - **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations always use `'subquery'`).
+
+### Recommended Performance Configuration
+
+The defaults in `config/flowfield.php` favor safety on unknown stacks. For production workloads, adjust these settings based on your cache store, database engine, and runtime (numbers below come from the local `2,268,820`-row `medium` benchmark in `benchmarks/results-{sqlite,mariadb,pgsql}.json`):
+
+| Setting | Recommended Value | Measured Evidence & Rationale |
+|---|---|---|
+| `cache.store` | `'redis'` or `'memcached'` | Warm L2 Redis reads (`76.96 ms` to `85.06 ms`) ran roughly `2.3x` to `2.5x` faster than `file` cache (`191.08 ms` to `198.66 ms`). `flowfield:warm` (500 items) ran roughly `2.8x` to `4.0x` faster on Redis (`1,798.94 ms` to `2,534.49 ms`) than on `file` (`7,124.14 ms` to `7,433.13 ms`), and `flowfield:flush` (500 items) ran `6.8x` to `8.1x` faster. Never use `'array'` on Octane. |
+| `l1_cache` | `true` (FPM, FrankenPHP, RoadRunner, Swoole non-coroutine) / `false` (Swoole coroutine) | Repeated in-request reads hit L1 in `6.61 ms` to `7.96 ms` vs `76.96 ms` to `85.06 ms` on Redis L2 (roughly `11x` to `12x` faster). Turn `l1_cache` off in Swoole coroutine mode because concurrent coroutines share PHP process memory. |
+| `tag_based` | `true` (Redis / Memcached) | Enables tagged single-field forgets, entity-tag `invalidateAll()`, and root-tag `FlowFieldCache::flush()` without touching unrelated app keys. Single-field `invalidate()` already works on untagged stores via `forget()`, and untagged stores fall back to key-by-key invalidation automatically. |
+| `order_by_strategy` | `'join'` (PostgreSQL) / `'subquery'` default (SQLite, MariaDB) | On PostgreSQL `18.6` (`2.27M` rows), `'join'` beat `'subquery'` by `11.1x` on `sum` (`273.26 ms` vs `3,029.10 ms`), `15.6x` on `doesnt_exist` (`205.49 ms` vs `3,203.92 ms`), and `1.13x` on `distinct_sum` (`3,107.09 ms` vs `3,511.11 ms`). On SQLite `3.54.1` and MariaDB `12.3.4`, `'join'` beat `'subquery'` on `sum` (`90.99 ms` vs `161.16 ms`; `409.51 ms` vs `686.26 ms`) while `'subquery'` was faster on `doesnt_exist` and `distinct_sum`. |
+| `auto_warm` | `false` default; `true` only for read-heavy hot parents | Re-warming on every commit adds SQL work to write paths. When you enable `auto_warm` or run bulk updates, wrap writes in `FlowFieldBatch::defer()` (on Redis, mass writes dropped from `785.73 ms` to `583.70 ms` on SQLite (-25.7%), `836.22 ms` to `581.42 ms` on MariaDB (-30.5%), and `953.05 ms` to `707.60 ms` on PostgreSQL (-25.8%), cutting tag flushes from `500` to `3`). |
+| `fail_open` | `false` default; `true` only with finite `cache.ttl` | Keeps reads serving live SQL during a cache outage. Pair with a finite `cache.ttl` so missed invalidations expire automatically once the store recovers. |
+| `max_invalidation_depth` | `0` if single-hop only; `5` default for multi-hop trees | Setting `0` skips loading grandparent models when you do not declare multi-hop FlowFields. |
+
+Recommended production `.env` baseline (standard PHP-FPM, FrankenPHP, RoadRunner, or Swoole non-coroutine with Redis):
+
+```dotenv
+FLOWFIELD_CACHE_STORE=redis
+FLOWFIELD_L1_CACHE=true
+FLOWFIELD_FAIL_OPEN=false
+# Switch to 'join' on PostgreSQL when sorting by HasOneOrMany/MorphOneOrMany aggregates
+FLOWFIELD_ORDER_BY_STRATEGY=subquery
+```
+
+Three query-level practices pair with this configuration:
+
+1. Use `withFlowFields()` (or `FlowFieldCache::warmBatch()`) on list endpoints instead of per-model reads. Across 100 customers with `BelongsToMany`, `HasManyThrough`, and `HasOneThrough` fields on `2.27M` rows, grouped batching ran `3` queries (`28.41 ms` on SQLite, `42.97 ms` on MariaDB, `178.63 ms` on PostgreSQL) with zero `pivot_*` columns selected.
+2. Avoid `ttl: 0` on list or API Resource endpoints because every read bypasses both L1 and L2 caches and runs live SQL.
+3. Add a composite index on `(foreign_key, order_column, primary_key)` for tables queried with `orderByFlowField()` on `lookup` or `ofMany` fields (`11.15 ms` on SQLite, `486.80 ms` on MariaDB, and `278.21 ms` on PostgreSQL at `2.27M` rows).
 
 ### Laravel Octane (FrankenPHP, Swoole, RoadRunner)
 
@@ -1184,8 +1214,8 @@ A repeatable benchmark harness lives in `benchmarks/` and supports **SQLite**, *
 
 ```bash
 php benchmarks/run.php --driver=sqlite --scale=20m
-php benchmarks/run.php --driver=mariadb --scale=small
-php benchmarks/run.php --driver=pgsql --scale=small
+php benchmarks/run.php --driver=mariadb --scale=medium
+php benchmarks/run.php --driver=pgsql --scale=medium
 ```
 
 Available flags include `--scale=small|medium|20m`, `--host`, `--port`, `--database`, `--username`, `--password`, `--keep-db`, `--redis-host`, `--redis-port`, `--redis-db` (defaults to DB `15` to stay isolated from DB `0`), `--redis-password`, `--no-redis`, and `--help`. When Redis is reachable, the runner verifies tagged single-field invalidation, root-tag flush isolation, batched writes, and Artisan commands against the live Redis server, then clears DB `15` on exit.
@@ -1208,20 +1238,27 @@ Additional measured takeaways on 20M rows:
 - **Composite-indexed `orderByFlowField()` (`lookup` + `ofMany`)**: scanning 5,000 customers over 10M lines took `15.74 ms` (`13.89 ms` SQL) once indexed and warm.
 - **Peak PHP memory**: `24 MB` during seeding and `40 MB` peak across the entire run (`128M` memory limit).
 
-### MariaDB, PostgreSQL, and Redis (33,530 Rows)
+### SQLite, MariaDB, PostgreSQL, and Redis (2.27M Rows)
 
-Cross-database verification runs against **SQLite `3.54.1`**, **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `small` dataset (`33,530` rows, `65 / 65` functional assertions passing on all three database engines). See [benchmarks/PERFORMANCE_REPORT-sqlite.md](benchmarks/PERFORMANCE_REPORT-sqlite.md), [benchmarks/PERFORMANCE_REPORT-mariadb.md](benchmarks/PERFORMANCE_REPORT-mariadb.md), and [benchmarks/PERFORMANCE_REPORT-pgsql.md](benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
+Cross-database verification runs against **SQLite `3.54.1`**, **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `medium` dataset (`2,268,820` rows, `65 / 65` functional assertions passing on all three database engines). See [benchmarks/PERFORMANCE_REPORT-sqlite.md](benchmarks/PERFORMANCE_REPORT-sqlite.md), [benchmarks/PERFORMANCE_REPORT-mariadb.md](benchmarks/PERFORMANCE_REPORT-mariadb.md), and [benchmarks/PERFORMANCE_REPORT-pgsql.md](benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
 
-| Scenario | MariaDB `12.3.4` | PostgreSQL `18.6` |
-|---|---:|---:|
-| Warm L1 over Redis (`100 x 2` reads) | `25.05 ms` (`p50=0.163 ms`) | `23.26 ms` (`p50=0.131 ms`) |
-| Warm L2 Redis tagged (`100 x 2` reads) | `775.41 ms` (`p50=6.978 ms`) | `276.18 ms` (`p50=2.537 ms`) |
-| Warm L2 `file` untagged (`100 x 2` reads) | `5,215.60 ms` (`p50=48.434 ms`) | `419.52 ms` (`p50=3.955 ms`) |
-| Extended `calculateBatch()` (100 customers, BTM/HMT/HOT) | `91.48 ms` (`3` queries, `0` `pivot_`) | `207.69 ms` (`3` queries, `0` `pivot_`) |
-| Redis mass writes, unbatched (100 rows) | `1,940.03 ms` (`500` tag flushes) | `16,634.28 ms` (`500` tag flushes) |
-| Redis mass writes, `FlowFieldBatch::defer()` | `1,534.17 ms` (`3` tag flushes) | `10,990.50 ms` (`3` tag flushes) |
-| `flowfield:warm` (50 items, Redis vs `file`) | `461.03 ms` vs `2,618.94 ms` | `3,057.90 ms` vs `17,604.57 ms` |
-| `flowfield:flush` (50 items, Redis vs `file`) | `106.92 ms` vs `837.62 ms` | `670.76 ms` vs `7,844.15 ms` |
+| Scenario | SQLite `3.54.1` | MariaDB `12.3.4` | PostgreSQL `18.6` |
+|---|---:|---:|---:|
+| Total benchmark run (`65 / 65` assertions, peak RAM) | `53.09 s` (`40.50 MB`) | `69.08 s` (`40.50 MB`) | `205.40 s` (`42.50 MB`) |
+| Warm L1 over Redis (`100 x 2` reads) | `6.74 ms` (`p50=0.053 ms`) | `7.96 ms` (`p50=0.061 ms`) | `6.61 ms` (`p50=0.052 ms`) |
+| Warm L2 Redis tagged (`100 x 2` reads) | `83.11 ms` (`p50=0.812 ms`) | `85.06 ms` (`p50=0.819 ms`) | `76.96 ms` (`p50=0.753 ms`) |
+| Warm L2 `file` untagged (`100 x 2` reads) | `198.66 ms` (`p50=1.871 ms`) | `194.76 ms` (`p50=1.840 ms`) | `191.08 ms` (`p50=1.781 ms`) |
+| Cold all methods (`29` queries) | `28.12 ms` (`10.16 ms` SQL) | `229.00 ms` (`192.36 ms` SQL) | `71.89 ms` (`53.14 ms` SQL) |
+| `withFlowFields()` N=100 (`102` queries) | `180.62 ms` (`33.30 ms` SQL) | `262.20 ms` (`123.17 ms` SQL) | `355.97 ms` (`215.76 ms` SQL) |
+| Extended `calculateBatch()` (100 customers, BTM/HMT/HOT) | `28.41 ms` (`3` queries, `0` `pivot_`) | `42.97 ms` (`3` queries, `0` `pivot_`) | `178.63 ms` (`3` queries, `0` `pivot_`) |
+| `orderByFlowField()` `sum` (`subquery` vs `join`) | `161.16 ms` vs `90.99 ms` | `686.26 ms` vs `409.51 ms` | `3,029.10 ms` vs `273.26 ms` |
+| `orderByFlowField()` `doesnt_exist` (`subquery` vs `join`) | `44.14 ms` vs `76.76 ms` | `383.11 ms` vs `518.22 ms` | `3,203.92 ms` vs `205.49 ms` |
+| `orderByFlowField()` `distinct_sum` (`subquery` vs `join`) | `80.27 ms` vs `147.50 ms` | `513.05 ms` vs `534.44 ms` | `3,511.11 ms` vs `3,107.09 ms` |
+| `orderByFlowField()` `lookup` + `ofMany` (`latest`) | `11.15 ms` | `486.80 ms` | `278.21 ms` |
+| Redis mass writes, unbatched (100 rows) | `785.73 ms` (`500` tag flushes) | `836.22 ms` (`500` tag flushes) | `953.05 ms` (`500` tag flushes) |
+| Redis mass writes, `FlowFieldBatch::defer()` | `583.70 ms` (`3` tag flushes) | `581.42 ms` (`3` tag flushes) | `707.60 ms` (`3` tag flushes) |
+| `flowfield:warm` (500 items, Redis vs `file`) | `1,798.94 ms` vs `7,240.22 ms` | `2,463.32 ms` vs `7,433.13 ms` | `2,534.49 ms` vs `7,124.14 ms` |
+| `flowfield:flush` (500 items, Redis vs `file`) | `453.75 ms` vs `3,136.68 ms` | `381.21 ms` vs `3,089.01 ms` | `441.74 ms` vs `2,990.57 ms` |
 
 Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `FlowFieldCalculator::calculateMany()` against `BelongsToMany` pivot-column leakage in multi-aggregate `SELECT` queries, and confirmed on live Redis that single-field `flushFlowFields()` leaves sibling fields intact while `FlowFieldCache::flush()` preserves unrelated application keys. Note that single-run numbers reflect local container I/O variance at capture time.
 
@@ -1234,7 +1271,7 @@ composer lint:check
 
 Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`:
 
-- **Unit and feature suite**: `289 tests, 1,052 assertions` passing, covering all aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`, `lookup`/`ofMany`, and `distinct: true`), all `where` operators (including `not_in`, `not_between`, and `date`), all 11 Eloquent relationship types (including `morphOne`, `belongsTo`, and `morphTo`), `SoftDeletes` and custom `addGlobalScope()` / `withoutGlobalScope()` handling, multi-hop invalidation boundaries (`max_invalidation_depth` `0` through `6`), empty/all-`NULL`/negative/duplicate inputs, and `Relation::morphMap()` isolation.
+- **Unit and feature suite**: `294 tests, 1,072 assertions` passing, covering all aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`, `lookup`/`ofMany`, and `distinct: true`), all `where` operators (including `not_in`, `not_between`, and `date`), all 11 Eloquent relationship types (including `morphOne`, `belongsTo`, and `morphTo`), `SoftDeletes` and custom `addGlobalScope()` / `withoutGlobalScope()` handling, multi-hop invalidation boundaries (`max_invalidation_depth` `0` through `6`), empty/all-`NULL`/negative/duplicate inputs, and `Relation::morphMap()` isolation.
 - **Cross-database smoke checks**: `66 / 66` assertions passing on each of SQLite `3.54.1` (`:memory:`), MariaDB `12.3.4`, and PostgreSQL `18.6` (strict-mode `GROUP BY`, zero `pivot_*` leakage, grouped batching, `SoftDeletes` scopes, and `subquery`/`join` sorting).
 - **Code style**: `composer lint:check` (Laravel Pint) passes cleanly.
 

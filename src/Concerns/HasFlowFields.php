@@ -326,22 +326,20 @@ trait HasFlowFields
     ): Builder {
         $relatedTable = $relation->getRelated()->getTable();
         $parentTable = $parent->getTable();
-        $foreignKey = $relation->getForeignKeyName();
         $localKey = $relation->getLocalKeyName();
-        $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
+        $qualifiedFk = FlowFieldCalculator::qualifyColumn($relation->getForeignKeyName(), $relatedTable);
 
         $aggQuery = $relation->getQuery();
         $grammar = $aggQuery->getQuery()->getGrammar();
 
         if ($relation instanceof MorphOneOrMany) {
-            $morphType = $relation->getMorphType();
-            $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
+            $qualifiedMorph = FlowFieldCalculator::qualifyColumn($relation->getMorphType(), $relatedTable);
             $aggQuery->where($qualifiedMorph, $relation->getMorphClass());
         }
 
         $definition->applyWhere($aggQuery);
 
-        $expr = $this->buildAggregateExpression($definition, $aggQuery, $relatedTable);
+        $expr = FlowFieldCalculator::buildAggregateFragment($definition, $grammar, $relatedTable, true);
         $aggSub = $aggQuery->toBase()
             ->selectRaw($grammar->wrap($qualifiedFk)." as __ff_fk, {$expr} as __ff_val")
             ->groupBy($qualifiedFk);
@@ -386,84 +384,27 @@ trait HasFlowFields
                 throw new InvalidArgumentException("FlowField 'lookup' orderByFlowField requires a specific column name.");
             }
 
-            $this->assertValidColumnIdentifier($definition->column);
-            $qualifiedColumn = str_contains($definition->column, '.')
-                ? $definition->column
-                : "{$subTable}.{$definition->column}";
-
-            $subQuery->select($qualifiedColumn)->limit(1);
+            FlowFieldCalculator::assertValidColumnIdentifier($definition->column);
+            $subQuery->select(FlowFieldCalculator::qualifyColumn($definition->column, $subTable))->limit(1);
 
             if ($definition->ofMany !== null) {
                 $columns = FlowFieldCalculator::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
 
                 foreach ($columns as $orderCol => $agg) {
-                    $this->assertValidColumnIdentifier($orderCol);
-                    $qualifiedOrder = str_contains($orderCol, '.') ? $orderCol : "{$subTable}.{$orderCol}";
-                    $subQuery->orderBy($qualifiedOrder, $agg === 'MAX' ? 'desc' : 'asc');
+                    FlowFieldCalculator::assertValidColumnIdentifier($orderCol);
+                    $subQuery->orderBy(
+                        FlowFieldCalculator::qualifyColumn($orderCol, $subTable),
+                        $agg === 'MAX' ? 'desc' : 'asc',
+                    );
                 }
             }
 
             return;
         }
 
-        $subQuery->selectRaw($this->buildAggregateExpression($definition, $subQuery, $subTable));
-    }
-
-    /**
-     * Validate a FlowField column identifier to prevent SQL injection in raw expressions.
-     *
-     * @param  string  $column
-     * @return void
-     */
-    protected function assertValidColumnIdentifier(string $column): void
-    {
-        if (! preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $column)) {
-            throw new InvalidArgumentException("Invalid FlowField column identifier: {$column}");
-        }
-    }
-
-    /**
-     * Build the SQL aggregate expression for a correlated orderByFlowField subquery
-     * after validating and grammar-wrapping the column identifier.
-     *
-     * @param  FlowFieldDefinition  $definition
-     * @param  Builder<Model>  $subQuery
-     * @param  ?string  $tablePrefix
-     * @return string
-     */
-    protected function buildAggregateExpression(
-        FlowFieldDefinition $definition,
-        Builder $subQuery,
-        ?string $tablePrefix = null,
-    ): string {
-        $this->assertValidColumnIdentifier($definition->column);
-
-        $rawColumn = $definition->column;
-
-        if ($rawColumn !== '*' && $tablePrefix !== null && ! str_contains($rawColumn, '.')) {
-            $rawColumn = "{$tablePrefix}.{$rawColumn}";
-        }
-
-        $column = $rawColumn === '*'
-            ? '*'
-            : $subQuery->getQuery()->getGrammar()->wrap($rawColumn);
-
-        return match ($definition->method) {
-            'sum' => $definition->distinct && $definition->column !== '*'
-                ? "COALESCE(SUM(DISTINCT {$column}), 0)"
-                : "COALESCE(SUM({$column}), 0)",
-            'count' => $definition->distinct
-                ? "COUNT(DISTINCT {$column})"
-                : "COUNT({$column})",
-            'avg', 'average' => $definition->distinct && $definition->column !== '*'
-                ? "AVG(DISTINCT {$column})"
-                : "AVG({$column})",
-            'min' => "MIN({$column})",
-            'max' => "MAX({$column})",
-            'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
-            'doesnt_exist' => 'CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END',
-            default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
-        };
+        $subQuery->selectRaw(
+            FlowFieldCalculator::buildAggregateFragment($definition, $subQuery->getQuery()->getGrammar(), $subTable, true)
+        );
     }
 
     /**

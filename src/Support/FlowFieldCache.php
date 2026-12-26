@@ -158,20 +158,10 @@ class FlowFieldCache
     {
         $key = static::buildKey($model, $field);
 
-        if (static::usesL1Cache() && array_key_exists($key, static::$l1Cache)) {
-            return static::$l1Cache[$key];
-        }
-
         try {
-            $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+            $value = static::readFromCache($model, $key);
 
-            if ($value === static::CACHE_MISS) {
-                return null;
-            }
-
-            static::setL1($key, $value);
-
-            return $value;
+            return $value === static::CACHE_MISS ? null : $value;
         } catch (Throwable $e) {
             return static::handleCacheFailure('get', $e, $key, null);
         }
@@ -208,7 +198,7 @@ class FlowFieldCache
 
             static::setL1($key, $value);
         } catch (Throwable $e) {
-            static::forgetL1Key($key);
+            unset(static::$l1Cache[$key]);
             static::handleCacheFailure('put', $e, $key);
         }
     }
@@ -232,12 +222,8 @@ class FlowFieldCache
 
         $key = static::buildKey($model, $field);
 
-        if (static::usesL1Cache() && array_key_exists($key, static::$l1Cache)) {
-            return static::$l1Cache[$key];
-        }
-
         try {
-            $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+            $value = static::readFromCache($model, $key);
         } catch (Throwable $e) {
             static::handleCacheFailure('remember', $e, $key);
 
@@ -245,14 +231,34 @@ class FlowFieldCache
         }
 
         if ($value !== static::CACHE_MISS) {
-            static::setL1($key, $value);
-
             return $value;
         }
 
         $value = FlowFieldCalculator::calculate($model, $definition);
 
         static::put($model, $field, $value, $definition->ttl);
+
+        return $value;
+    }
+
+    /**
+     * Check L1 and the backing store for $key, returning CACHE_MISS on miss and populating L1 on hit.
+     *
+     * @param  Model  $model
+     * @param  string  $key
+     * @return mixed
+     */
+    protected static function readFromCache(Model $model, string $key): mixed
+    {
+        if ((bool) config('flowfield.l1_cache', true) && array_key_exists($key, static::$l1Cache)) {
+            return static::$l1Cache[$key];
+        }
+
+        $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+
+        if ($value !== static::CACHE_MISS) {
+            static::setL1($key, $value);
+        }
 
         return $value;
     }
@@ -276,11 +282,11 @@ class FlowFieldCache
             }
 
             $key = static::buildKeyFromParts($modelClass, $id, $field, $connection);
-            static::forgetL1Key($key);
+            unset(static::$l1Cache[$key]);
 
             try {
                 if (static::usesTags()) {
-                    static::taggedStoreForParts($modelClass, $id, $connection)->forget($key);
+                    static::taggedStoreFor($modelClass, $id, $connection)->forget($key);
 
                     return;
                 }
@@ -317,7 +323,7 @@ class FlowFieldCache
 
         if (static::usesTags()) {
             try {
-                Cache::store(static::storeName())->tags([$tag])->flush();
+                static::store()->tags([$tag])->flush();
             } catch (Throwable $e) {
                 static::handleCacheFailure('invalidateAll', $e, $tag);
             }
@@ -375,8 +381,6 @@ class FlowFieldCache
     /**
      * Compute and cache all (or specified) cacheable FlowFields for a model, skipping ttl: 0 fields.
      *
-     * Uses multi-aggregate coalescing via FlowFieldCalculator::calculateMany() to minimize SQL queries.
-     *
      * @param  Model  $model
      * @param  ?array<int, string>  $fields
      * @return void
@@ -386,6 +390,8 @@ class FlowFieldCache
         if (! static::usesFlowFields($model)) {
             return;
         }
+
+        static::requireModelKey($model);
 
         $definitions = static::filterCacheableDefinitions($model->getFlowFieldDefinitions(), $fields);
 
@@ -482,11 +488,11 @@ class FlowFieldCache
             );
         }
 
-        $tag = static::rootTag();
+        $tag = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield')).':all';
         static::$l1Cache = [];
 
         try {
-            Cache::store(static::storeName())->tags([$tag])->flush();
+            static::store()->tags([$tag])->flush();
         } catch (Throwable $e) {
             static::handleCacheFailure('flush', $e, $tag);
         }
@@ -545,24 +551,18 @@ class FlowFieldCache
         ?string $connection = null,
         ?string $table = null,
     ): string {
+        if ($connection === null || $table === null) {
+            $meta = static::resolveModelMeta($modelClass);
+            $connection ??= $meta['connection'];
+            $table ??= $meta['table'];
+        }
+
         $prefix = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield'));
-        $conn = static::encodeSegment($connection ?? static::resolveConnectionName($modelClass));
-        $tbl = static::encodeSegment($table ?? static::resolveTableName($modelClass));
+        $conn = static::encodeSegment($connection ?? (string) config('database.default', 'default'));
+        $tbl = static::encodeSegment($table);
         $encodedId = static::encodeSegment($id);
 
         return "{$prefix}:{$conn}:{$tbl}:{$encodedId}";
-    }
-
-    /**
-     * Return the global root tag ({prefix}:all) attached to every tagged FlowField write.
-     *
-     * @return string
-     */
-    protected static function rootTag(): string
-    {
-        $prefix = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield'));
-
-        return "{$prefix}:all";
     }
 
     /**
@@ -621,28 +621,6 @@ class FlowFieldCache
     }
 
     /**
-     * Resolve the default table name for a model class from memoized metadata.
-     *
-     * @param  class-string<Model>  $modelClass
-     * @return string
-     */
-    protected static function resolveTableName(string $modelClass): string
-    {
-        return static::resolveModelMeta($modelClass)['table'];
-    }
-
-    /**
-     * Resolve the connection name for a model class, falling back to config('database.default').
-     *
-     * @param  class-string<Model>  $modelClass
-     * @return string
-     */
-    protected static function resolveConnectionName(string $modelClass): string
-    {
-        return static::resolveModelMeta($modelClass)['connection'] ?? (string) config('database.default', 'default');
-    }
-
-    /**
      * Return a cache repository scoped to the root and entity tags when tagging is active.
      *
      * @param  Model  $model
@@ -651,32 +629,32 @@ class FlowFieldCache
     protected static function taggedStore(Model $model): Repository
     {
         if (static::usesTags()) {
-            $tag = static::buildTag(
+            return static::taggedStoreFor(
                 $model::class,
                 static::requireModelKey($model),
                 $model->getConnectionName() ?? config('database.default', 'default'),
                 $model->getTable(),
             );
-
-            return Cache::store(static::storeName())->tags([static::rootTag(), $tag]);
         }
 
         return static::store();
     }
 
     /**
-     * Return a tagged cache repository built from raw class, ID, and connection parts.
+     * Return a tagged cache repository scoped to the root tag and entity tag.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
      * @param  ?string  $connection
+     * @param  ?string  $table
      * @return Repository
      */
-    protected static function taggedStoreForParts(string $modelClass, int|string $id, ?string $connection = null): Repository
+    protected static function taggedStoreFor(string $modelClass, int|string $id, ?string $connection = null, ?string $table = null): Repository
     {
-        $tag = static::buildTag($modelClass, $id, $connection);
+        $rootTag = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield')).':all';
+        $tag = static::buildTag($modelClass, $id, $connection, $table);
 
-        return Cache::store(static::storeName())->tags([static::rootTag(), $tag]);
+        return static::store()->tags([$rootTag, $tag]);
     }
 
     /**
@@ -686,17 +664,7 @@ class FlowFieldCache
      */
     protected static function store(): Repository
     {
-        return Cache::store(static::storeName());
-    }
-
-    /**
-     * Return the configured cache store name, or null for Laravel's default store.
-     *
-     * @return ?string
-     */
-    protected static function storeName(): ?string
-    {
-        return config('flowfield.cache.store');
+        return Cache::store(config('flowfield.cache.store'));
     }
 
     /**
@@ -708,7 +676,7 @@ class FlowFieldCache
      */
     protected static function usesTags(): bool
     {
-        $storeName = static::storeName();
+        $storeName = config('flowfield.cache.store');
         $tagBased = (bool) config('flowfield.tag_based', true);
         $cacheKey = ($storeName ?? '__default__').':'.($tagBased ? '1' : '0');
 
@@ -750,21 +718,11 @@ class FlowFieldCache
 
         Log::warning("FlowField cache {$operation} failed; falling back (fail_open enabled).", [
             'key' => $key,
-            'store' => static::storeName(),
+            'store' => config('flowfield.cache.store'),
             'exception' => $exception->getMessage(),
         ]);
 
         return $fallback;
-    }
-
-    /**
-     * Indicate whether the L1 in-request memory cache is enabled.
-     *
-     * @return bool
-     */
-    protected static function usesL1Cache(): bool
-    {
-        return (bool) config('flowfield.l1_cache', true);
     }
 
     /**
@@ -776,7 +734,7 @@ class FlowFieldCache
      */
     protected static function setL1(string $key, mixed $value): void
     {
-        if (! static::usesL1Cache()) {
+        if (! (bool) config('flowfield.l1_cache', true)) {
             return;
         }
 
@@ -791,17 +749,6 @@ class FlowFieldCache
         }
 
         static::$l1Cache[$key] = $value;
-    }
-
-    /**
-     * Remove a single key from the L1 cache.
-     *
-     * @param  string  $key
-     * @return void
-     */
-    protected static function forgetL1Key(string $key): void
-    {
-        unset(static::$l1Cache[$key]);
     }
 
     /**

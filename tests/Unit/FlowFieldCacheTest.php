@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Tests\Unit;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Support\FlowFieldCache;
@@ -284,5 +285,29 @@ class FlowFieldCacheTest extends TestCase
         Cache::store('array')->flush();
         FlowFieldCache::resetMemoizedState();
         $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_warm_throws_for_unpersisted_model(): void
+    {
+        $unsaved = new TestCustomer(['name' => 'Unsaved']);
+
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCache::warm($unsaved);
+    }
+
+    public function test_warm_single_model_skips_group_by_and_caches_value(): void
+    {
+        $customer = TestCustomer::create(['name' => 'WarmSingle']);
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+
+        FlowFieldCache::warm($customer, ['balance']);
+
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(1, $queries);
+        $this->assertStringNotContainsString('group by', strtolower($queries[0]['query']));
+        $this->assertEquals(0, FlowFieldCache::get($customer, 'balance'));
     }
 }

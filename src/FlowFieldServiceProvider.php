@@ -16,8 +16,7 @@ class FlowFieldServiceProvider extends ServiceProvider
 {
     /**
      * Merge package defaults into the application's flowfield config namespace.
-     */
-    /**
+     *
      * @return void
      */
     public function register(): void

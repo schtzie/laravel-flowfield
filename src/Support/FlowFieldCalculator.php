@@ -21,6 +21,8 @@ use InvalidArgumentException;
  */
 class FlowFieldCalculator
 {
+    private const COLUMN_IDENTIFIER_REGEX = '/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/';
+
     /**
      * Evaluate a FlowFieldDefinition against the parent model and return its raw query result.
      *
@@ -76,16 +78,9 @@ class FlowFieldCalculator
     public static function calculateMany(Model $parent, array $definitions): array
     {
         $results = [];
-        $groups = [];
+        [$groups, $singles] = static::groupDefinitions($definitions);
 
-        foreach ($definitions as $name => $definition) {
-            if (static::isCoalescibleAggregate($definition)) {
-                $signature = $definition->relation."\0".serialize($definition->where);
-                $groups[$signature][] = $definition;
-
-                continue;
-            }
-
+        foreach ($singles as $name => $definition) {
             $results[$name] = static::calculate($parent, $definition);
         }
 
@@ -157,19 +152,7 @@ class FlowFieldCalculator
         }
 
         $sample = $models[0];
-        $groups = [];
-        $fallbacks = [];
-
-        foreach ($definitions as $name => $definition) {
-            if (! static::isCoalescibleAggregate($definition)) {
-                $fallbacks[$name] = $definition;
-
-                continue;
-            }
-
-            $signature = $definition->relation."\0".serialize($definition->where);
-            $groups[$signature][] = $definition;
-        }
+        [$groups, $fallbacks] = static::groupDefinitions($definitions);
 
         foreach ($groups as $group) {
             $first = $group[0];
@@ -263,14 +246,12 @@ class FlowFieldCalculator
     protected static function resolveBatchRelationMeta(Relation $relation): ?array
     {
         if ($relation instanceof HasOneOrMany) {
-            $foreignKey = $relation->getForeignKeyName();
             $relatedTable = $relation->getRelated()->getTable();
-            $qualifiedFk = str_contains($foreignKey, '.') ? $foreignKey : "{$relatedTable}.{$foreignKey}";
+            $qualifiedFk = static::qualifyColumn($relation->getForeignKeyName(), $relatedTable);
             $query = $relation->getQuery();
 
             if ($relation instanceof MorphOneOrMany) {
-                $morphType = $relation->getMorphType();
-                $qualifiedMorph = str_contains($morphType, '.') ? $morphType : "{$relatedTable}.{$morphType}";
+                $qualifiedMorph = static::qualifyColumn($relation->getMorphType(), $relatedTable);
                 $query->where($qualifiedMorph, $relation->getMorphClass());
             }
 
@@ -318,6 +299,31 @@ class FlowFieldCalculator
     }
 
     /**
+     * Partition FlowFieldDefinitions into coalescible (relation, where) groups and single-query fallbacks.
+     *
+     * @param  array<string, FlowFieldDefinition>  $definitions
+     * @return array{0: array<string, array<int, FlowFieldDefinition>>, 1: array<string, FlowFieldDefinition>}
+     */
+    protected static function groupDefinitions(array $definitions): array
+    {
+        $groups = [];
+        $fallbacks = [];
+
+        foreach ($definitions as $name => $definition) {
+            if (! static::isCoalescibleAggregate($definition)) {
+                $fallbacks[$name] = $definition;
+
+                continue;
+            }
+
+            $signature = $definition->relation."\0".serialize($definition->where);
+            $groups[$signature][] = $definition;
+        }
+
+        return [$groups, $fallbacks];
+    }
+
+    /**
      * Check whether a definition can safely be combined into a multi-aggregate SELECT.
      *
      * @param  FlowFieldDefinition  $definition
@@ -333,28 +339,65 @@ class FlowFieldCalculator
             return false;
         }
 
-        return (bool) preg_match('/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/', $definition->column);
+        return (bool) preg_match(self::COLUMN_IDENTIFIER_REGEX, $definition->column);
     }
 
     /**
-     * Build a grammar-wrapped SQL aggregate fragment for coalesced multi-aggregate queries.
+     * Validate a FlowField column identifier to prevent SQL injection in raw expressions.
+     *
+     * @param  string  $column
+     * @return void
+     */
+    public static function assertValidColumnIdentifier(string $column): void
+    {
+        if (! preg_match(self::COLUMN_IDENTIFIER_REGEX, $column)) {
+            throw new InvalidArgumentException("Invalid FlowField column identifier: {$column}");
+        }
+    }
+
+    /**
+     * Prefix an unqualified column name with its table name.
+     *
+     * @param  string  $column
+     * @param  string  $table
+     * @return string
+     */
+    public static function qualifyColumn(string $column, string $table): string
+    {
+        return str_contains($column, '.') ? $column : "{$table}.{$column}";
+    }
+
+    /**
+     * Build a grammar-wrapped SQL aggregate fragment for coalesced, batched, or order-by queries.
      *
      * @param  FlowFieldDefinition  $definition
      * @param  Grammar  $grammar
+     * @param  ?string  $tablePrefix
+     * @param  bool  $coalesceSum
      * @return string
      */
-    protected static function buildAggregateFragment(FlowFieldDefinition $definition, Grammar $grammar): string
-    {
-        $column = $definition->column === '*' ? '*' : $grammar->wrap($definition->column);
+    public static function buildAggregateFragment(
+        FlowFieldDefinition $definition,
+        Grammar $grammar,
+        ?string $tablePrefix = null,
+        bool $coalesceSum = false,
+    ): string {
+        static::assertValidColumnIdentifier($definition->column);
+
+        $rawColumn = $definition->column;
+
+        if ($rawColumn !== '*' && $tablePrefix !== null) {
+            $rawColumn = static::qualifyColumn($rawColumn, $tablePrefix);
+        }
+
+        $column = $rawColumn === '*' ? '*' : $grammar->wrap($rawColumn);
+        $distinctPrefix = $definition->distinct && $definition->column !== '*' ? 'DISTINCT ' : '';
+        $sum = "SUM({$distinctPrefix}{$column})";
 
         return match ($definition->method) {
-            'sum' => $definition->distinct && $definition->column !== '*'
-                ? "SUM(DISTINCT {$column})"
-                : "SUM({$column})",
+            'sum' => $coalesceSum ? "COALESCE({$sum}, 0)" : $sum,
             'count' => $definition->distinct ? "COUNT(DISTINCT {$column})" : "COUNT({$column})",
-            'avg', 'average' => $definition->distinct && $definition->column !== '*'
-                ? "AVG(DISTINCT {$column})"
-                : "AVG({$column})",
+            'avg', 'average' => "AVG({$distinctPrefix}{$column})",
             'min' => "MIN({$column})",
             'max' => "MAX({$column})",
             'exists' => 'CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END',
@@ -408,8 +451,7 @@ class FlowFieldCalculator
             $table = $relation->getRelated()->getTable();
 
             foreach ($columns as $col => $agg) {
-                $qualified = str_contains($col, '.') ? $col : "{$table}.{$col}";
-                $query->orderBy($qualified, $agg === 'MAX' ? 'desc' : 'asc');
+                $query->orderBy(static::qualifyColumn($col, $table), $agg === 'MAX' ? 'desc' : 'asc');
             }
 
             return $query->value($definition->column);

@@ -15,6 +15,51 @@ use Schtzie\FlowField\Support\FlowFieldCache;
 abstract class BaseFlowFieldCommand extends Command
 {
     /**
+     * Run a callback for the model argument or every discovered HasFlowFields model.
+     *
+     * @param  callable(string, ?string): int  $callback
+     * @param  ?string  $successMessage
+     * @return int
+     */
+    protected function runForModels(callable $callback, ?string $successMessage = null): int
+    {
+        $modelClass = $this->argument('model');
+        $id = $this->option('id');
+
+        if ($modelClass) {
+            return $callback($modelClass, $id);
+        }
+
+        if ($id !== null && $id !== '') {
+            $this->error('You must specify a model when using --id.');
+
+            return self::FAILURE;
+        }
+
+        $models = $this->discoverModels();
+
+        if (empty($models)) {
+            $this->info('No models with HasFlowFields trait found.');
+
+            return self::SUCCESS;
+        }
+
+        $exitCode = self::SUCCESS;
+
+        foreach ($models as $model) {
+            if ($callback($model, null) !== self::SUCCESS) {
+                $exitCode = self::FAILURE;
+            }
+        }
+
+        if ($exitCode === self::SUCCESS && $successMessage !== null) {
+            $this->info($successMessage);
+        }
+
+        return $exitCode;
+    }
+
+    /**
      * Verify that the class exists, extends Model, is concrete, and uses HasFlowFields.
      *
      * @param  string  $modelClass
