@@ -15,6 +15,7 @@ use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
+use WeakMap;
 
 /**
  * Resolves #[FlowField] attributes on an Eloquent model and serves reads
@@ -26,11 +27,13 @@ trait HasFlowFields
     /** @var array<class-string, array<string, FlowFieldDefinition>> */
     protected static array $flowFieldRegistry = [];
 
-    /** @var array<class-string, array<int, string>> */
-    protected static array $pendingWithFlowFields = [];
-
-    /** @var array<class-string, bool> */
-    protected static array $retrievedFallbackRegistered = [];
+    /**
+     * Tracks pending withFlowFields() fallback registrations per event dispatcher
+     * so Laravel 10 does not stack listeners or skip fresh dispatchers across tests.
+     *
+     * @var WeakMap<object, array<class-string, array<int, string>>>|null
+     */
+    protected static ?WeakMap $retrievedFallbackState = null;
 
     /**
      * Populate the per-class FlowField definition registry when the model boots.
@@ -158,28 +161,46 @@ trait HasFlowFields
             return $query;
         }
 
-        // Laravel 10 lacks Builder::afterQuery(); register one listener per model
-        // class instead of stacking a new permanent listener on every call.
-        $modelClass = $query->getModel()::class;
-        static::$pendingWithFlowFields[$modelClass] = $fields;
+        $this->registerRetrievedFallback($query->getModel()::class, $fields);
 
-        if (! isset(static::$retrievedFallbackRegistered[$modelClass])) {
-            static::$retrievedFallbackRegistered[$modelClass] = true;
+        return $query;
+    }
 
-            $modelClass::retrieved(function (Model $model) use ($modelClass): void {
+    /**
+     * Register a single retrieved listener per dispatcher and model class for Laravel 10,
+     * where Builder::afterQuery() is unavailable.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  array<int, string>  $fields
+     * @return void
+     */
+    protected function registerRetrievedFallback(string $modelClass, array $fields): void
+    {
+        $dispatcher = $modelClass::getEventDispatcher();
+
+        if ($dispatcher === null) {
+            return;
+        }
+
+        static::$retrievedFallbackState ??= new WeakMap;
+        $state = static::$retrievedFallbackState[$dispatcher] ?? [];
+        $alreadyRegistered = array_key_exists($modelClass, $state);
+        $state[$modelClass] = $fields;
+        static::$retrievedFallbackState[$dispatcher] = $state;
+
+        if (! $alreadyRegistered) {
+            $modelClass::retrieved(function (Model $model) use ($modelClass, $dispatcher): void {
                 if ($model::class !== $modelClass) {
                     return;
                 }
 
-                $pending = static::$pendingWithFlowFields[$modelClass] ?? null;
+                $pending = static::$retrievedFallbackState[$dispatcher][$modelClass] ?? null;
 
                 if ($pending !== null) {
                     $model->calcFlowFields(...$pending);
                 }
             });
         }
-
-        return $query;
     }
 
     /**

@@ -3,9 +3,11 @@
 namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Events\Dispatcher;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use ReflectionMethod;
 use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
@@ -251,5 +253,32 @@ class HasFlowFieldsTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         $model::orderByFlowField('median_amount')->get();
+    }
+
+    public function test_retrieved_fallback_registers_once_per_dispatcher_and_re_registers_on_new_dispatcher(): void
+    {
+        $method = new ReflectionMethod(TestCustomer::class, 'registerRetrievedFallback');
+        $originalDispatcher = TestCustomer::getEventDispatcher();
+        $eventName = 'eloquent.retrieved: '.TestCustomer::class;
+
+        try {
+            $dispatcherA = new Dispatcher($this->app);
+            TestCustomer::setEventDispatcher($dispatcherA);
+            $method->invoke($this->customer, TestCustomer::class, ['balance']);
+            $method->invoke($this->customer, TestCustomer::class, ['entry_count']);
+            $this->assertCount(1, $dispatcherA->getListeners($eventName));
+
+            $dispatcherB = new Dispatcher($this->app);
+            TestCustomer::setEventDispatcher($dispatcherB);
+            $method->invoke($this->customer, TestCustomer::class, ['balance']);
+            $this->assertCount(1, $dispatcherB->getListeners($eventName));
+
+            $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
+            Cache::store('array')->forget($cacheKey);
+            TestCustomer::find($this->customer->id);
+            $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        } finally {
+            TestCustomer::setEventDispatcher($originalDispatcher);
+        }
     }
 }
