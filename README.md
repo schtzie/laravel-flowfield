@@ -523,7 +523,67 @@ class CustomerResource extends JsonResource
 
 ### API Resources
 
-FlowFields are not appended to `toArray()` or `toJson()`, and the package ships no `JsonResource` subclass. Use `getFlowFieldValues()` inside Laravel resources together with `withFlowFields()` or `FlowFieldCache::warmBatch()` to avoid N+1 queries on collections.
+FlowFields are not appended to `toArray()` or `toJson()`, and the package ships no `JsonResource` subclass. Read FlowFields explicitly inside Laravel's `JsonResource` (via direct properties or `getFlowFieldValues()`), and preload them with `withFlowFields()` or `FlowFieldCache::warmBatch()` on collections to avoid N+1 queries.
+
+#### Basic `JsonResource` Example
+
+This resource reads cached FlowFields in a single `getFlowFieldValues()` call, casts `DECIMAL` aggregate strings to floats while preserving `null` on empty averages, and keeps `count` (`int`), `exists`/`doesnt_exist` (`bool`), and `lookup` (`string|null`) types explicit in the JSON payload:
+
+```php
+<?php
+
+namespace App\Http\Resources;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin \App\Models\Customer
+ */
+class CustomerResource extends JsonResource
+{
+    /**
+     * Transform the customer model into a JSON-ready array with FlowField metrics.
+     *
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        $metrics = $this->getFlowFieldValues(
+            'balance',
+            'entry_count',
+            'has_entries',
+            'has_no_entries',
+            'average_entry_amount',
+            'latest_entry_type',
+        );
+
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'metrics' => [
+                'balance' => (float) $metrics['balance'],
+                'entry_count' => $metrics['entry_count'],
+                'has_entries' => $metrics['has_entries'],
+                'has_no_entries' => $metrics['has_no_entries'],
+                'average_entry_amount' => $metrics['average_entry_amount'] !== null
+                    ? (float) $metrics['average_entry_amount']
+                    : null,
+                'latest_entry_type' => $metrics['latest_entry_type'],
+            ],
+        ];
+    }
+}
+```
+
+Use it directly for single-model responses. Because each field is read through `FlowFieldCache::remember()`, repeated requests hit L1/L2 cache instead of re-running aggregate SQL:
+
+```php
+public function show(Customer $customer): CustomerResource
+{
+    return new CustomerResource($customer);
+}
+```
 
 #### Collections and Pagination
 
@@ -543,6 +603,124 @@ public function index()
 ```
 
 On Laravel 11+, `withFlowFields()` calls `FlowFieldCache::warmBatch()` via `Builder::afterQuery()`, running one grouped `GROUP BY` query per compatible `(relation, where)` signature and populating the in-request L1 cache so each `toArray()` reads without extra SQL or Redis round-trips. If you already hold a collection or paginator in memory, call `FlowFieldCache::warmBatch($customers, ['balance', 'entry_count'])` (or `$paginator->items()` on Laravel 10) before returning the resource collection.
+
+Because `withFlowFields()` warms **L1** (in-request PHP array) and **L2** caches rather than populating `$model->attributes` or `$model->relations`, read fields inside `toArray()` either as direct properties or with `getFlowFieldValues()` (both route through `HasFlowFields::getAttribute()` and `FlowFieldCache::remember()`, hitting L1 with zero extra SQL when `ttl !== 0`):
+
+```php
+<?php
+
+namespace App\Http\Resources;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin \App\Models\Customer
+ */
+class CustomerResource extends JsonResource
+{
+    /**
+     * Read FlowFields warmed by query-level withFlowFields() as direct properties.
+     *
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'balance' => (float) $this->balance,
+            'entry_count' => $this->entry_count,
+            'has_entries' => $this->has_entries,
+            'average_entry_amount' => $this->average_entry_amount !== null
+                ? (float) $this->average_entry_amount
+                : null,
+        ];
+    }
+}
+```
+
+Use `$this->getFlowFieldValues('balance', 'entry_count', 'has_entries', 'average_entry_amount')` (as shown in [Basic `JsonResource` Example](#basic-jsonresource-example)) when you want all metrics returned as one associative array. Do not add a `collection()` override calling `FlowFieldCache::warmBatch()` on the same endpoint as `withFlowFields()`, or the grouped warm query will run twice.
+
+If a `JsonResource` class is returned from endpoints that pass already-loaded collections or paginators (without `withFlowFields()`), override `collection()` directly on the resource instead so batch warming happens automatically:
+
+```php
+<?php
+
+namespace App\Http\Resources;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+use Schtzie\FlowField\Support\FlowFieldCache;
+
+class CustomerResource extends JsonResource
+{
+    private const COLLECTION_METRICS = [
+        'balance',
+        'entry_count',
+        'has_entries',
+        'has_no_entries',
+        'average_entry_amount',
+        'latest_entry_type',
+    ];
+
+    /**
+     * Warm FlowFields in bulk before returning a resource collection or paginator.
+     *
+     * Use either this override or query-level withFlowFields(), not both on the
+     * same endpoint, to avoid running the grouped warm query twice.
+     */
+    public static function collection($resource)
+    {
+        $items = is_object($resource) && method_exists($resource, 'getCollection')
+            ? $resource->getCollection()
+            : $resource;
+
+        if (is_iterable($items)) {
+            FlowFieldCache::warmBatch($items, self::COLLECTION_METRICS);
+        }
+
+        return parent::collection($resource);
+    }
+
+    /**
+     * Transform the customer model into a JSON-ready array.
+     *
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        $metrics = $this->getFlowFieldValues(...self::COLLECTION_METRICS);
+
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'metrics' => [
+                'balance' => (float) $metrics['balance'],
+                'entry_count' => $metrics['entry_count'],
+                'has_entries' => $metrics['has_entries'],
+                'has_no_entries' => $metrics['has_no_entries'],
+                'average_entry_amount' => $metrics['average_entry_amount'] !== null
+                    ? (float) $metrics['average_entry_amount']
+                    : null,
+                'latest_entry_type' => $metrics['latest_entry_type'],
+            ],
+        ];
+    }
+}
+```
+
+When using a custom `ResourceCollection` subclass instead, unwrap each item's underlying model before calling `FlowFieldCache::warmBatch()`, because `$this->collection` holds `JsonResource` wrappers rather than Eloquent `Model` instances (and `warmBatch()` skips non-`Model` items):
+
+```php
+$models = $this->collection->map(
+    fn ($item) => $item instanceof JsonResource ? $item->resource : $item,
+);
+
+FlowFieldCache::warmBatch($models, ['balance', 'entry_count']);
+```
+
+`method_exists($resource, 'getCollection')` handles `LengthAwarePaginator`, `Paginator`, and `CursorPaginator` as well as plain `Collection` and array inputs.
 
 #### Optional Request-Driven Fields
 
@@ -579,8 +757,9 @@ For list endpoints, apply the same allowlist in the controller and pass `$reques
 - **`DECIMAL` values**: PDO may return `sum`, `avg`, `min`, and `max` as numeric strings (for example, `'1250.75'`) and `0` when empty. Cast explicitly in `toArray()` when strict JSON numeric types are required (preserving `null` for `avg`, `average`, `min`, and `max`).
 - **Boolean and count fields**: `count` returns `int`; `exists` and `doesnt_exist` return `bool`.
 - **Empty results (`null`, `0`, `false`)**: cached via an internal miss sentinel, so repeated reads do not re-query the database.
+- **Not stored in `$attributes` or `$relations`**: do not use `$this->attributes['balance']` or `$this->whenLoaded('balance')`. Read fields via `$this->balance` or `$this->getFlowFieldValues(...)`.
 - **`ttl: 0` fields**: always query the database on every access, including after `withFlowFields()`. Avoid putting `ttl: 0` fields on large list endpoints.
-- **Octane / long-running workers**: call `FlowFieldCache::resetMemoizedState()` and `FlowFieldBatch::reset()` at request boundaries when `l1_cache` is enabled.
+- **Octane / long-running workers**: `ResetFlowFieldState` auto-registers when `laravel/octane` is installed to clear L1 cache, pending Laravel 10 `retrieved` fallbacks, and buffered batches per operation. On Swoole coroutine mode, set `FLOWFIELD_L1_CACHE=false`; reads then hit Redis L2 instead of SQL.
 
 ### Polymorphic Relations (`morphMany` / `morphOne`)
 
