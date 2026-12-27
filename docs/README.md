@@ -22,7 +22,7 @@ Complete usage guides, reference tables, and benchmark results for Laravel FlowF
 | [Relationships and Invalidation](relationships-and-invalidation.md) | Polymorphic relations, `morphFlowFieldTargets`, 11-relationship support matrix, `chaperone()`, dot-notation limitations, `InvalidatesFlowFields`, `FlowFieldBatch`, and pivot invalidation |
 | [Configuration and Octane](configuration-and-octane.md) | `config/flowfield.php`, recommended performance settings and `.env` baseline, cache key format, and Laravel Octane (FrankenPHP, Swoole non-coroutine and coroutine, RoadRunner) |
 | [Use Cases and Limitations](use-cases-and-limitations.md) | ERP, inventory, SaaS, and polymorphic content examples, plus known package limitations |
-| [Benchmarks](benchmarks.md) | Benchmark runner commands and flags, SQLite 20M-row results, and SQLite/MariaDB/PostgreSQL/Redis 2.27M-row comparisons |
+| [Benchmarks](benchmarks.md) | Benchmark runner commands and flags, SQLite 20M-row query-reduction report, and cached 20M-row SQLite/MariaDB/PostgreSQL/Redis `medium`-workload comparisons |
 
 ---
 

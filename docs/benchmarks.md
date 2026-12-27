@@ -9,12 +9,27 @@ Measure query counts, wall-clock latency, CPU time, peak memory, and cache behav
 The harness supports **SQLite**, **MariaDB**, and **PostgreSQL** databases alongside **array**, **file**, and **Redis** (`phpredis`) cache stores. Run it with:
 
 ```bash
-php benchmarks/run.php --driver=sqlite --scale=20m
+php benchmarks/run.php --driver=sqlite --scale=medium
 php benchmarks/run.php --driver=mariadb --scale=medium
 php benchmarks/run.php --driver=pgsql --scale=medium
+php benchmarks/run.php --driver=sqlite --scale=small --fresh-seed
 ```
 
-Available flags include `--scale=small|medium|20m`, `--host`, `--port`, `--database`, `--username`, `--password`, `--keep-db`, `--redis-host`, `--redis-port`, `--redis-db` (defaults to DB `15` to stay isolated from DB `0`), `--redis-password`, `--no-redis`, and `--help`. When Redis is reachable, the runner verifies tagged single-field invalidation, root-tag flush isolation, batched writes, and Artisan commands against the live Redis server, then clears DB `15` on exit.
+The canonical seed dataset is locked to the `20m` profile (`20,046,720` rows) and persisted in `benchmarks/datasets/` (SQLite snapshot plus JSON manifests for SQLite, MariaDB, and PostgreSQL; gitignored). MariaDB and PostgreSQL reuse persistent databases named `flowfield_bench_seed_20m` by default.
+
+Available flags:
+
+- `--driver=DRIVER`: `sqlite`, `mariadb`, or `pgsql` (default: `sqlite`)
+- `--scale=SCALE`: workload profile run against the cached `20m` dataset: `small`, `medium`, or `20m` (default: `medium`)
+- `--seed-dir=PATH`: persistent `20m` seed cache directory (default: `benchmarks/datasets`)
+- `--seed-db=NAME`: persistent `20m` database name for MariaDB and PostgreSQL (default: `flowfield_bench_seed_20m`; `--database=NAME` aliases this flag)
+- `--fresh-seed`: rebuild the cached `20m` dataset from scratch
+- `--host`, `--port`, `--username`, `--password`: database connection overrides
+- `--redis-host`, `--redis-port`, `--redis-db` (default: `15` to stay isolated from DB `0`), `--redis-password`, `--no-redis`: Redis cache options
+- `--keep-db`: kept for compatibility; cached `20m` seed databases are always preserved
+- `--help`: print usage and exit
+
+When Redis is reachable, the runner verifies tagged single-field invalidation, root-tag flush isolation, batched writes, relationship writes, custom `MorphPivot` writes, and Artisan commands against the live Redis server, then clears DB `15` on exit.
 
 ## SQLite (20M Rows)
 
@@ -34,29 +49,31 @@ Additional measured takeaways on 20M rows:
 - **Composite-indexed `orderByFlowField()` (`lookup` + `ofMany`)**: scanning 5,000 customers over 10M lines took `15.74 ms` (`13.89 ms` SQL) once indexed and warm.
 - **Peak PHP memory**: `24 MB` during seeding and `40 MB` peak across the entire run (`128M` memory limit).
 
-## SQLite, MariaDB, PostgreSQL, and Redis (2.27M Rows)
+## SQLite, MariaDB, PostgreSQL, and Redis (20M Rows, `medium` Workload)
 
-Cross-database verification runs against **SQLite `3.54.1`**, **MariaDB `12.3.4`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis 6.3.0`) on the `medium` dataset (`2,268,820` rows, `65 / 65` functional assertions passing on all three database engines). See [benchmarks/PERFORMANCE_REPORT-sqlite.md](../benchmarks/PERFORMANCE_REPORT-sqlite.md), [benchmarks/PERFORMANCE_REPORT-mariadb.md](../benchmarks/PERFORMANCE_REPORT-mariadb.md), and [benchmarks/PERFORMANCE_REPORT-pgsql.md](../benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
+Cross-database verification runs against **SQLite `3.54.1`**, **MariaDB `12.3.4-MariaDB-ubu2404`**, **PostgreSQL `18.6`**, and **Redis `7.4.12`** (`phpredis`) on the cached `20m` seed dataset (`20,046,720` rows, `cache hit`, `medium` workload, `4,992` logged SQL queries, and `73 passed, 0 failed` checks on all three engines). See [benchmarks/PERFORMANCE_REPORT-sqlite.md](../benchmarks/PERFORMANCE_REPORT-sqlite.md), [benchmarks/PERFORMANCE_REPORT-mariadb.md](../benchmarks/PERFORMANCE_REPORT-mariadb.md), and [benchmarks/PERFORMANCE_REPORT-pgsql.md](../benchmarks/PERFORMANCE_REPORT-pgsql.md) for full tables and `EXPLAIN` output.
 
 | Scenario | SQLite `3.54.1` | MariaDB `12.3.4` | PostgreSQL `18.6` |
 |---|---:|---:|---:|
-| Total benchmark run (`65 / 65` assertions, peak RAM) | `53.09 s` (`40.50 MB`) | `69.08 s` (`40.50 MB`) | `205.40 s` (`42.50 MB`) |
-| Warm L1 over Redis (`100 x 2` reads) | `6.74 ms` (`p50=0.053 ms`) | `7.96 ms` (`p50=0.061 ms`) | `6.61 ms` (`p50=0.052 ms`) |
-| Warm L2 Redis tagged (`100 x 2` reads) | `83.11 ms` (`p50=0.812 ms`) | `85.06 ms` (`p50=0.819 ms`) | `76.96 ms` (`p50=0.753 ms`) |
-| Warm L2 `file` untagged (`100 x 2` reads) | `198.66 ms` (`p50=1.871 ms`) | `194.76 ms` (`p50=1.840 ms`) | `191.08 ms` (`p50=1.781 ms`) |
-| Cold all methods (`29` queries) | `28.12 ms` (`10.16 ms` SQL) | `229.00 ms` (`192.36 ms` SQL) | `71.89 ms` (`53.14 ms` SQL) |
-| `withFlowFields()` N=100 (`102` queries) | `180.62 ms` (`33.30 ms` SQL) | `262.20 ms` (`123.17 ms` SQL) | `355.97 ms` (`215.76 ms` SQL) |
-| Extended `calculateBatch()` (100 customers, BTM/HMT/HOT) | `28.41 ms` (`3` queries, `0` `pivot_`) | `42.97 ms` (`3` queries, `0` `pivot_`) | `178.63 ms` (`3` queries, `0` `pivot_`) |
-| `orderByFlowField()` `sum` (`subquery` vs `join`) | `161.16 ms` vs `90.99 ms` | `686.26 ms` vs `409.51 ms` | `3,029.10 ms` vs `273.26 ms` |
-| `orderByFlowField()` `doesnt_exist` (`subquery` vs `join`) | `44.14 ms` vs `76.76 ms` | `383.11 ms` vs `518.22 ms` | `3,203.92 ms` vs `205.49 ms` |
-| `orderByFlowField()` `distinct_sum` (`subquery` vs `join`) | `80.27 ms` vs `147.50 ms` | `513.05 ms` vs `534.44 ms` | `3,511.11 ms` vs `3,107.09 ms` |
-| `orderByFlowField()` `lookup` + `ofMany` (`latest`) | `11.15 ms` | `486.80 ms` | `278.21 ms` |
-| Redis mass writes, unbatched (100 rows) | `785.73 ms` (`500` tag flushes) | `836.22 ms` (`500` tag flushes) | `953.05 ms` (`500` tag flushes) |
-| Redis mass writes, `FlowFieldBatch::defer()` | `583.70 ms` (`3` tag flushes) | `581.42 ms` (`3` tag flushes) | `707.60 ms` (`3` tag flushes) |
-| `flowfield:warm` (500 items, Redis vs `file`) | `1,798.94 ms` vs `7,240.22 ms` | `2,463.32 ms` vs `7,433.13 ms` | `2,534.49 ms` vs `7,124.14 ms` |
-| `flowfield:flush` (500 items, Redis vs `file`) | `453.75 ms` vs `3,136.68 ms` | `381.21 ms` vs `3,089.01 ms` | `441.74 ms` vs `2,990.57 ms` |
+| Total benchmark run (`73 / 0` assertions, `4,992` queries, peak RAM) | `142.02 s` (`42.5 MB`) | `1,244.86 s` (`42.5 MB`) | `218.11 s` (`42.5 MB`) |
+| Warm L1 over Redis (`100 x 2` reads, `0` SQL) | `3.78 ms` (`p50=0.035 ms`) | `4.22 ms` (`p50=0.036 ms`) | `5.25 ms` (`p50=0.048 ms`) |
+| Warm L2 Redis tagged (`100 x 2` reads, `0` SQL) | `45.80 ms` (`p50=0.440 ms`) | `48.25 ms` (`p50=0.468 ms`) | `70.06 ms` (`p50=0.674 ms`) |
+| Warm L2 `file` untagged (`100 x 2` reads, `0` SQL) | `230.54 ms` (`p50=2.094 ms`) | `223.36 ms` (`p50=1.975 ms`) | `236.81 ms` (`p50=2.146 ms`) |
+| Cold all methods (`29` queries) | `762.15 ms` (`742.50 ms` SQL) | `342.35 ms` (`318.88 ms` SQL) | `123.27 ms` (`99.11 ms` SQL) |
+| `withFlowFields()` N=100 (`102` queries) | `194.49 ms` (`64.12 ms` SQL) | `278.67 ms` (`152.91 ms` SQL) | `502.13 ms` (`342.63 ms` SQL) |
+| Extended `calculateBatch()` (100 customers, `400` ops, `3` queries) | `141.49 ms` (`0` `pivot_`) | `185.68 ms` (`0` `pivot_`) | `508.70 ms` (`0` `pivot_`) |
+| `orderByFlowField()` `sum` (`subquery` vs `join`, `1` query) | `637.95 ms` vs `737.85 ms` | `5,750.52 ms` vs `6,800.22 ms` | `3,348.19 ms` vs `1,555.08 ms` |
+| `orderByFlowField()` `doesnt_exist` (`subquery` vs `join`, `1` query) | `409.39 ms` vs `637.98 ms` | `5,495.75 ms` vs `4,415.92 ms` | `1,588.02 ms` vs `987.94 ms` |
+| `orderByFlowField()` `distinct_sum` (`subquery` vs `join`, `1` query) | `535.33 ms` vs `954.32 ms` | `6,643.03 ms` vs `7,650.96 ms` | `4,914.82 ms` vs `5,745.30 ms` |
+| `orderByFlowField()` `lookup` + `ofMany` (`latest`, `1` query) | `555.08 ms` | `7,531.49 ms` | `1,747.65 ms` |
+| Relationship write helpers `s08b` (`10` ops, `48` queries) | `81.55 ms` | `99.53 ms` | `102.36 ms` |
+| Custom `MorphPivot` writes `s08c` (`3` ops, `19` queries) | `36.34 ms` | `51.70 ms` | `56.30 ms` |
+| Redis mass writes, unbatched (`100` rows, `401` queries) | `1,983.88 ms` (`500` tag flushes) | `846.03 ms` (`500` tag flushes) | `1,124.50 ms` (`500` tag flushes) |
+| Redis mass writes, `FlowFieldBatch::defer()` (`400` queries) | `1,612.33 ms` (`3` tag flushes) | `657.10 ms` (`3` tag flushes) | `874.86 ms` (`3` tag flushes) |
+| `flowfield:warm` (`1,000` items, `17` queries, Redis vs `file`) | `28,150.89 ms` vs `45,091.64 ms` | `459,982.10 ms` vs `645,959.14 ms` | `25,813.19 ms` vs `38,341.64 ms` |
+| `flowfield:flush` (`1,000` items, `6` queries, Redis vs `file`) | `718.95 ms` vs `14,790.67 ms` | `510.55 ms` vs `7,187.32 ms` | `711.64 ms` vs `8,555.10 ms` |
 
-Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `FlowFieldCalculator::calculateMany()` against `BelongsToMany` pivot-column leakage in multi-aggregate `SELECT` queries, and confirmed on live Redis that single-field `flushFlowFields()` leaves sibling fields intact while `FlowFieldCache::flush()` preserves unrelated application keys. Note that single-run numbers reflect local container I/O variance at capture time.
+Running strict-mode MariaDB and PostgreSQL checks also verified and guarded `FlowFieldCalculator::calculateMany()` against `BelongsToMany` pivot-column leakage in multi-aggregate `SELECT` queries, and confirmed on live Redis that single-field `flushFlowFields()` leaves sibling fields intact while `FlowFieldCache::flush()` preserves unrelated application keys. Most of MariaDB's total runtime came from SQL execution during the 1,000-item `flowfield:warm` runs (`457,631.94 ms` SQL on Redis and `632,003.77 ms` SQL on `file`). Single-run numbers reflect local container I/O variance at capture time.
 
 ---
 

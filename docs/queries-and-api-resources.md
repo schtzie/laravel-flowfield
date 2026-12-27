@@ -46,7 +46,7 @@ Validation and fallback rules:
 |---|---|
 | Invalid value or typo (for example, `'joiin'`, `''`, or non-string config) | Throws `InvalidArgumentException` from the attribute definition, scope argument, or global config |
 | Global config `'join'` on non-join fields (`lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, `HasOneThrough`) | Falls back silently to `'subquery'` so one global PostgreSQL setting works across all models |
-| Explicit attribute or scope `'join'` on `lookup` or `ofMany` | Throws `InvalidArgumentException` (`FlowFieldDefinition::__construct()` rejects attribute-level `'join'`; `orderByFlowField()` rejects scope-level `'join'`) |
+| Explicit attribute or scope `'join'` on `lookup`, `ofMany`, or unsupported aggregate methods | Throws `InvalidArgumentException` (`FlowFieldDefinition::__construct()` rejects attribute-level `'join'` on `lookup`, `ofMany`, or any method outside `['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist']`; `orderByFlowField()` rejects scope-level `'join'`) |
 | Explicit attribute or scope `'join'` on `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, or `HasOneThrough` | Throws `InvalidArgumentException` in `orderByFlowField()` (unless overridden to `'subquery'` via the scope argument) |
 
 Additional sorting details:
@@ -54,7 +54,7 @@ Additional sorting details:
 - Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
 - Supports `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist` (with 0-row parents sorting as `1`), `distinct: true` on `count`/`sum`/`avg`/`average`, and `lookup` / `ofMany`.
 - With `'join'` (on `HasOneOrMany` / `MorphOneOrMany` aggregates without `ofMany`), 0-row parents sort as `0` for `sum`, `count`, and `exists`, `1` for `doesnt_exist`, and SQL `NULL` for `avg`, `average`, `min`, and `max`.
-- On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in the 20M-row benchmark. On the 2.27M-row benchmark, `'join'` beat `'subquery'` across PostgreSQL (`11.1x` on `sum`, `15.6x` on `doesnt_exist`), while SQLite and MariaDB were faster with `'join'` on `sum` and `'subquery'` on `doesnt_exist` and `distinct_sum`. Using `orderByStrategy` per field lets you pick the faster strategy for each metric.
+- On the `20,046,720`-row `medium` benchmark, PostgreSQL `18.6` ran `'join'` faster on `sum` (`2.15x`) and `doesnt_exist` (`1.61x`) while `'subquery'` ran faster on `distinct_sum`; SQLite `3.54.1` ran `'subquery'` faster on all three; MariaDB `12.3.4` ran `'subquery'` faster on `sum` and `distinct_sum`, and `'join'` faster on `doesnt_exist`. Using `orderByStrategy` per field lets you pick the faster strategy for each metric.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
 - Constrains morph type automatically for `morphMany`, `morphOne`, `morphToMany`, and `morphedByMany` relations.

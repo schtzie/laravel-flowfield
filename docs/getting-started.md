@@ -132,8 +132,9 @@ $definitions['balance']->column;   // 'amount'
 $definitions['balance']->where;    // []
 $definitions['balance']->ofMany;   // null (or 'latest', 'max', etc.)
 $definitions['balance']->distinct; // false
-$definitions['balance']->ttl;      // null (uses global config)
-$definitions['balance']->cacheKey; // null
+$definitions['balance']->ttl;             // null (uses global config)
+$definitions['balance']->cacheKey;        // null
+$definitions['balance']->orderByStrategy; // null (or 'subquery' / 'join')
 ```
 
 ### Direct Cache Helper (`FlowFieldCache`)

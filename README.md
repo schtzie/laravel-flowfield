@@ -33,7 +33,7 @@ flowchart LR
         Def["FlowFieldDefinition registry"]
         Read["$model->field / getFlowFieldValues()"]
         WithScope["scopeWithFlowFields()"]
-        OrderScope["scopeOrderByFlowField()"]
+        OrderScope["scopeOrderByFlowField() (orderByStrategy)"]
     end
 
     subgraph Core["Core Support"]
@@ -134,7 +134,7 @@ For list queries, `scopeWithFlowFields()` routes through `FlowFieldCache::warmBa
 ```mermaid
 flowchart TD
     Ev["Model event: created / updated / deleted / restored"]
-    Resolve["Resolve $flowFieldTargets & $morphFlowFieldTargets (morphMap + usesFlowFields)"]
+    Resolve["Resolve $flowFieldTargets & $morphFlowFieldTargets (morphMap, MorphPivot fallback, usesFlowFields)"]
     Pointer{"Pointer changed or non-update event?"}
     Diff["Column-diff check: getAffectedFields()"]
     Skip["Skip invalidation (no relevant changes)"]
@@ -214,11 +214,11 @@ Full guides, API references, code examples, and caveats live in [docs/](docs/REA
 | [Relationships and Invalidation](docs/relationships-and-invalidation.md) | Polymorphic relations, 11-relationship matrix, `chaperone()`, dot-notation rationale, `InvalidatesFlowFields`, `FlowFieldBatch`, and pivot invalidation |
 | [Configuration and Octane](docs/configuration-and-octane.md) | `config/flowfield.php`, recommended performance settings, cache key format, and Laravel Octane (FrankenPHP, Swoole, RoadRunner) |
 | [Use Cases and Limitations](docs/use-cases-and-limitations.md) | ERP, inventory, SaaS, and content examples, plus known package limitations |
-| [Benchmarks](docs/benchmarks.md) | Runner flags, SQLite 20M-row results, and SQLite/MariaDB/PostgreSQL/Redis 2.27M-row metrics |
+| [Benchmarks](docs/benchmarks.md) | Runner flags, SQLite 20M-row report, and cached 20M-row SQLite/MariaDB/PostgreSQL/Redis `medium`-workload metrics |
 
 ## Benchmarks
 
-On the local `2,268,820`-row `medium` benchmark (`65 / 65` assertions passing on SQLite `3.54.1`, MariaDB `12.3.4`, PostgreSQL `18.6`, and Redis `7.4.12`), warm L1 reads finished in `6.61 ms` to `7.96 ms`, extended `calculateBatch()` ran in `3` queries with zero `pivot_*` columns, and PostgreSQL `order_by_strategy='join'` ran `11.1x` faster on `sum` and `15.6x` faster on `doesnt_exist`. See [docs/benchmarks.md](docs/benchmarks.md) for full tables and the 20M-row SQLite report.
+On the local `20,046,720`-row cached `20m` dataset with the `medium` workload (`73 / 0` assertions and `4,992` logged SQL queries on SQLite `3.54.1`, MariaDB `12.3.4`, PostgreSQL `18.6`, and Redis `7.4.12`), warm L1 reads finished in `3.78 ms` to `5.25 ms`, extended `calculateBatch()` ran in `3` queries with zero `pivot_*` columns, and PostgreSQL `order_by_strategy='join'` ran `2.15x` faster on `sum` and `1.61x` faster on `doesnt_exist` (while `'subquery'` ran faster on `distinct_sum`). See [docs/benchmarks.md](docs/benchmarks.md) for full tables and the standalone SQLite before/after query reduction report.
 
 ## Testing and Code Style
 
@@ -227,7 +227,7 @@ composer test
 composer lint:check
 ```
 
-Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `307 tests, 1,152 assertions` passing, `66 / 66` cross-database smoke checks passing on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6`, and `composer lint:check` (Laravel Pint) passing cleanly.
+Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `307 tests, 1,152 assertions` passing, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
 
 ## Based on
 
