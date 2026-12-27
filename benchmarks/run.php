@@ -11,6 +11,8 @@ require __DIR__.'/Support/Metrics.php';
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\FileStore;
 use Illuminate\Cache\Repository;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Filesystem\Filesystem;
@@ -26,9 +28,11 @@ use Schtzie\FlowField\Benchmarks\Support\BenchCycleNode;
 use Schtzie\FlowField\Benchmarks\Support\BenchDriver;
 use Schtzie\FlowField\Benchmarks\Support\BenchItem;
 use Schtzie\FlowField\Benchmarks\Support\BenchLine;
+use Schtzie\FlowField\Benchmarks\Support\BenchMorphPivotPost;
 use Schtzie\FlowField\Benchmarks\Support\BenchOrder;
 use Schtzie\FlowField\Benchmarks\Support\BenchOrderStrategyCustomer;
 use Schtzie\FlowField\Benchmarks\Support\BenchOrg;
+use Schtzie\FlowField\Benchmarks\Support\BenchPivotTag;
 use Schtzie\FlowField\Benchmarks\Support\BenchPost;
 use Schtzie\FlowField\Benchmarks\Support\BenchVideo;
 use Schtzie\FlowField\Benchmarks\Support\CacheStats;
@@ -48,6 +52,9 @@ $opts = getopt('', [
     'host::',
     'port::',
     'database::',
+    'seed-db::',
+    'seed-dir::',
+    'fresh-seed',
     'username::',
     'password::',
     'redis-host::',
@@ -68,10 +75,13 @@ Usage:
 
 Options:
   --driver=DRIVER        sqlite | mariadb | pgsql (default: sqlite)
-  --scale=SCALE          small (~33K) | medium (~2.27M) | 20m (~20.05M) (default: medium)
+  --scale=SCALE          Workload scale run against the cached 20m dataset: small | medium | 20m (default: medium)
+  --seed-dir=PATH        Persistent 20m seed cache directory (default: benchmarks/datasets, gitignored)
+  --seed-db=NAME         Persistent 20m DB name for MariaDB/PostgreSQL (default: flowfield_bench_seed_20m)
+  --fresh-seed           Rebuild the cached 20m dataset from scratch
   --host=HOST            DB host (default: 127.0.0.1 / lerd container, or BENCH_DB_HOST)
   --port=PORT            DB port (defaults: mariadb=3307/3306, pgsql=5434/5432, or BENCH_DB_PORT)
-  --database=NAME        Dedicated benchmark DB name (default: flowfield_bench or BENCH_DB_NAME)
+  --database=NAME        Alias for --seed-db
   --username=USER        DB user (defaults: mariadb=root, pgsql=postgres, or BENCH_DB_USER)
   --password=PASS        DB password (default: lerd or BENCH_DB_PASS)
   --redis-host=HOST      Redis host (default: 127.0.0.1 / lerd-redis, or BENCH_REDIS_HOST)
@@ -79,13 +89,14 @@ Options:
   --redis-db=DB          Redis logical DB index (default: 15 or BENCH_REDIS_DB)
   --redis-password=PASS  Redis password (default: none or BENCH_REDIS_PASS)
   --no-redis             Skip Redis cache driver scenarios
-  --keep-db              Keep the benchmark database after the run finishes
+  --keep-db              Kept for compatibility; cached 20m seed databases are always preserved
   --help                 Show this help message
 
 Examples (lerd local services):
-  php benchmarks/run.php --driver=sqlite --scale=20m
+  php benchmarks/run.php --driver=sqlite --scale=medium
   php benchmarks/run.php --driver=mariadb --scale=medium
   php benchmarks/run.php --driver=pgsql --scale=medium
+  php benchmarks/run.php --driver=sqlite --scale=small --fresh-seed
 
 USAGE;
     exit(0);
@@ -94,10 +105,19 @@ USAGE;
 $driverCfg = BenchDriver::resolveConfig($opts);
 $driverName = (string) $driverCfg['driver'];
 $scaleName = (string) $driverCfg['scale_name'];
+$seedProfile = (string) $driverCfg['seed_profile'];
 $sc = $driverCfg['scale'];
+$wl = $driverCfg['workload'];
 $redisCfg = $driverCfg['redis'];
 $redisVersion = BenchDriver::probeRedis($redisCfg);
 $hasRedis = $redisVersion !== null;
+
+$seedDir = (string) $driverCfg['seed_dir'];
+$seedSqlitePath = BenchDriver::seedSqlitePath($driverCfg);
+$seedManifestPath = BenchDriver::seedManifestPath($driverCfg);
+if (! is_dir($seedDir)) {
+    mkdir($seedDir, 0777, true);
+}
 
 $tmpDir = __DIR__.'/tmp';
 $sqlitePath = $tmpDir.'/bench.sqlite';
@@ -105,11 +125,29 @@ $fileCacheDir = $tmpDir.'/cache';
 
 Metrics::removeDir($tmpDir);
 mkdir($fileCacheDir, 0777, true);
-if ($driverName === 'sqlite') {
-    touch($sqlitePath);
-}
 
-BenchDriver::prepareDatabase($driverCfg);
+$cachedManifest = BenchDriver::loadValidManifest($driverCfg);
+$seedCacheHit = $cachedManifest !== null;
+$seedLoadMs = 0.0;
+
+if ($driverName === 'sqlite') {
+    if ($seedCacheHit) {
+        $cpStart = hrtime(true);
+        if (! copy($seedSqlitePath, $sqlitePath)) {
+            throw new RuntimeException("Failed to copy cached SQLite seed from {$seedSqlitePath} to {$sqlitePath}");
+        }
+        $seedLoadMs = round((hrtime(true) - $cpStart) / 1_000_000, 3);
+        echo "[seed-cache] HIT sqlite -> copied {$seedSqlitePath} ({$seedLoadMs} ms)\n";
+    } else {
+        touch($sqlitePath);
+        echo "[seed-cache] MISS sqlite -> building {$seedProfile} dataset at {$seedSqlitePath}\n";
+    }
+} elseif ($seedCacheHit) {
+    echo "[seed-cache] HIT {$driverName} -> reusing persistent database {$driverCfg['database']}\n";
+} else {
+    echo "[seed-cache] MISS {$driverName} -> building persistent {$seedProfile} database {$driverCfg['database']}\n";
+    BenchDriver::prepareDatabase($driverCfg);
+}
 
 $boot = new class('benchmark') extends OrchestraTestCase
 {
@@ -263,204 +301,296 @@ try {
     ]);
 
     // -------------------------------------------------------------------------
-    // Schema & Scenario 1: Complex Dataset Seeding
+    // Schema & Scenario 1: Persistent 20m Dataset Seed Cache + Index Setup
     // -------------------------------------------------------------------------
     $schema = Schema::connection('bench');
-    $schema->create('bench_orgs', function (Blueprint $t): void {
-        $t->id();
-        $t->string('name');
-        $t->timestamps();
-    });
-    $schema->create('bench_customers', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('org_id')->constrained('bench_orgs');
-        $t->unsignedBigInteger('referred_by_id')->nullable()->index();
-        $t->string('name');
-        $t->timestamps();
-    });
-    $schema->create('bench_orders', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('customer_id')->constrained('bench_customers');
-        $t->string('order_no');
-        $t->timestamps();
-    });
-    $schema->create('bench_lines', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('order_id')->constrained('bench_orders');
-        $t->foreignId('customer_id')->constrained('bench_customers');
-        $t->string('type');
-        $t->string('reference');
-        $t->decimal('amount', 12, 2);
-        $t->timestamp('voided_at')->nullable();
-        $t->string('notes')->nullable();
-        $t->timestamps();
-        $t->softDeletes();
-    });
-    $schema->create('bench_items', function (Blueprint $t): void {
-        $t->id();
-        $t->string('sku')->unique();
-        $t->string('name');
-        $t->timestamps();
-    });
-    $schema->create('bench_stock_movements', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('item_id')->constrained('bench_items');
-        $t->string('movement_type');
-        $t->decimal('quantity', 12, 2);
-        $t->timestamps();
-        $t->softDeletes();
-    });
-    $schema->create('bench_posts', function (Blueprint $t): void {
-        $t->id();
-        $t->string('title');
-        $t->timestamps();
-    });
-    $schema->create('bench_videos', function (Blueprint $t): void {
-        $t->id();
-        $t->string('title');
-        $t->timestamps();
-    });
-    $schema->create('bench_comments', function (Blueprint $t): void {
-        $t->id();
-        $t->string('commentable_type');
-        $t->unsignedBigInteger('commentable_id');
-        $t->string('body');
-        $t->integer('length');
-        $t->timestamps();
-    });
-    $schema->create('bench_tags', function (Blueprint $t): void {
-        $t->id();
-        $t->string('label');
-        $t->integer('weight');
-    });
-    $schema->create('bench_customer_tag', function (Blueprint $t): void {
-        $t->foreignId('customer_id')->constrained('bench_customers');
-        $t->foreignId('tag_id')->constrained('bench_tags');
-    });
-    $schema->create('bench_projects', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('customer_id')->constrained('bench_customers');
-        $t->string('name');
-        $t->timestamps();
-    });
-    $schema->create('bench_tasks', function (Blueprint $t): void {
-        $t->id();
-        $t->foreignId('project_id')->constrained('bench_projects');
-        $t->integer('points');
-        $t->timestamps();
-    });
-    $schema->create('bench_cycle_nodes', function (Blueprint $t): void {
-        $t->id();
-        $t->string('name');
-        $t->unsignedBigInteger('parent_id')->nullable();
-        $t->timestamps();
-    });
-
-    $now = now()->toDateTimeString();
-    $seedStart = Metrics::start();
     $db = DB::connection('bench');
-    $db->disableQueryLog();
+    $now = now()->toDateTimeString();
+    $totalSeedTarget = BenchDriver::expectedTotalRows($sc);
+    $unindexedLimit = (int) $wl['unindexed_limit'];
 
-    BenchDriver::prepareBulkSeed($db, $driverName);
-    BenchDriver::seedDataset($db, $driverName, $sc, $now);
-    BenchDriver::finishBulkSeed($db, $driverName);
-    $db->enableQueryLog();
+    if (! $seedCacheHit) {
+        $schema->create('bench_orgs', function (Blueprint $t): void {
+            $t->id();
+            $t->string('name');
+            $t->timestamps();
+        });
+        $schema->create('bench_customers', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('org_id')->constrained('bench_orgs');
+            $t->unsignedBigInteger('referred_by_id')->nullable()->index();
+            $t->string('name');
+            $t->timestamps();
+        });
+        $schema->create('bench_orders', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('customer_id')->constrained('bench_customers');
+            $t->string('order_no');
+            $t->timestamps();
+        });
+        $schema->create('bench_lines', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('order_id')->constrained('bench_orders');
+            $t->foreignId('customer_id')->constrained('bench_customers');
+            $t->string('type');
+            $t->string('reference');
+            $t->decimal('amount', 12, 2);
+            $t->timestamp('voided_at')->nullable();
+            $t->string('notes')->nullable();
+            $t->timestamps();
+            $t->softDeletes();
+        });
+        $schema->create('bench_items', function (Blueprint $t): void {
+            $t->id();
+            $t->string('sku')->unique();
+            $t->string('name');
+            $t->timestamps();
+        });
+        $schema->create('bench_stock_movements', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('item_id')->constrained('bench_items');
+            $t->string('movement_type');
+            $t->decimal('quantity', 12, 2);
+            $t->timestamps();
+            $t->softDeletes();
+        });
+        $schema->create('bench_posts', function (Blueprint $t): void {
+            $t->id();
+            $t->string('title');
+            $t->timestamps();
+        });
+        $schema->create('bench_videos', function (Blueprint $t): void {
+            $t->id();
+            $t->string('title');
+            $t->timestamps();
+        });
+        $schema->create('bench_comments', function (Blueprint $t): void {
+            $t->id();
+            $t->string('commentable_type');
+            $t->unsignedBigInteger('commentable_id');
+            $t->string('body');
+            $t->integer('length');
+            $t->timestamps();
+        });
+        $schema->create('bench_tags', function (Blueprint $t): void {
+            $t->id();
+            $t->string('label');
+            $t->integer('weight');
+        });
+        $schema->create('bench_customer_tag', function (Blueprint $t): void {
+            $t->foreignId('customer_id')->constrained('bench_customers');
+            $t->foreignId('tag_id')->constrained('bench_tags');
+        });
+        $schema->create('bench_projects', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('customer_id')->constrained('bench_customers');
+            $t->string('name');
+            $t->timestamps();
+        });
+        $schema->create('bench_tasks', function (Blueprint $t): void {
+            $t->id();
+            $t->foreignId('project_id')->constrained('bench_projects');
+            $t->integer('points');
+            $t->timestamps();
+        });
+        $schema->create('bench_cycle_nodes', function (Blueprint $t): void {
+            $t->id();
+            $t->string('name');
+            $t->unsignedBigInteger('parent_id')->nullable();
+            $t->timestamps();
+        });
 
-    $totalSeedTarget = (int) $sc['orgs'] + (int) $sc['customers'] + (int) $sc['orders']
-        + (int) $sc['lines'] + (int) $sc['items'] + (int) $sc['movements']
-        + (int) $sc['posts'] + (int) $sc['videos'] + (int) $sc['comments']
-        + (int) $sc['tags'] + ((int) $sc['customers'] * (int) $sc['pivots_per_cust'])
-        + (int) $sc['projects'] + (int) $sc['tasks'] + (int) $sc['cycle'];
+        $seedStart = Metrics::start();
+        $db->disableQueryLog();
 
-    $seedMetrics = Metrics::stop($seedStart, $totalSeedTarget);
-    $dbSizeAfterSeed = BenchDriver::databaseSizeBytes($db, $driverCfg, $sqlitePath);
-    $results['dataset'] = [
-        'bench_orgs' => $db->table('bench_orgs')->count(),
-        'bench_customers' => $db->table('bench_customers')->count(),
-        'bench_orders' => $db->table('bench_orders')->count(),
-        'bench_lines' => $db->table('bench_lines')->count(),
-        'bench_items' => $db->table('bench_items')->count(),
-        'bench_stock_movements' => $db->table('bench_stock_movements')->count(),
-        'bench_posts' => $db->table('bench_posts')->count(),
-        'bench_videos' => $db->table('bench_videos')->count(),
-        'bench_comments' => $db->table('bench_comments')->count(),
-        'bench_tags' => $db->table('bench_tags')->count(),
-        'bench_customer_tag' => $db->table('bench_customer_tag')->count(),
-        'bench_projects' => $db->table('bench_projects')->count(),
-        'bench_tasks' => $db->table('bench_tasks')->count(),
-        'bench_cycle_nodes' => $db->table('bench_cycle_nodes')->count(),
-    ];
-    $results['disk_measurements']['db_after_seed_bytes'] = $dbSizeAfterSeed;
-    $results['scenarios']['s01_seed'] = $seedMetrics + ['db_bytes' => $dbSizeAfterSeed];
+        BenchDriver::prepareBulkSeed($db, $driverName);
+        BenchDriver::seedDataset($db, $driverName, $sc, $now);
+        BenchDriver::finishBulkSeed($db, $driverName);
+        $db->enableQueryLog();
 
-    $totalActualRows = array_sum($results['dataset']);
-    $results['dataset_total_rows'] = $totalActualRows;
-    $assert('Dataset rows seeded', $totalActualRows === $totalSeedTarget && $results['dataset']['bench_lines'] === (int) $sc['lines'], "total={$totalActualRows} lines={$sc['lines']}");
+        $seedMetrics = Metrics::stop($seedStart, $totalSeedTarget);
+        $dbSizeAfterSeed = BenchDriver::databaseSizeBytes($db, $driverCfg, $sqlitePath);
+        $results['dataset'] = [
+            'bench_orgs' => $db->table('bench_orgs')->count(),
+            'bench_customers' => $db->table('bench_customers')->count(),
+            'bench_orders' => $db->table('bench_orders')->count(),
+            'bench_lines' => $db->table('bench_lines')->count(),
+            'bench_items' => $db->table('bench_items')->count(),
+            'bench_stock_movements' => $db->table('bench_stock_movements')->count(),
+            'bench_posts' => $db->table('bench_posts')->count(),
+            'bench_videos' => $db->table('bench_videos')->count(),
+            'bench_comments' => $db->table('bench_comments')->count(),
+            'bench_tags' => $db->table('bench_tags')->count(),
+            'bench_customer_tag' => $db->table('bench_customer_tag')->count(),
+            'bench_projects' => $db->table('bench_projects')->count(),
+            'bench_tasks' => $db->table('bench_tasks')->count(),
+            'bench_cycle_nodes' => $db->table('bench_cycle_nodes')->count(),
+        ];
+        $results['disk_measurements']['db_after_seed_bytes'] = $dbSizeAfterSeed;
+        $results['scenarios']['s01_seed'] = $seedMetrics + ['db_bytes' => $dbSizeAfterSeed, 'cache_hit' => false];
 
-    // Scenario 1b: unindexed vs composite-indexed orderByFlowField lookup/ofMany
-    $unindexedLimit = (int) $sc['unindexed_limit'];
-    $resetAll();
-    $unindexedStart = Metrics::start();
-    $unindexedRes = BenchCustomer::where('id', '<=', $unindexedLimit)->orderByFlowField('latest_entry_type', 'desc')->pluck('id')->all();
-    $unindexedMetrics = Metrics::stop($unindexedStart, $unindexedLimit);
-    $unindexedQ = Metrics::queryLogSummary('bench');
-    $unindexedPlan = BenchDriver::explain($db, $driverName, $db->getQueryLog()[0]['query'], $db->getQueryLog()[0]['bindings']);
+        $totalActualRows = array_sum($results['dataset']);
+        $results['dataset_total_rows'] = $totalActualRows;
+        $assert('Dataset rows seeded', $totalActualRows === $totalSeedTarget && $results['dataset']['bench_lines'] === (int) $sc['lines'], "total={$totalActualRows} lines={$sc['lines']}");
 
-    $indexStart = Metrics::start();
-    if ($driverName === 'sqlite') {
-        $db->statement('PRAGMA journal_mode = MEMORY');
-        $db->statement('PRAGMA synchronous = OFF');
+        // Scenario 1b: unindexed baseline measured once during initial 20m build
+        $resetAll();
+        $unindexedStart = Metrics::start();
+        $unindexedRes = BenchCustomer::where('id', '<=', $unindexedLimit)->orderByFlowField('latest_entry_type', 'desc')->orderBy('id')->pluck('id')->all();
+        $unindexedMetrics = Metrics::stop($unindexedStart, $unindexedLimit);
+        $unindexedQ = Metrics::queryLogSummary('bench');
+        $unindexedPlan = BenchDriver::explain($db, $driverName, $db->getQueryLog()[0]['query'], $db->getQueryLog()[0]['bindings']);
+
+        $indexStart = Metrics::start();
+        if ($driverName === 'sqlite') {
+            $db->statement('PRAGMA journal_mode = MEMORY');
+            $db->statement('PRAGMA synchronous = OFF');
+        }
+        $schema->table('bench_lines', function (Blueprint $t): void {
+            $t->index(['customer_id', 'deleted_at', 'id'], 'idx_bench_lines_cust_del_id');
+            $t->index(['customer_id', 'deleted_at', 'amount', 'id'], 'idx_bench_lines_cust_del_amt_id');
+            $t->index(['order_id', 'deleted_at'], 'idx_bench_lines_order_del');
+        });
+        echo "[index] bench_lines indexes built\n";
+        $schema->table('bench_orders', function (Blueprint $t): void {
+            $t->index('customer_id', 'idx_bench_orders_customer');
+        });
+        $schema->table('bench_stock_movements', function (Blueprint $t): void {
+            $t->index(['item_id', 'deleted_at', 'movement_type'], 'idx_bench_stock_item_del_type');
+        });
+        echo "[index] bench_orders & bench_stock_movements indexes built\n";
+        $schema->table('bench_comments', function (Blueprint $t): void {
+            $t->index(['commentable_type', 'commentable_id', 'length', 'id'], 'idx_bench_comments_morph_len_id');
+        });
+        $schema->table('bench_customer_tag', function (Blueprint $t): void {
+            $t->index(['customer_id', 'tag_id'], 'idx_bench_customer_tag_pair');
+        });
+        $schema->table('bench_projects', function (Blueprint $t): void {
+            $t->index('customer_id', 'idx_bench_projects_customer');
+        });
+        $schema->table('bench_tasks', function (Blueprint $t): void {
+            $t->index('project_id', 'idx_bench_tasks_project');
+        });
+        BenchDriver::analyzeTables($db, $driverName);
+        if ($driverName === 'sqlite') {
+            $db->statement('PRAGMA journal_mode = WAL');
+            $db->statement('PRAGMA synchronous = NORMAL');
+        }
+        echo "[index] all indexes + ANALYZE done\n";
+        $indexMetrics = Metrics::stop($indexStart, 9);
+        $results['scenarios']['s01c_create_indexes_and_analyze'] = $indexMetrics + ['cache_hit' => false];
+
+        $resetAll();
+        $indexedStart = Metrics::start();
+        $indexedRes = BenchCustomer::where('id', '<=', $unindexedLimit)->orderByFlowField('latest_entry_type', 'desc')->orderBy('id')->pluck('id')->all();
+        $indexedMetrics = Metrics::stop($indexedStart, $unindexedLimit);
+        $indexedQ = Metrics::queryLogSummary('bench');
+        $indexedPlan = BenchDriver::explain($db, $driverName, $db->getQueryLog()[0]['query'], $db->getQueryLog()[0]['bindings']);
+
+        $results['scenarios']['s01b_lookup_orderby_unindexed'] = $unindexedMetrics + $unindexedQ + ['cached_from_seed_build' => false];
+        $results['scenarios']['s01b_lookup_orderby_indexed'] = $indexedMetrics + $indexedQ;
+        $results['explain_plans']['lookup_orderby_unindexed'] = $unindexedPlan;
+        $results['explain_plans']['lookup_orderby_indexed'] = $indexedPlan;
+        $assert('Indexed vs unindexed lookup orderBy parity', $unindexedRes === $indexedRes);
+
+        // Persist 20m dataset + manifest so subsequent runs skip seeding and indexing.
+        if ($driverName === 'sqlite') {
+            $db->statement('PRAGMA wal_checkpoint(TRUNCATE)');
+            if (! copy($sqlitePath, $seedSqlitePath)) {
+                throw new RuntimeException("Failed to persist SQLite seed cache to {$seedSqlitePath}");
+            }
+            $dbIndexedBytes = filesize($seedSqlitePath) ?: 0;
+        } else {
+            $dbIndexedBytes = BenchDriver::databaseSizeBytes($db, $driverCfg, $sqlitePath);
+        }
+
+        $manifestPayload = [
+            'seed_profile' => $seedProfile,
+            'driver' => $driverName,
+            'database' => $driverCfg['database'],
+            'sqlite_file' => $driverName === 'sqlite' ? basename($seedSqlitePath) : null,
+            'schema_hash' => BenchDriver::seedSchemaHash($sc),
+            'created_at' => now()->toIso8601String(),
+            'dataset' => $results['dataset'],
+            'dataset_total_rows' => $totalActualRows,
+            'seed_wall_ms' => $seedMetrics['wall_ms'],
+            'index_wall_ms' => $indexMetrics['wall_ms'],
+            'db_after_seed_bytes' => $dbSizeAfterSeed,
+            'db_indexed_bytes' => $dbIndexedBytes,
+            's01b_unindexed' => [
+                'limit' => $unindexedLimit,
+                'ids' => $unindexedRes,
+                'metrics' => $unindexedMetrics + $unindexedQ,
+                'explain' => $unindexedPlan,
+            ],
+        ];
+        file_put_contents($seedManifestPath, json_encode($manifestPayload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        echo "[seed-cache] SAVED {$seedManifestPath}\n";
+    } else {
+        // Clean up any leftover id=0 row from a previously interrupted Artisan test run.
+        $db->table('bench_customers')->where('id', 0)->delete();
+        $db->enableQueryLog();
+
+        $results['dataset'] = $cachedManifest['dataset'];
+        $results['dataset_total_rows'] = (int) $cachedManifest['dataset_total_rows'];
+        $results['disk_measurements']['db_after_seed_bytes'] = (int) ($cachedManifest['db_after_seed_bytes'] ?? BenchDriver::databaseSizeBytes($db, $driverCfg, $sqlitePath));
+        $results['scenarios']['s01_seed'] = [
+            'ops' => $results['dataset_total_rows'],
+            'wall_ms' => $seedLoadMs,
+            'user_cpu_ms' => 0.0,
+            'sys_cpu_ms' => 0.0,
+            'ops_per_sec' => $seedLoadMs > 0 ? round($results['dataset_total_rows'] / ($seedLoadMs / 1000), 2) : 0.0,
+            'mem_peak_bytes' => memory_get_peak_usage(true),
+            'db_bytes' => $results['disk_measurements']['db_after_seed_bytes'],
+            'cache_hit' => true,
+            'seed_source' => $driverName === 'sqlite' ? $seedSqlitePath : "db:{$driverCfg['database']}",
+        ];
+        $results['scenarios']['s01c_create_indexes_and_analyze'] = [
+            'ops' => 9,
+            'wall_ms' => 0.0,
+            'user_cpu_ms' => 0.0,
+            'sys_cpu_ms' => 0.0,
+            'mem_peak_bytes' => memory_get_peak_usage(true),
+            'cache_hit' => true,
+        ];
+
+        $totalActualRows = $results['dataset_total_rows'];
+        $verifyLines = $db->table('bench_lines')->count();
+        $assert('Cached 20m dataset verified', $totalActualRows === $totalSeedTarget && $verifyLines === (int) $sc['lines'], "total={$totalActualRows} lines={$verifyLines}");
+
+        $resetAll();
+        $indexedStart = Metrics::start();
+        $indexedRes = BenchCustomer::where('id', '<=', $unindexedLimit)->orderByFlowField('latest_entry_type', 'desc')->orderBy('id')->pluck('id')->all();
+        $indexedMetrics = Metrics::stop($indexedStart, $unindexedLimit);
+        $indexedQ = Metrics::queryLogSummary('bench');
+        $indexedPlan = BenchDriver::explain($db, $driverName, $db->getQueryLog()[0]['query'], $db->getQueryLog()[0]['bindings']);
+
+        $cachedUnindexed = $cachedManifest['s01b_unindexed'] ?? null;
+        if (is_array($cachedUnindexed) && isset($cachedUnindexed['metrics'])) {
+            $results['scenarios']['s01b_lookup_orderby_unindexed'] = $cachedUnindexed['metrics'] + ['cached_from_seed_build' => true];
+            $results['explain_plans']['lookup_orderby_unindexed'] = $cachedUnindexed['explain'] ?? [];
+        }
+        $results['scenarios']['s01b_lookup_orderby_indexed'] = $indexedMetrics + $indexedQ;
+        $results['explain_plans']['lookup_orderby_indexed'] = $indexedPlan;
+
+        if (is_array($cachedUnindexed) && ($cachedUnindexed['limit'] ?? -1) === $unindexedLimit && isset($cachedUnindexed['ids'])) {
+            $assert('Indexed vs cached unindexed lookup orderBy parity', $cachedUnindexed['ids'] === $indexedRes);
+        } else {
+            $assert('Indexed lookup orderBy returned expected rows', count($indexedRes) === $unindexedLimit, "limit={$unindexedLimit}");
+        }
     }
-    $schema->table('bench_lines', function (Blueprint $t): void {
-        $t->index(['customer_id', 'deleted_at', 'id'], 'idx_bench_lines_cust_del_id');
-        $t->index(['customer_id', 'deleted_at', 'amount', 'id'], 'idx_bench_lines_cust_del_amt_id');
-        $t->index(['order_id', 'deleted_at'], 'idx_bench_lines_order_del');
-    });
-    echo "[index] bench_lines indexes built\n";
-    $schema->table('bench_orders', function (Blueprint $t): void {
-        $t->index('customer_id', 'idx_bench_orders_customer');
-    });
-    $schema->table('bench_stock_movements', function (Blueprint $t): void {
-        $t->index(['item_id', 'deleted_at', 'movement_type'], 'idx_bench_stock_item_del_type');
-    });
-    echo "[index] bench_orders & bench_stock_movements indexes built\n";
-    $schema->table('bench_comments', function (Blueprint $t): void {
-        $t->index(['commentable_type', 'commentable_id', 'length', 'id'], 'idx_bench_comments_morph_len_id');
-    });
-    $schema->table('bench_customer_tag', function (Blueprint $t): void {
-        $t->index(['customer_id', 'tag_id'], 'idx_bench_customer_tag_pair');
-    });
-    $schema->table('bench_projects', function (Blueprint $t): void {
-        $t->index('customer_id', 'idx_bench_projects_customer');
-    });
-    $schema->table('bench_tasks', function (Blueprint $t): void {
-        $t->index('project_id', 'idx_bench_tasks_project');
-    });
-    BenchDriver::analyzeTables($db, $driverName);
-    if ($driverName === 'sqlite') {
-        $db->statement('PRAGMA journal_mode = WAL');
-        $db->statement('PRAGMA synchronous = NORMAL');
-    }
-    echo "[index] all indexes + ANALYZE done\n";
-    $results['scenarios']['s01c_create_indexes_and_analyze'] = Metrics::stop($indexStart, 9);
 
-    $resetAll();
-    $indexedStart = Metrics::start();
-    $indexedRes = BenchCustomer::where('id', '<=', $unindexedLimit)->orderByFlowField('latest_entry_type', 'desc')->pluck('id')->all();
-    $indexedMetrics = Metrics::stop($indexedStart, $unindexedLimit);
-    $indexedQ = Metrics::queryLogSummary('bench');
-    $indexedPlan = BenchDriver::explain($db, $driverName, $db->getQueryLog()[0]['query'], $db->getQueryLog()[0]['bindings']);
-
-    $results['scenarios']['s01b_lookup_orderby_unindexed'] = $unindexedMetrics + $unindexedQ;
-    $results['scenarios']['s01b_lookup_orderby_indexed'] = $indexedMetrics + $indexedQ;
-    $results['explain_plans']['lookup_orderby_unindexed'] = $unindexedPlan;
-    $results['explain_plans']['lookup_orderby_indexed'] = $indexedPlan;
-    $assert('Indexed vs unindexed lookup orderBy parity', $unindexedRes === $indexedRes);
+    $results['environment']['seed_profile'] = $seedProfile;
+    $results['environment']['seed_cache_hit'] = $seedCacheHit;
+    $results['environment']['workload_scale'] = $scaleName;
+    $results['environment']['seed_cache_path'] = $driverName === 'sqlite' ? $seedSqlitePath : $seedManifestPath;
+    $results['workload'] = $wl;
 
     // -------------------------------------------------------------------------
     // Scenario 2: Cold vs Warm L2 (array tagged/untagged, file) vs L1 & Eviction
     // -------------------------------------------------------------------------
-    $customers = BenchCustomer::orderBy('id')->limit(100)->get();
+    $readCustCount = (int) $wl['read_customers'];
+    $customers = BenchCustomer::orderBy('id')->limit($readCustCount)->get();
     $readModes = [
         ['key' => 's02_cold_array_tagged', 'store' => 'bench_array', 'tag_based' => true, 'l1' => false, 'warm_first' => false],
         ['key' => 's02_warm_l2_array_tagged', 'store' => 'bench_array', 'tag_based' => true, 'l1' => false, 'warm_first' => true],
@@ -660,9 +790,10 @@ try {
     $results['scenarios']['s05_individual_access_cold'] = Metrics::stop($m, count($customers) * count($bulkFields)) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
 
     // -------------------------------------------------------------------------
-    // Scenario 6: scopeWithFlowFields() N x F scaling curve (10, 50, 100)
+    // Scenario 6: scopeWithFlowFields() N x F scaling curve (per --scale workload)
     // -------------------------------------------------------------------------
-    foreach ([10, 50, 100] as $limit) {
+    $withLimits = $wl['with_flow_fields_limits'];
+    foreach ($withLimits as $limit) {
         $resetAll();
         $m = Metrics::start();
         $rows = BenchCustomer::query()->limit($limit)->withFlowFields('balance', 'entry_count', 'avg_entry', 'has_entries', 'latest_entry_type')->get();
@@ -670,7 +801,10 @@ try {
         $assert("withFlowFields N={$limit} count", $rows->count() === $limit);
     }
 
-    // Grouped calculateBatch() on BelongsToMany, HasManyThrough, and HasOneThrough (100 customers)
+    // Grouped calculateBatch() on BelongsToMany, HasManyThrough, and HasOneThrough
+    $extCustCount = (int) $wl['ext_batch_customers'];
+    $extCustomers = BenchCustomer::orderBy('id')->limit($extCustCount)->get();
+    $extBatchKey = "s06b_extended_batch_{$extCustCount}";
     $resetAll();
     $extDefs = BenchCustomer::getFlowFieldDefinitions();
     $extBatchSubset = [
@@ -680,32 +814,33 @@ try {
         'primary_task_points' => $extDefs['primary_task_points'],
     ];
     $m = Metrics::start();
-    $extBatchRows = FlowFieldCalculator::calculateBatch($customers->all(), $extBatchSubset);
+    $extBatchRows = FlowFieldCalculator::calculateBatch($extCustomers->all(), $extBatchSubset);
     $extBatchLog = $db->getQueryLog();
-    $results['scenarios']['s06b_extended_batch_100'] = Metrics::stop($m, count($customers) * count($extBatchSubset)) + Metrics::queryLogSummary('bench');
+    $results['scenarios'][$extBatchKey] = Metrics::stop($m, $extCustomers->count() * count($extBatchSubset)) + Metrics::queryLogSummary('bench');
     $noPivotLeak = true;
     foreach ($extBatchLog as $entry) {
         if (str_contains(strtolower($entry['query']), 'pivot_')) {
             $noPivotLeak = false;
         }
     }
-    $assert('Extended calculateBatch (BTM/HMT/HOT) uses 3 grouped queries without pivot_', count($extBatchLog) === 3 && $noPivotLeak && count($extBatchRows) === count($customers), 'queries='.count($extBatchLog));
+    $assert('Extended calculateBatch (BTM/HMT/HOT) uses 3 grouped queries without pivot_', count($extBatchLog) === 3 && $noPivotLeak && count($extBatchRows) === $extCustomers->count(), 'queries='.count($extBatchLog));
 
     // -------------------------------------------------------------------------
     // Scenario 7: scopeOrderByFlowField() across all relation types + EXPLAIN
     // -------------------------------------------------------------------------
+    $orderLimit = (int) $wl['order_limit'];
     $orderCases = [
-        'has_many_sum' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit(20)->get(),
-        'has_many_doesnt_exist' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit(20)->get(),
-        'has_many_distinct_sum' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit(20)->get(),
-        'morph_many_count' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit(20)->get(),
-        'self_referencing_count' => fn () => BenchCustomer::orderByFlowField('referral_count', 'desc')->limit(20)->get(),
-        'belongs_to_many_sum' => fn () => BenchCustomer::orderByFlowField('tag_weight', 'desc')->limit(20)->get(),
-        'has_many_through_sum' => fn () => BenchCustomer::orderByFlowField('task_points', 'desc')->limit(20)->get(),
-        'has_one_through_sum' => fn () => BenchCustomer::orderByFlowField('primary_task_points', 'desc')->limit(20)->get(),
-        'lookup_of_many_latest' => fn () => BenchCustomer::orderByFlowField('latest_entry_type', 'desc')->limit(20)->get(),
-        'lookup_of_many_max_col' => fn () => BenchCustomer::orderByFlowField('type_of_largest_entry', 'desc')->limit(20)->get(),
-        'morph_lookup_of_many' => fn () => BenchPost::orderByFlowField('longest_comment_body', 'desc')->limit(20)->get(),
+        'has_many_sum' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit($orderLimit)->get(),
+        'has_many_doesnt_exist' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit($orderLimit)->get(),
+        'has_many_distinct_sum' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit($orderLimit)->get(),
+        'morph_many_count' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit($orderLimit)->get(),
+        'self_referencing_count' => fn () => BenchCustomer::orderByFlowField('referral_count', 'desc')->limit($orderLimit)->get(),
+        'belongs_to_many_sum' => fn () => BenchCustomer::orderByFlowField('tag_weight', 'desc')->limit($orderLimit)->get(),
+        'has_many_through_sum' => fn () => BenchCustomer::orderByFlowField('task_points', 'desc')->limit($orderLimit)->get(),
+        'has_one_through_sum' => fn () => BenchCustomer::orderByFlowField('primary_task_points', 'desc')->limit($orderLimit)->get(),
+        'lookup_of_many_latest' => fn () => BenchCustomer::orderByFlowField('latest_entry_type', 'desc')->limit($orderLimit)->get(),
+        'lookup_of_many_max_col' => fn () => BenchCustomer::orderByFlowField('type_of_largest_entry', 'desc')->limit($orderLimit)->get(),
+        'morph_lookup_of_many' => fn () => BenchPost::orderByFlowField('longest_comment_body', 'desc')->limit($orderLimit)->get(),
     ];
 
     $baselineOrderIds = [];
@@ -724,15 +859,15 @@ try {
         }
         $results['scenarios']["s07_order_{$caseName}"] = Metrics::stop($m, $rows->count()) + $qSum;
         $results['explain_plans'][$caseName] = $plan;
-        $assert("orderByFlowField {$caseName}", $rows->count() === 20);
+        $assert("orderByFlowField {$caseName}", $rows->count() === $orderLimit);
     }
 
     // Compare derived-table LEFT JOIN strategy against correlated subquery
     foreach ([
-        'has_many_sum_join' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit(20)->get(),
-        'has_many_doesnt_exist_join' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit(20)->get(),
-        'has_many_distinct_sum_join' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit(20)->get(),
-        'morph_many_count_join' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit(20)->get(),
+        'has_many_sum_join' => fn () => BenchCustomer::orderByFlowField('balance', 'desc')->limit($orderLimit)->get(),
+        'has_many_doesnt_exist_join' => fn () => BenchCustomer::orderByFlowField('has_no_entries', 'desc')->limit($orderLimit)->get(),
+        'has_many_distinct_sum_join' => fn () => BenchCustomer::orderByFlowField('distinct_amount_sum', 'desc')->limit($orderLimit)->get(),
+        'morph_many_count_join' => fn () => BenchPost::orderByFlowField('comment_count', 'desc')->limit($orderLimit)->get(),
     ] as $caseName => $fn) {
         config(['flowfield.order_by_strategy' => 'join']);
         $resetAll();
@@ -743,7 +878,7 @@ try {
         $plan = ! empty($qLog) ? BenchDriver::explain($db, $driverName, $qLog[0]['query'], $qLog[0]['bindings']) : [];
         $results['scenarios']["s07_order_{$caseName}"] = Metrics::stop($m, $rows->count()) + $qSum;
         $results['explain_plans'][$caseName] = $plan;
-        $assert("orderByFlowField {$caseName}", $rows->count() === 20);
+        $assert("orderByFlowField {$caseName}", $rows->count() === $orderLimit);
     }
 
     // Verify per-attribute and per-scope orderByStrategy overrides (scope > attribute > config)
@@ -751,22 +886,22 @@ try {
         'has_many_sum_attr_join' => [
             'config' => 'subquery',
             'expect_join' => true,
-            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc')->limit(20)->get(),
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc')->limit($orderLimit)->get(),
         ],
         'has_many_sum_attr_subquery' => [
             'config' => 'join',
             'expect_join' => false,
-            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc')->limit(20)->get(),
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc')->limit($orderLimit)->get(),
         ],
         'has_many_sum_scope_join' => [
             'config' => 'subquery',
             'expect_join' => true,
-            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc', 'join')->limit(20)->get(),
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc', 'join')->limit($orderLimit)->get(),
         ],
         'has_many_sum_scope_subquery' => [
             'config' => 'join',
             'expect_join' => false,
-            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc', 'subquery')->limit(20)->get(),
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc', 'subquery')->limit($orderLimit)->get(),
         ],
     ];
     foreach ($overrideCases as $caseName => $spec) {
@@ -783,7 +918,7 @@ try {
         $results['explain_plans'][$caseName] = $plan;
         $assert(
             "orderByStrategy {$caseName} precedence and parity",
-            $rows->count() === 20 && $hasJoin === $spec['expect_join'] && $rows->pluck('id')->all() === $baselineOrderIds,
+            $rows->count() === $orderLimit && $hasJoin === $spec['expect_join'] && $rows->pluck('id')->all() === $baselineOrderIds,
             'left_join='.($hasJoin ? 'yes' : 'no')." queries={$qSum['query_count']}"
         );
     }
@@ -877,14 +1012,16 @@ try {
     $assert('morphMap reassign invalidates old post & new video', (int) $p2->fresh()->comment_count === $p2Count && (int) $v2->fresh()->comment_count === $v2Count + 1);
     $comment->delete();
 
-    // Irrelevant column skip verification
+    // Irrelevant column skip verification (restore notes so persistent seed DB stays clean)
     $resetAll();
     $l1 = BenchLine::first();
+    $origNotes = $l1->notes;
     $cTarget = BenchCustomer::find($l1->customer_id);
     $cTarget->balance;
     $arrayStats->reset();
     $l1->update(['notes' => 'note-change-'.mt_rand(1, 9999)]);
     $assert('Irrelevant column update skips invalidation', $arrayStats->tagFlush === 0 && $arrayStats->forget === 0, "tagFlush={$arrayStats->tagFlush}");
+    $l1->update(['notes' => $origNotes]);
 
     // DB::transaction rollback preserves cache (even with auto_warm: true)
     config(['flowfield.auto_warm' => true]);
@@ -904,6 +1041,110 @@ try {
     }
     $assert('Transaction rollback preserves cache with auto_warm', abs((float) FlowFieldCache::get($custTx, 'balance') - $origTxBal) < 0.01);
     config(['flowfield.auto_warm' => false]);
+
+    // Scenario 8b: Relationship write helpers (version-guarded for Laravel 10-13)
+    $resetAll();
+    $rwCust1 = BenchCustomer::find(1);
+    $rwCust2 = BenchCustomer::find(2);
+    $rwOrder1 = BenchOrder::where('customer_id', 1)->first();
+    $rwBal1 = (float) $rwCust1->balance;
+    $rwBal2 = (float) $rwCust2->balance;
+    $arrayStats->reset();
+    $db->flushQueryLog();
+    $rwOps = 0;
+
+    $m = Metrics::start();
+    $rwLine = $rwCust1->directLines()->firstOrCreate(
+        ['reference' => 'INV-BENCH-RW'],
+        ['order_id' => $rwOrder1->id, 'type' => 'invoice', 'amount' => 10.00]
+    );
+    $rwOps++;
+    $rwCust1->directLines()->updateOrCreate(
+        ['reference' => 'INV-BENCH-RW'],
+        ['order_id' => $rwOrder1->id, 'type' => 'invoice', 'amount' => 25.00]
+    );
+    $rwOps++;
+    $expectedDelta = 25.00;
+    if (method_exists(HasOneOrMany::class, 'incrementOrCreate')) {
+        $rwCust1->directLines()->incrementOrCreate(['reference' => 'INV-BENCH-RW'], 'amount', 10, 5);
+        $expectedDelta += 5.00;
+        $rwOps++;
+    }
+    $rwLine->refresh();
+    $rwLine->increment('amount', 10);
+    $expectedDelta += 10.00;
+    $rwOps++;
+    $rwLine->decrement('amount', 4);
+    $expectedDelta -= 4.00;
+    $rwOps++;
+    if (method_exists(Model::class, 'incrementEach')) {
+        $rwLine->incrementEach(['amount' => 6]);
+        $rwLine->decrementEach(['amount' => 2]);
+        $expectedDelta += 4.00;
+        $rwOps += 2;
+    }
+    $rwLine->customer()->associate($rwCust2)->save();
+    $rwOps++;
+    $rwCust2AfterAssoc = (float) $rwCust2->fresh()->balance;
+    $rwCust1AfterAssoc = (float) $rwCust1->fresh()->balance;
+    $rwLine->customer()->associate($rwCust1)->save();
+    $rwOps++;
+    $rwCust1AfterBack = (float) $rwCust1->fresh()->balance;
+    $rwLine->forceDelete();
+    $rwOps++;
+
+    $results['scenarios']['s08b_relationship_writes'] = Metrics::stop($m, $rwOps) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $assert(
+        'Relationship write helpers invalidate parents (associate/counters/upserts)',
+        abs($rwCust1AfterAssoc - $rwBal1) < 0.01
+            && abs($rwCust2AfterAssoc - ($rwBal2 + $expectedDelta)) < 0.01
+            && abs($rwCust1AfterBack - ($rwBal1 + $expectedDelta)) < 0.01
+            && abs((float) $rwCust1->fresh()->balance - $rwBal1) < 0.01,
+        "delta={$expectedDelta}"
+    );
+
+    // Scenario 8c: Custom MorphPivot attach/sync(deferred)/detach (covers MorphPivot::$morphClass fallback)
+    $schema->dropIfExists('bench_taggables');
+    $schema->create('bench_taggables', function (Blueprint $t): void {
+        $t->foreignId('tag_id')->constrained('bench_tags');
+        $t->morphs('taggable');
+        $t->integer('score')->default(1);
+        $t->timestamps();
+    });
+    $resetAll();
+    $mpPost = BenchMorphPivotPost::find(1);
+    $mpTagA = BenchPivotTag::find(1);
+    $mpTagB = BenchPivotTag::find(2);
+    $mpPostBefore = (int) $mpPost->pivot_tag_count;
+    $mpTagABefore = (int) $mpTagA->pivot_post_count;
+    $mpTagBBefore = (int) $mpTagB->pivot_post_count;
+    $arrayStats->reset();
+    $db->flushQueryLog();
+
+    $m = Metrics::start();
+    $mpPost->tags()->attach($mpTagA->id, ['score' => 3]);
+    $mpAfterAttachPost = (int) $mpPost->fresh()->pivot_tag_count;
+    $mpAfterAttachTagA = (int) $mpTagA->fresh()->pivot_post_count;
+    FlowFieldBatch::defer(function () use ($mpPost, $mpTagB): void {
+        $mpPost->tags()->sync([$mpTagB->id => ['score' => 9]]);
+    });
+    $mpAfterSyncTagA = (int) $mpTagA->fresh()->pivot_post_count;
+    $mpAfterSyncTagB = (int) $mpTagB->fresh()->pivot_post_count;
+    $mpPost->tags()->detach($mpTagB->id);
+    $mpAfterDetachPost = (int) $mpPost->fresh()->pivot_tag_count;
+    $mpAfterDetachTagB = (int) $mpTagB->fresh()->pivot_post_count;
+
+    $results['scenarios']['s08c_morph_pivot_writes'] = Metrics::stop($m, 3) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $schema->dropIfExists('bench_taggables');
+    $assert(
+        'Custom MorphPivot attach/sync/detach invalidates morph and tag parents',
+        $mpAfterAttachPost === $mpPostBefore + 1
+            && $mpAfterAttachTagA === $mpTagABefore + 1
+            && $mpAfterSyncTagA === $mpTagABefore
+            && $mpAfterSyncTagB === $mpTagBBefore + 1
+            && $mpAfterDetachPost === $mpPostBefore
+            && $mpAfterDetachTagB === $mpTagBBefore
+    );
 
     // -------------------------------------------------------------------------
     // Scenario 9: Multi-hop (4-level Line -> Order -> Customer -> Org) & Cycle
@@ -954,7 +1195,16 @@ try {
     // -------------------------------------------------------------------------
     // Scenario 10: Mass writes (unbatched vs defer vs DB::table+record vs invalidateMany)
     // -------------------------------------------------------------------------
-    $bulkCount = 100;
+    $bulkCount = (int) $wl['bulk_writes'];
+    $sqlTargetCount = (int) $wl['sql_record_customers'];
+    $failOpenReads = (int) $wl['fail_open_reads'];
+    $massUnbatchedKey = "s10_mass_unbatched_{$bulkCount}";
+    $massDeferKey = "s10_mass_batch_defer_{$bulkCount}";
+    $massSqlKey = "s10_mass_sql_plus_record_{$sqlTargetCount}";
+    $invManyKey = "s10_invalidate_many_{$sqlTargetCount}_dedup";
+    $failOpenKey = "s11_fail_open_true_{$failOpenReads}";
+    $redisUnbatchedKey = "s13_redis_mass_unbatched_{$bulkCount}";
+    $redisDeferKey = "s13_redis_mass_batch_defer_{$bulkCount}";
     $orderForBulk = BenchOrder::where('customer_id', 10)->first();
 
     // Unbatched
@@ -972,7 +1222,7 @@ try {
             'type' => 'fee', 'reference' => "FEE-UB-{$i}", 'amount' => 1,
         ])->id;
     }
-    $results['scenarios']['s10_mass_unbatched_100'] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $results['scenarios'][$massUnbatchedKey] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
     $db->table('bench_lines')->whereIn('id', $createdIds)->delete();
 
     // FlowFieldBatch::defer() nested
@@ -993,13 +1243,13 @@ try {
             }
         });
     });
-    $results['scenarios']['s10_mass_batch_defer_100'] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $results['scenarios'][$massDeferKey] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
     $assert('Batch defer deduplicates invalidations', $arrayStats->tagFlush <= 4, "tagFlush={$arrayStats->tagFlush}");
     $db->table('bench_lines')->whereIn('id', $createdIds)->delete();
 
     // DB::table()->update() + FlowFieldBatch::record()
     $resetAll();
-    $targetIds = range(1, 20);
+    $targetIds = range(1, $sqlTargetCount);
     foreach ($targetIds as $tid) {
         BenchCustomer::find($tid)->balance;
     }
@@ -1012,7 +1262,7 @@ try {
             FlowFieldBatch::record(BenchCustomer::class, $tid);
         }
     });
-    $results['scenarios']['s10_mass_sql_plus_record_20'] = Metrics::stop($m, 20) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $results['scenarios'][$massSqlKey] = Metrics::stop($m, $sqlTargetCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
 
     // FlowFieldCache::invalidateMany()
     $resetAll();
@@ -1023,8 +1273,8 @@ try {
     $db->flushQueryLog();
     $m = Metrics::start();
     FlowFieldCache::invalidateMany(BenchCustomer::class, array_merge($targetIds, $targetIds));
-    $results['scenarios']['s10_invalidate_many_20_dedup'] = Metrics::stop($m, 20) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
-    $assert('invalidateMany clears all 20 records once each', $arrayStats->tagFlush === 20, "tagFlush={$arrayStats->tagFlush}");
+    $results['scenarios'][$invManyKey] = Metrics::stop($m, $sqlTargetCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
+    $assert("invalidateMany clears all {$sqlTargetCount} records once each", $arrayStats->tagFlush === $sqlTargetCount, "tagFlush={$arrayStats->tagFlush}");
 
     // -------------------------------------------------------------------------
     // Scenario 11: fail_open true vs false + untagged flush() LogicException
@@ -1034,10 +1284,10 @@ try {
     $db->flushQueryLog();
     $m = Metrics::start();
     $foBal = null;
-    for ($i = 0; $i < 20; $i++) {
+    for ($i = 0; $i < $failOpenReads; $i++) {
         $foBal = BenchCustomer::find(1)->balance;
     }
-    $results['scenarios']['s11_fail_open_true_20'] = Metrics::stop($m, 20) + Metrics::queryLogSummary('bench');
+    $results['scenarios'][$failOpenKey] = Metrics::stop($m, $failOpenReads) + Metrics::queryLogSummary('bench');
     $assert('fail_open=true returns live SQL balance', abs((float) $foBal - $expectedSum) < 0.01);
 
     config(['flowfield.fail_open' => false]);
@@ -1100,6 +1350,7 @@ try {
     BenchDriver::insertZeroCustomer($db, $driverName, $now);
     $exitZero = Artisan::call('flowfield:warm', ['model' => BenchCustomer::class, '--id' => '0', '--field' => 'balance']);
     $exitZeroFlush = Artisan::call('flowfield:flush', ['model' => BenchCustomer::class, '--id' => '0']);
+    $db->table('bench_customers')->where('id', 0)->delete();
     $assert('Artisan --id=0 works on warm and flush', $exitZero === 0 && $exitZeroFlush === 0);
 
     // -------------------------------------------------------------------------
@@ -1149,7 +1400,7 @@ try {
                 'type' => 'fee', 'reference' => "FEE-RU-{$i}", 'amount' => 1,
             ])->id;
         }
-        $results['scenarios']['s13_redis_mass_unbatched_100'] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $redisStats->toArray()];
+        $results['scenarios'][$redisUnbatchedKey] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $redisStats->toArray()];
         $db->table('bench_lines')->whereIn('id', $redisCreatedIds)->delete();
 
         $resetAll();
@@ -1165,7 +1416,7 @@ try {
                 }
             });
         });
-        $results['scenarios']['s13_redis_mass_batch_defer_100'] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $redisStats->toArray()];
+        $results['scenarios'][$redisDeferKey] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $redisStats->toArray()];
         $assert('Redis batch defer deduplicates tag flushes', $redisStats->tagFlush <= 4, "tagFlush={$redisStats->tagFlush}");
         $db->table('bench_lines')->whereIn('id', $redisCreatedIds)->delete();
 
@@ -1220,7 +1471,8 @@ try {
     } else {
         $lines[] = '| Redis Cache Driver | `disabled / unavailable` |';
     }
-    $lines[] = "| Scale Profile | `{$env['db_scale']}` |";
+    $lines[] = "| Seed Dataset Profile | `{$seedProfile}` (`".($seedCacheHit ? 'cache hit' : 'built & saved').'`) |';
+    $lines[] = "| Workload Scale Profile | `{$env['db_scale']}` |";
     $lines[] = "| PHP | `{$env['php_version']}` |";
     $lines[] = "| OS / Arch | `{$env['os']} / {$env['arch']}` |";
     $lines[] = "| CPU Cores | `{$env['cpu_cores']}` |";
@@ -1256,7 +1508,7 @@ try {
         $lines[] = "| {$chk['name']} | {$chk['status']} | {$detail} |";
     }
     $lines[] = '';
-    $lines[] = '## Read Path Comparison (100 customers x 2 fields = 200 ops)';
+    $lines[] = '## Read Path Comparison ('.$readCustCount.' customers x 2 fields = '.($readCustCount * 2).' ops)';
     $lines[] = '';
     $lines[] = '| Scenario | Wall (ms) | User CPU (ms) | Sys CPU (ms) | Ops/sec | p50 (ms) | p95 (ms) | p99 (ms) | Queries | SQL (ms) | Cache get/hit/miss | L1 | File Cache |';
     $lines[] = '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|';
@@ -1298,10 +1550,13 @@ try {
     $lines[] = '';
     $lines[] = '## Side-by-Side Comparisons';
     $lines[] = '';
-    $lines[] = '- **Unindexed vs composite-indexed `orderByFlowField(latest_entry_type)`**: '
-        ."`{$s['s01b_lookup_orderby_unindexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_unindexed']['query_count']} queries, {$s['s01b_lookup_orderby_unindexed']['total_sql_ms']} ms SQL) vs "
-        ."`{$s['s01b_lookup_orderby_indexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_indexed']['query_count']} queries, {$s['s01b_lookup_orderby_indexed']['total_sql_ms']} ms SQL).";
-    $lines[] = '- **`orderByStrategy` precedence (`has_many_sum`, 20 rows)**: '
+    if (isset($s['s01b_lookup_orderby_unindexed'])) {
+        $unidxNote = ($s['s01b_lookup_orderby_unindexed']['cached_from_seed_build'] ?? false) ? ' [from initial seed build]' : '';
+        $lines[] = '- **Unindexed vs composite-indexed `orderByFlowField(latest_entry_type)`**: '
+            ."`{$s['s01b_lookup_orderby_unindexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_unindexed']['query_count']} queries, {$s['s01b_lookup_orderby_unindexed']['total_sql_ms']} ms SQL){$unidxNote} vs "
+            ."`{$s['s01b_lookup_orderby_indexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_indexed']['query_count']} queries, {$s['s01b_lookup_orderby_indexed']['total_sql_ms']} ms SQL).";
+    }
+    $lines[] = "- **`orderByStrategy` precedence (`has_many_sum`, {$orderLimit} rows)**: "
         ."config `subquery`: `{$s['s07_order_has_many_sum']['query_count']} queries / {$s['s07_order_has_many_sum']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum']['wall_ms']} ms`; "
         ."config `join`: `{$s['s07_order_has_many_sum_join']['query_count']} queries / {$s['s07_order_has_many_sum_join']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_join']['wall_ms']} ms`; "
         ."attr `join` (over config `subquery`): `{$s['s07_order_has_many_sum_attr_join']['query_count']} queries / {$s['s07_order_has_many_sum_attr_join']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_attr_join']['wall_ms']} ms`; "
@@ -1311,25 +1566,31 @@ try {
     $lines[] = '- **`auto_warm: false` vs `true` (7 writes)**: '
         ."`{$s['s08_writes_autowarm_off']['wall_ms']} ms` ({$s['s08_writes_autowarm_off']['query_count']} queries) vs "
         ."`{$s['s08_writes_autowarm_on']['wall_ms']} ms` ({$s['s08_writes_autowarm_on']['query_count']} queries).";
+    $lines[] = '- **Relationship write helpers (`s08b_relationship_writes`)**: '
+        ."`{$s['s08b_relationship_writes']['ops']} ops / {$s['s08b_relationship_writes']['query_count']} queries / {$s['s08b_relationship_writes']['wall_ms']} ms`.";
+    $lines[] = '- **Custom `MorphPivot` attach/sync/detach (`s08c_morph_pivot_writes`)**: '
+        ."`{$s['s08c_morph_pivot_writes']['ops']} ops / {$s['s08c_morph_pivot_writes']['query_count']} queries / {$s['s08c_morph_pivot_writes']['wall_ms']} ms` (tag_flush={$s['s08c_morph_pivot_writes']['cache']['tag_flush']}).";
     $lines[] = '- **Multi-hop `max_invalidation_depth: 0` vs `5` (2 writes)**: '
         ."`{$s['s09_multihop_depth_0']['wall_ms']} ms` ({$s['s09_multihop_depth_0']['query_count']} queries) vs "
         ."`{$s['s09_multihop_depth_5']['wall_ms']} ms` ({$s['s09_multihop_depth_5']['query_count']} queries).";
-    $lines[] = '- **Mass writes (100 rows): unbatched vs `FlowFieldBatch::defer()`**: '
-        ."`{$s['s10_mass_unbatched_100']['wall_ms']} ms` ({$s['s10_mass_unbatched_100']['query_count']} queries, tag_flush={$s['s10_mass_unbatched_100']['cache']['tag_flush']}) vs "
-        ."`{$s['s10_mass_batch_defer_100']['wall_ms']} ms` ({$s['s10_mass_batch_defer_100']['query_count']} queries, tag_flush={$s['s10_mass_batch_defer_100']['cache']['tag_flush']}).";
-    $lines[] = '- **`scopeWithFlowFields()` scaling (5 fields)**: '
-        ."N=10: `{$s['s06_with_flow_fields_n10']['query_count']} queries / {$s['s06_with_flow_fields_n10']['wall_ms']} ms`, "
-        ."N=50: `{$s['s06_with_flow_fields_n50']['query_count']} queries / {$s['s06_with_flow_fields_n50']['wall_ms']} ms`, "
-        ."N=100: `{$s['s06_with_flow_fields_n100']['query_count']} queries / {$s['s06_with_flow_fields_n100']['wall_ms']} ms`.";
-    $lines[] = '- **Extended `calculateBatch()` (100 customers: BTM/HMT/HOT, 4 fields)**: '
-        ."`{$s['s06b_extended_batch_100']['query_count']} queries / {$s['s06b_extended_batch_100']['wall_ms']} ms` ({$s['s06b_extended_batch_100']['total_sql_ms']} ms SQL).";
+    $lines[] = "- **Mass writes ({$bulkCount} rows): unbatched vs `FlowFieldBatch::defer()`**: "
+        ."`{$s[$massUnbatchedKey]['wall_ms']} ms` ({$s[$massUnbatchedKey]['query_count']} queries, tag_flush={$s[$massUnbatchedKey]['cache']['tag_flush']}) vs "
+        ."`{$s[$massDeferKey]['wall_ms']} ms` ({$s[$massDeferKey]['query_count']} queries, tag_flush={$s[$massDeferKey]['cache']['tag_flush']}).";
+    $withParts = [];
+    foreach ($withLimits as $limit) {
+        $wk = "s06_with_flow_fields_n{$limit}";
+        $withParts[] = "N={$limit}: `{$s[$wk]['query_count']} queries / {$s[$wk]['wall_ms']} ms`";
+    }
+    $lines[] = '- **`scopeWithFlowFields()` scaling (5 fields)**: '.implode(', ', $withParts).'.';
+    $lines[] = "- **Extended `calculateBatch()` ({$extCustCount} customers: BTM/HMT/HOT, 4 fields)**: "
+        ."`{$s[$extBatchKey]['query_count']} queries / {$s[$extBatchKey]['wall_ms']} ms` ({$s[$extBatchKey]['total_sql_ms']} ms SQL).";
     $lines[] = "- **Artisan `flowfield:warm` / `flowfield:flush` ({$itemCount} items, file cache)**: "
         ."warm `{$s[$warmKey]['wall_ms']} ms` ({$s[$warmKey]['query_count']} queries, {$s[$warmKey]['file_cache_after']['files']} files, ".$fmtBytes($s[$warmKey]['file_cache_after']['bytes']).'), '
         ."flush `{$s[$flushKey]['wall_ms']} ms` ({$s[$flushKey]['query_count']} queries, {$s[$flushKey]['file_cache_after']['files']} files remaining).";
     if ($hasRedis) {
-        $lines[] = '- **Redis mass writes (100 rows): unbatched vs `FlowFieldBatch::defer()`**: '
-            ."`{$s['s13_redis_mass_unbatched_100']['wall_ms']} ms` ({$s['s13_redis_mass_unbatched_100']['query_count']} queries, tag_flush={$s['s13_redis_mass_unbatched_100']['cache']['tag_flush']}) vs "
-            ."`{$s['s13_redis_mass_batch_defer_100']['wall_ms']} ms` ({$s['s13_redis_mass_batch_defer_100']['query_count']} queries, tag_flush={$s['s13_redis_mass_batch_defer_100']['cache']['tag_flush']}).";
+        $lines[] = "- **Redis mass writes ({$bulkCount} rows): unbatched vs `FlowFieldBatch::defer()`**: "
+            ."`{$s[$redisUnbatchedKey]['wall_ms']} ms` ({$s[$redisUnbatchedKey]['query_count']} queries, tag_flush={$s[$redisUnbatchedKey]['cache']['tag_flush']}) vs "
+            ."`{$s[$redisDeferKey]['wall_ms']} ms` ({$s[$redisDeferKey]['query_count']} queries, tag_flush={$s[$redisDeferKey]['cache']['tag_flush']}).";
         $lines[] = "- **Artisan `flowfield:warm` / `flowfield:flush` ({$itemCount} items, Redis cache)**: "
             ."warm `{$s['s13_redis_artisan_warm_items']['wall_ms']} ms` ({$s['s13_redis_artisan_warm_items']['query_count']} queries) vs "
             ."flush `{$s['s13_redis_artisan_flush_items']['wall_ms']} ms` ({$s['s13_redis_artisan_flush_items']['query_count']} queries, tag_flush={$s['s13_redis_artisan_flush_items']['cache']['tag_flush']}).";
@@ -1346,11 +1607,11 @@ try {
         $lines[] = '```';
     }
     $lines[] = '';
-    $lines[] = "> Report written to `benchmarks/PERFORMANCE_REPORT-{$driverName}.md` and `benchmarks/results-{$driverName}.json`. Temporary files and benchmark database (unless `--keep-db`) were cleaned up.";
+    $lines[] = "> Report written to `benchmarks/PERFORMANCE_REPORT-{$driverName}.md` and `benchmarks/results-{$driverName}.json`. Cached `{$seedProfile}` seed artifacts live in `{$seedDir}` (gitignored); temporary files in `benchmarks/tmp/` were cleaned up.";
 
     file_put_contents($reportFile, implode("\n", $lines)."\n");
 
-    echo "BENCHMARK DONE ({$driverName}/{$scaleName}): exit=0 assertions={$assertions['passed']} passed / {$assertions['failed']} failed total_wall_ms={$results['total_run']['wall_ms']}\n";
+    echo "BENCHMARK DONE ({$driverName}/{$scaleName} on {$seedProfile} seed, cache=".($seedCacheHit ? 'HIT' : 'MISS')."): exit=0 assertions={$assertions['passed']} passed / {$assertions['failed']} failed total_wall_ms={$results['total_run']['wall_ms']}\n";
 } finally {
     if ($hasRedis) {
         try {
@@ -1360,7 +1621,6 @@ try {
     }
     Metrics::removeDir($tmpDir);
     $boot->tearDownBenchApp();
-    BenchDriver::dropDatabase($driverCfg);
 }
 
 exit($assertions['failed'] > 0 ? 1 : 0);

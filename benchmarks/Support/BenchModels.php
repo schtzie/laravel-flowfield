@@ -4,6 +4,9 @@ namespace Schtzie\FlowField\Benchmarks\Support;
 
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Concerns\HasFlowFields;
@@ -404,6 +407,11 @@ class BenchLine extends Model
         BenchOrder::class => 'order_id',
         BenchCustomer::class => 'customer_id',
     ];
+
+    public function customer(): BelongsTo
+    {
+        return $this->belongsTo(BenchCustomer::class, 'customer_id');
+    }
 }
 
 class BenchItem extends Model
@@ -552,6 +560,54 @@ class BenchTag extends Model
     public $timestamps = false;
 
     protected $guarded = [];
+}
+
+class BenchPivotTag extends BenchTag
+{
+    use HasFlowFields;
+
+    public function posts(): MorphToMany
+    {
+        return $this->morphedByMany(BenchMorphPivotPost::class, 'taggable', 'bench_taggables', 'tag_id', 'taggable_id');
+    }
+
+    #[FlowField(method: 'count', relation: 'posts')]
+    protected function pivotPostCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class BenchMorphPivotPost extends BenchPost
+{
+    public function tags(): MorphToMany
+    {
+        return $this->morphToMany(BenchPivotTag::class, 'taggable', 'bench_taggables', 'taggable_id', 'tag_id')
+            ->using(BenchTaggablePivot::class)
+            ->withPivot('score')
+            ->withTimestamps();
+    }
+
+    #[FlowField(method: 'count', relation: 'tags')]
+    protected function pivotTagCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class BenchTaggablePivot extends MorphPivot
+{
+    use InvalidatesFlowFields;
+
+    protected $table = 'bench_taggables';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        BenchPivotTag::class => 'tag_id',
+    ];
+
+    protected array $morphFlowFieldTargets = ['taggable'];
 }
 
 class BenchProject extends Model

@@ -11,6 +11,51 @@ use PDO;
 class BenchDriver
 {
     /**
+     * Canonical dataset profile persisted in benchmarks/datasets/ and reused across runs.
+     */
+    public const SEED_PROFILE = '20m';
+
+    /**
+     * Schema version hashed into the cached seed manifest so layout changes trigger a rebuild.
+     */
+    private const SEED_SCHEMA_VERSION = 'v1';
+
+    /**
+     * @return array<string, int>
+     */
+    public static function seedCounts(): array
+    {
+        return [
+            'orgs' => 200,
+            'customers' => 5_000,
+            'orders' => 200_000,
+            'lines' => 10_000_000,
+            'items' => 1_000,
+            'movements' => 5_000_000,
+            'posts' => 5_000,
+            'videos' => 5_000,
+            'comments' => 3_000_000,
+            'tags' => 500,
+            'pivots_per_cust' => 5,
+            'projects' => 5_000,
+            'tasks' => 1_800_000,
+            'cycle' => 20,
+            'line_chunk' => 1_000_000,
+            'move_chunk' => 1_000_000,
+            'comment_chunk' => 1_000_000,
+            'task_chunk' => 900_000,
+        ];
+    }
+
+    /**
+     * @param  array<string, int>  $counts
+     */
+    public static function seedSchemaHash(array $counts): string
+    {
+        return hash('sha256', self::SEED_SCHEMA_VERSION.':'.json_encode($counts));
+    }
+
+    /**
      * @param  array<string, mixed>  $opts
      * @return array<string, mixed>
      */
@@ -19,34 +64,40 @@ class BenchDriver
         $driver = strtolower((string) ($opts['driver'] ?? 'sqlite'));
         $scale = strtolower((string) ($opts['scale'] ?? 'medium'));
 
-        $scales = [
+        $workloads = [
             'small' => [
-                'orgs' => 20, 'customers' => 100, 'orders' => 500, 'lines' => 15_000,
-                'items' => 50, 'movements' => 10_000, 'posts' => 100, 'videos' => 100,
-                'comments' => 5_000, 'tags' => 50, 'pivots_per_cust' => 5,
-                'projects' => 100, 'tasks' => 2_000, 'cycle' => 10,
-                'line_chunk' => 15_000, 'move_chunk' => 10_000, 'comment_chunk' => 5_000, 'task_chunk' => 2_000,
-                'unindexed_limit' => 10,
+                'read_customers' => 25,
+                'order_limit' => 10,
+                'unindexed_limit' => 5,
+                'with_flow_fields_limits' => [5, 10, 25],
+                'ext_batch_customers' => 25,
+                'bulk_writes' => 20,
+                'sql_record_customers' => 5,
+                'fail_open_reads' => 5,
             ],
             'medium' => [
-                'orgs' => 100, 'customers' => 2_000, 'orders' => 50_000, 'lines' => 1_200_000,
-                'items' => 500, 'movements' => 500_000, 'posts' => 2_000, 'videos' => 2_000,
-                'comments' => 300_000, 'tags' => 200, 'pivots_per_cust' => 5,
-                'projects' => 2_000, 'tasks' => 200_000, 'cycle' => 20,
-                'line_chunk' => 600_000, 'move_chunk' => 500_000, 'comment_chunk' => 300_000, 'task_chunk' => 200_000,
+                'read_customers' => 100,
+                'order_limit' => 20,
                 'unindexed_limit' => 10,
+                'with_flow_fields_limits' => [10, 50, 100],
+                'ext_batch_customers' => 100,
+                'bulk_writes' => 100,
+                'sql_record_customers' => 20,
+                'fail_open_reads' => 20,
             ],
             '20m' => [
-                'orgs' => 200, 'customers' => 5_000, 'orders' => 200_000, 'lines' => 10_000_000,
-                'items' => 1_000, 'movements' => 5_000_000, 'posts' => 5_000, 'videos' => 5_000,
-                'comments' => 3_000_000, 'tags' => 500, 'pivots_per_cust' => 5,
-                'projects' => 5_000, 'tasks' => 1_800_000, 'cycle' => 20,
-                'line_chunk' => 1_000_000, 'move_chunk' => 1_000_000, 'comment_chunk' => 1_000_000, 'task_chunk' => 900_000,
+                'read_customers' => 250,
+                'order_limit' => 50,
                 'unindexed_limit' => 5,
+                'with_flow_fields_limits' => [25, 100, 250],
+                'ext_batch_customers' => 250,
+                'bulk_writes' => 250,
+                'sql_record_customers' => 50,
+                'fail_open_reads' => 50,
             ],
         ];
 
-        if (! isset($scales[$scale])) {
+        if (! isset($workloads[$scale])) {
             throw new InvalidArgumentException("Unsupported --scale '{$scale}'. Use: small, medium, or 20m.");
         }
 
@@ -54,6 +105,7 @@ class BenchDriver
             throw new InvalidArgumentException("Unsupported --driver '{$driver}'. Use: sqlite, mariadb, or pgsql.");
         }
 
+        $seedCounts = self::seedCounts();
         $inContainer = file_exists('/.dockerenv') || file_exists('/run/.containerenv') || PHP_OS_FAMILY === 'Linux';
         $defaultMariaHost = $inContainer ? 'lerd-mariadb-12-3' : '127.0.0.1';
         $defaultMariaPort = $inContainer ? 3306 : 3307;
@@ -62,8 +114,10 @@ class BenchDriver
         $defaultRedisHost = $inContainer ? 'lerd-redis' : '127.0.0.1';
         $defaultRedisPort = $inContainer ? 6379 : 6380;
 
-        $database = (string) ($opts['database'] ?? getenv('BENCH_DB_NAME') ?: 'flowfield_bench');
-        $keepDb = array_key_exists('keep-db', $opts);
+        $seedDir = rtrim((string) ($opts['seed-dir'] ?? dirname(__DIR__).'/datasets'), '/');
+        $database = (string) ($opts['seed-db'] ?? $opts['database'] ?? getenv('BENCH_SEED_DB_NAME') ?: getenv('BENCH_DB_NAME') ?: 'flowfield_bench_seed_20m');
+        $freshSeed = array_key_exists('fresh-seed', $opts);
+        $keepDb = true;
         $redisPassEnv = getenv('BENCH_REDIS_PASS');
         $redisPassword = $opts['redis-password'] ?? ($redisPassEnv !== false && $redisPassEnv !== '' ? $redisPassEnv : null);
         $redis = [
@@ -79,7 +133,11 @@ class BenchDriver
                 'driver' => 'sqlite',
                 'laravel_driver' => 'sqlite',
                 'scale_name' => $scale,
-                'scale' => $scales[$scale],
+                'seed_profile' => self::SEED_PROFILE,
+                'scale' => $seedCounts,
+                'workload' => $workloads[$scale],
+                'seed_dir' => $seedDir,
+                'fresh_seed' => $freshSeed,
                 'host' => null,
                 'port' => null,
                 'database' => null,
@@ -91,7 +149,11 @@ class BenchDriver
                 'driver' => 'mariadb',
                 'laravel_driver' => 'mysql',
                 'scale_name' => $scale,
-                'scale' => $scales[$scale],
+                'seed_profile' => self::SEED_PROFILE,
+                'scale' => $seedCounts,
+                'workload' => $workloads[$scale],
+                'seed_dir' => $seedDir,
+                'fresh_seed' => $freshSeed,
                 'host' => (string) ($opts['host'] ?? getenv('BENCH_DB_HOST') ?: $defaultMariaHost),
                 'port' => (int) ($opts['port'] ?? getenv('BENCH_DB_PORT') ?: $defaultMariaPort),
                 'database' => $database,
@@ -103,7 +165,11 @@ class BenchDriver
                 'driver' => 'pgsql',
                 'laravel_driver' => 'pgsql',
                 'scale_name' => $scale,
-                'scale' => $scales[$scale],
+                'seed_profile' => self::SEED_PROFILE,
+                'scale' => $seedCounts,
+                'workload' => $workloads[$scale],
+                'seed_dir' => $seedDir,
+                'fresh_seed' => $freshSeed,
                 'host' => (string) ($opts['host'] ?? getenv('BENCH_DB_HOST') ?: $defaultPgsqlHost),
                 'port' => (int) ($opts['port'] ?? getenv('BENCH_DB_PORT') ?: $defaultPgsqlPort),
                 'database' => $database,
@@ -116,6 +182,107 @@ class BenchDriver
         $base['redis'] = $redis;
 
         return $base;
+    }
+
+    /**
+     * @param  array<string, mixed>  $cfg
+     */
+    public static function seedSqlitePath(array $cfg): string
+    {
+        return $cfg['seed_dir'].'/seed-'.self::SEED_PROFILE.'.sqlite';
+    }
+
+    /**
+     * @param  array<string, mixed>  $cfg
+     */
+    public static function seedManifestPath(array $cfg): string
+    {
+        return $cfg['seed_dir'].'/seed-'.self::SEED_PROFILE.'-'.$cfg['driver'].'.json';
+    }
+
+    /**
+     * @param  array<string, mixed>  $cfg
+     */
+    public static function databaseExists(array $cfg): bool
+    {
+        if ($cfg['driver'] === 'sqlite') {
+            $path = self::seedSqlitePath($cfg);
+
+            return is_file($path) && (filesize($path) ?: 0) > 0;
+        }
+
+        $dbName = (string) $cfg['database'];
+
+        if ($cfg['driver'] === 'mariadb') {
+            $pdo = new PDO(
+                "mysql:host={$cfg['host']};port={$cfg['port']};charset=utf8mb4",
+                (string) $cfg['username'],
+                (string) $cfg['password'],
+                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+            );
+            $stmt = $pdo->prepare('SELECT SCHEMA_NAME FROM information_schema.schemata WHERE schema_name = ?');
+            $stmt->execute([$dbName]);
+
+            return $stmt->fetchColumn() !== false;
+        }
+
+        $pdo = new PDO(
+            "pgsql:host={$cfg['host']};port={$cfg['port']};dbname=postgres",
+            (string) $cfg['username'],
+            (string) $cfg['password'],
+            [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+        );
+        $stmt = $pdo->prepare('SELECT 1 FROM pg_database WHERE datname = ?');
+        $stmt->execute([$dbName]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * @param  array<string, mixed>  $cfg
+     * @return array<string, mixed>|null
+     */
+    public static function loadValidManifest(array $cfg): ?array
+    {
+        if ($cfg['fresh_seed'] ?? false) {
+            return null;
+        }
+
+        $manifestPath = self::seedManifestPath($cfg);
+        if (! is_file($manifestPath)) {
+            return null;
+        }
+
+        $data = json_decode((string) file_get_contents($manifestPath), true);
+        if (! is_array($data)) {
+            return null;
+        }
+
+        if (($data['schema_hash'] ?? '') !== self::seedSchemaHash($cfg['scale'])) {
+            return null;
+        }
+
+        if ($cfg['driver'] !== 'sqlite' && ($data['database'] ?? '') !== $cfg['database']) {
+            return null;
+        }
+
+        if (! self::databaseExists($cfg)) {
+            return null;
+        }
+
+        return $data;
+    }
+
+    /**
+     * @param  array<string, mixed>  $sc
+     */
+    public static function expectedTotalRows(array $sc): int
+    {
+        return (int) $sc['orgs'] + (int) $sc['customers'] + (int) $sc['orders']
+            + (int) $sc['lines'] + (int) $sc['items'] + (int) $sc['movements']
+            + (int) $sc['posts'] + (int) $sc['videos'] + (int) $sc['comments']
+            + (int) $sc['tags'] + ((int) $sc['customers'] * (int) $sc['pivots_per_cust'])
+            + (int) $sc['projects'] + (int) $sc['tasks'] + (int) $sc['cycle'];
     }
 
     /**
