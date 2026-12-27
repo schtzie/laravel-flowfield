@@ -250,14 +250,14 @@ class Order extends Model
 | Relationship / Scope | Automatically Supported Methods | Why It Works |
 |---|---|---|
 | `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `save()`, `saveMany()`, `create()`, `forceCreate()`, `createMany()`, `forceCreateMany()` | Each method calls `$model->save()` per record, firing `created` or `updated`. Wrap `*Many()` calls in `FlowFieldBatch::defer()` for bulk writes. |
-| `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `firstOrCreate()`, `createOrFirst()`, `updateOrCreate()`, `restoreOrCreate()`, `createOrRestore()`, `incrementOrCreate()`, `push()` | Persist through `$model->save()`, `restore()`, or `increment()` (`push()` recurses into loaded dirty relations). |
-| Model instance updates | `update()`, `increment()`, `decrement()`, `incrementEach()`, `decrementEach()`, `touch()` / `$touches` | On persisted models (`$model->exists === true`), Laravel calls `syncChanges()` before firing `updated`, so `getAffectedFields()` sees changed columns. `touch()` triggers `updated`, which column-diff skips if `updated_at` is unused. |
+| `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `firstOrCreate()`, `createOrFirst()`, `updateOrCreate()`, `restoreOrCreate()`, `createOrRestore()`, `incrementOrCreate()` (Laravel 11.41+), `push()` | Persist through `$model->save()`, `restore()`, or `increment()` (`push()` recurses into loaded dirty relations). |
+| Model instance updates | `update()`, `increment()`, `decrement()`, `incrementEach()` / `decrementEach()` (Laravel 13.x with `Model::incrementEach()`), `touch()` / `$touches` | On persisted models (`$model->exists === true`), Laravel calls `syncChanges()` before firing `updated`, so `getAffectedFields()` sees changed columns. Earlier Laravel versions without `Model::incrementEach()` forward directly to the query builder without firing events or scoping to the model key. `touch()` triggers `updated`, which column-diff skips if `updated_at` is unused. |
 | `BelongsTo`, `MorphTo` | `associate()` + `$child->save()`, `dissociate()` + `$child->save()` | `associate()` and `dissociate()` mutate the foreign key (and morph type) in memory; calling `save()` triggers `updated` with `wasChanged()`, invalidating both the old and new parent (or only the old parent on `dissociate()`). |
 | `BelongsToMany`, `MorphToMany`, `MorphedByMany` (with `->using(...)`) | `attach()`, `attachOrFail()`, `detach()`, `detachOrFail()`, `updateExistingPivot()`, `sync()`, `toggle()` | When a custom `Pivot` or `MorphPivot` class uses `InvalidatesFlowFields`, Laravel calls `$pivot->save()` / `$pivot->delete()` per row (firing `created`, `updated` when dirty, and `deleted`). Wrap bulk `sync()` / `toggle()` calls in `FlowFieldBatch::defer()`. |
 
 Non-event paths (`upsert()`, `*Quietly()`, query-builder `where()->increment()` / `decrement()` / `update()` / `delete()`, `Model::insert()`, raw SQL, and standard pivots without `->using(...)`) bypass model events and still require [Batch Deferral and Mass Query Invalidations](#batch-deferral-and-mass-query-invalidations-flowfieldbatch) or [Pivot Invalidation](#pivot-invalidation).
 
-Verified against `laravel/framework v13.49.0` source code (`HasOneOrMany`, `BelongsTo`, `BelongsToMany`, `InteractsWithPivotTable`, and `Model`).
+Verified against `laravel/framework v13.49.0` source code (`HasOneOrMany`, `BelongsTo`, `BelongsToMany`, `InteractsWithPivotTable`, and `Model`). On Laravel `10.0.0`, where `MorphToMany::newPivot()` omits the morph type column from `detach()` attributes, `InvalidatesFlowFields` falls back to `MorphPivot::$morphClass`.
 
 #### Reassigning Parents and Updating Counters
 
@@ -278,6 +278,7 @@ $comment->commentable()->dissociate()->save();
 
 // Persisted model instance ($entry->exists === true):
 // Laravel calls syncChanges() before firing updated, so invalidation is automatic.
+// Note: incrementEach()/decrementEach() require Model::incrementEach() (Laravel 13.x).
 $entry->increment('amount', 25);
 $entry->decrement('amount', 5);
 $entry->incrementEach(['amount' => 10, 'quantity' => 2]);

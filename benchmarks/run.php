@@ -1236,7 +1236,7 @@ try {
             $totalLoggedQueries += $scenarioData['query_count'];
         }
     }
-    $lines[] = "| Total SQL Queries Logged (measured scenarios) | `".number_format($totalLoggedQueries).'` |';
+    $lines[] = '| Total SQL Queries Logged (measured scenarios) | `'.number_format($totalLoggedQueries).'` |';
     $lines[] = "| Total Runtime | `{$results['total_run']['wall_ms']} ms` |";
     $lines[] = '';
     $lines[] = '## Dataset Row Counts';

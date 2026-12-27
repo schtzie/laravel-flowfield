@@ -4,7 +4,9 @@ namespace Schtzie\FlowField\Concerns;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\MorphPivot;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use ReflectionProperty;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
@@ -499,7 +501,7 @@ trait InvalidatesFlowFields
         foreach ($this->morphFlowFieldTargets ?? [] as $target) {
             [$typeColumn, $idColumn] = $this->resolveMorphColumns($target);
 
-            $rawType = $this->getAttribute($typeColumn);
+            $rawType = $this->resolveMorphTypeAttribute($typeColumn);
             $parentId = $this->getAttribute($idColumn);
             $parentClass = is_string($rawType) ? $this->resolveTargetClass($rawType) : null;
 
@@ -509,6 +511,24 @@ trait InvalidatesFlowFields
         }
 
         return $pairs;
+    }
+
+    /**
+     * Read a morph type value, falling back to MorphPivot's protected $morphClass
+     * when older Laravel versions omit the morph type column from detach() attributes.
+     *
+     * @param  string  $typeColumn
+     * @return mixed
+     */
+    private function resolveMorphTypeAttribute(string $typeColumn): mixed
+    {
+        $rawType = $this->getAttribute($typeColumn);
+
+        if ($rawType !== null || ! ($this instanceof MorphPivot) || $this->getMorphType() !== $typeColumn) {
+            return $rawType;
+        }
+
+        return (new ReflectionProperty(MorphPivot::class, 'morphClass'))->getValue($this);
     }
 
     /**

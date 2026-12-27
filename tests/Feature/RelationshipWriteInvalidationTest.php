@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Database\Eloquent\Relations\MorphPivot;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -126,8 +127,10 @@ class RelationshipWriteInvalidationTest extends TestCase
         $parent->children()->updateOrCreate(['code' => 'k1'], ['amount' => 40]);
         $this->assertEquals(40, (float) $parent->total_amount);
 
-        $parent->children()->incrementOrCreate(['code' => 'k1'], 'qty', 1, 2);
-        $this->assertEquals(3, $parent->total_qty);
+        if (method_exists(HasOneOrMany::class, 'incrementOrCreate')) {
+            $parent->children()->incrementOrCreate(['code' => 'k1'], 'qty', 1, 2);
+            $this->assertEquals(3, $parent->total_qty);
+        }
 
         $parent->load('children');
         $parent->children->first()->amount = 75;
@@ -149,22 +152,29 @@ class RelationshipWriteInvalidationTest extends TestCase
         $child->decrement('amount', 5);
         $this->assertEquals(120, (float) $parent->total_amount);
 
-        $child->incrementEach(['amount' => 10, 'qty' => 5]);
-        $this->assertEquals(130, (float) $parent->total_amount);
-        $this->assertEquals(15, $parent->total_qty);
+        if (method_exists(Model::class, 'incrementEach')) {
+            $child->incrementEach(['amount' => 10, 'qty' => 5]);
+            $this->assertEquals(130, (float) $parent->total_amount);
+            $this->assertEquals(15, $parent->total_qty);
 
-        $child->decrementEach(['amount' => 30, 'qty' => 4]);
-        $this->assertEquals(100, (float) $parent->total_amount);
-        $this->assertEquals(11, $parent->total_qty);
+            $child->decrementEach(['amount' => 30, 'qty' => 4]);
+            $this->assertEquals(100, (float) $parent->total_amount);
+            $this->assertEquals(11, $parent->total_qty);
+
+            $expectedBeforeBulk = 100.0;
+        } else {
+            // Older Laravel releases without Model::incrementEach() forward to the query builder without events.
+            $expectedBeforeBulk = 120.0;
+        }
 
         // Query-builder increment() bypasses model events until recorded manually.
         RwiChild::query()->whereKey($child->id)->increment('amount', 50);
-        $this->assertEquals(100, (float) Cache::store('array')->get(FlowFieldCache::buildKey($parent, 'total_amount')));
+        $this->assertEquals($expectedBeforeBulk, (float) Cache::store('array')->get(FlowFieldCache::buildKey($parent, 'total_amount')));
 
         FlowFieldBatch::defer(function () use ($parent): void {
             FlowFieldBatch::record(RwiParent::class, $parent->id);
         });
-        $this->assertEquals(150, (float) $parent->fresh()->total_amount);
+        $this->assertEquals($expectedBeforeBulk + 50.0, (float) $parent->fresh()->total_amount);
     }
 
     public function test_belongs_to_associate_and_dissociate_invalidate_old_and_new_parents(): void
