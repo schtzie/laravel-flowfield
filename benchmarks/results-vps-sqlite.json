@@ -1,0 +1,1987 @@
+{
+    "environment": {
+        "php_version": "8.6.1",
+        "os": "Linux (Linux 6.8.0-138-generic)",
+        "arch": "x86_64",
+        "cpu_cores": 2,
+        "ram_bytes": 2029674496,
+        "laravel_version": "13.49.0",
+        "sqlite_version": "3.45.1",
+        "opcache_enabled": false,
+        "opcache_enable_cli": false,
+        "memory_limit": "500M",
+        "db_driver": "sqlite",
+        "db_scale": "medium",
+        "db_server_version": "3.45.1",
+        "redis_enabled": true,
+        "redis_version": "8.12.2",
+        "redis_host": "127.0.0.1",
+        "redis_port": 6379,
+        "redis_db": 15,
+        "seed_profile": "20m",
+        "seed_cache_hit": true,
+        "workload_scale": "medium",
+        "seed_cache_path": "/www/wwwroot/laravel-flowfield-main/benchmarks/datasets/seed-20m.sqlite"
+    },
+    "dataset": {
+        "bench_orgs": 200,
+        "bench_customers": 5000,
+        "bench_orders": 200000,
+        "bench_lines": 10000000,
+        "bench_items": 1000,
+        "bench_stock_movements": 5000000,
+        "bench_posts": 5000,
+        "bench_videos": 5000,
+        "bench_comments": 3000000,
+        "bench_tags": 500,
+        "bench_customer_tag": 25000,
+        "bench_projects": 5000,
+        "bench_tasks": 1800000,
+        "bench_cycle_nodes": 20
+    },
+    "scenarios": {
+        "s01_seed": {
+            "ops": 20046720,
+            "wall_ms": 16022.896,
+            "user_cpu_ms": 0,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 1251129.63,
+            "mem_peak_bytes": 25165824,
+            "db_bytes": 1567027200,
+            "cache_hit": true,
+            "seed_source": "/www/wwwroot/laravel-flowfield-main/benchmarks/datasets/seed-20m.sqlite"
+        },
+        "s01c_create_indexes_and_analyze": {
+            "ops": 9,
+            "wall_ms": 0,
+            "user_cpu_ms": 0,
+            "sys_cpu_ms": 0,
+            "mem_peak_bytes": 25165824,
+            "cache_hit": true
+        },
+        "s01b_lookup_orderby_unindexed": {
+            "ops": 5,
+            "wall_ms": 15.974,
+            "user_cpu_ms": 10.645,
+            "sys_cpu_ms": 1.053,
+            "ops_per_sec": 313,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 1,
+            "total_sql_ms": 2.03,
+            "max_query_ms": 2.03,
+            "cached_from_seed_build": true
+        },
+        "s01b_lookup_orderby_indexed": {
+            "ops": 10,
+            "wall_ms": 18.78,
+            "user_cpu_ms": 8.605,
+            "sys_cpu_ms": 1.653,
+            "ops_per_sec": 532.47,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 1,
+            "total_sql_ms": 4.58,
+            "max_query_ms": 4.58
+        },
+        "s02_cold_array_tagged": {
+            "ops": 200,
+            "wall_ms": 80.444,
+            "user_cpu_ms": 75.134,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 2486.21,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 200,
+            "total_sql_ms": 28.65,
+            "max_query_ms": 0.27,
+            "p50_ms": 0.7273,
+            "p95_ms": 0.8014,
+            "p99_ms": 0.8528,
+            "min_ms": 0.6904,
+            "max_ms": 7.277,
+            "cache": {
+                "get": 200,
+                "hit": 0,
+                "miss": 200,
+                "put": 0,
+                "forever": 200,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l2_array_tagged": {
+            "ops": 200,
+            "wall_ms": 9.158,
+            "user_cpu_ms": 8.811,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 21838.54,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.0845,
+            "p95_ms": 0.0921,
+            "p99_ms": 0.1029,
+            "min_ms": 0.083,
+            "max_ms": 0.6651,
+            "cache": {
+                "get": 200,
+                "hit": 200,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l2_array_untagged": {
+            "ops": 200,
+            "wall_ms": 5.96,
+            "user_cpu_ms": 5.967,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 33559.46,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.0573,
+            "p95_ms": 0.0711,
+            "p99_ms": 0.0875,
+            "min_ms": 0.0561,
+            "max_ms": 0.0895,
+            "cache": {
+                "get": 200,
+                "hit": 200,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_cold_file_untagged": {
+            "ops": 200,
+            "wall_ms": 128.298,
+            "user_cpu_ms": 104.91,
+            "sys_cpu_ms": 22.419,
+            "ops_per_sec": 1558.87,
+            "mem_before_bytes": 25165824,
+            "mem_after_bytes": 25165824,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 25165824,
+            "query_count": 200,
+            "total_sql_ms": 31.84,
+            "max_query_ms": 0.26,
+            "p50_ms": 1.2539,
+            "p95_ms": 1.3224,
+            "p99_ms": 1.7673,
+            "min_ms": 1.2035,
+            "max_ms": 2.8985,
+            "cache": {
+                "get": 200,
+                "hit": 0,
+                "miss": 200,
+                "put": 0,
+                "forever": 200,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 3675,
+                "files": 200
+            }
+        },
+        "s02_warm_l2_file_untagged": {
+            "ops": 200,
+            "wall_ms": 10.62,
+            "user_cpu_ms": 7.385,
+            "sys_cpu_ms": 3.242,
+            "ops_per_sec": 18832.55,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.1022,
+            "p95_ms": 0.1152,
+            "p99_ms": 0.1565,
+            "min_ms": 0.0995,
+            "max_ms": 0.2318,
+            "cache": {
+                "get": 200,
+                "hit": 200,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 3675,
+                "files": 200
+            },
+            "file_cache_after": {
+                "bytes": 3675,
+                "files": 200
+            }
+        },
+        "s02_warm_l1_array_tagged": {
+            "ops": 200,
+            "wall_ms": 2.518,
+            "user_cpu_ms": 2.526,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 79429.82,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.0244,
+            "p95_ms": 0.0257,
+            "p99_ms": 0.0311,
+            "min_ms": 0.0238,
+            "max_ms": 0.0383,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 200,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l1_file_untagged": {
+            "ops": 200,
+            "wall_ms": 2.584,
+            "user_cpu_ms": 2.589,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 77409.42,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.0248,
+            "p95_ms": 0.0273,
+            "p99_ms": 0.0341,
+            "min_ms": 0.0239,
+            "max_ms": 0.0532,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 200,
+            "file_cache_before": {
+                "bytes": 3675,
+                "files": 200
+            },
+            "file_cache_after": {
+                "bytes": 3675,
+                "files": 200
+            }
+        },
+        "s02_cold_redis_tagged": {
+            "ops": 200,
+            "wall_ms": 133.933,
+            "user_cpu_ms": 99.812,
+            "sys_cpu_ms": 12.577,
+            "ops_per_sec": 1493.29,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 200,
+            "total_sql_ms": 31.5,
+            "max_query_ms": 0.28,
+            "p50_ms": 1.3043,
+            "p95_ms": 1.4292,
+            "p99_ms": 1.6382,
+            "min_ms": 1.2736,
+            "max_ms": 3.2003,
+            "cache": {
+                "get": 200,
+                "hit": 0,
+                "miss": 200,
+                "put": 0,
+                "forever": 200,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l2_redis_tagged": {
+            "ops": 200,
+            "wall_ms": 20.465,
+            "user_cpu_ms": 13.231,
+            "sys_cpu_ms": 2.741,
+            "ops_per_sec": 9772.91,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.1936,
+            "p95_ms": 0.2301,
+            "p99_ms": 0.2859,
+            "min_ms": 0.1879,
+            "max_ms": 0.2925,
+            "cache": {
+                "get": 200,
+                "hit": 200,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l2_redis_untagged": {
+            "ops": 200,
+            "wall_ms": 16.428,
+            "user_cpu_ms": 12.187,
+            "sys_cpu_ms": 0.051,
+            "ops_per_sec": 12174.21,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.1571,
+            "p95_ms": 0.1924,
+            "p99_ms": 0.2089,
+            "min_ms": 0.1521,
+            "max_ms": 0.2446,
+            "cache": {
+                "get": 200,
+                "hit": 200,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 0,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_warm_l1_redis_tagged": {
+            "ops": 200,
+            "wall_ms": 2.584,
+            "user_cpu_ms": 2.591,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 77393.87,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "p50_ms": 0.0247,
+            "p95_ms": 0.0268,
+            "p99_ms": 0.0385,
+            "min_ms": 0.0238,
+            "max_ms": 0.0435,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "l1_entries": 200,
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s02_l1_eviction_pressure": {
+            "l1_entries_after_100_writes": 20,
+            "l1_max_entries": 20
+        },
+        "s03_all_methods_cold": {
+            "ops": 28,
+            "wall_ms": 778.635,
+            "user_cpu_ms": 26.811,
+            "sys_cpu_ms": 39.764,
+            "ops_per_sec": 35.96,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 29,
+            "total_sql_ms": 770.39,
+            "max_query_ms": 737.01,
+            "cache": {
+                "get": 27,
+                "hit": 0,
+                "miss": 27,
+                "put": 1,
+                "forever": 26,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s03_ttl_zero_bypass": {
+            "ops": 2,
+            "wall_ms": 0.825,
+            "user_cpu_ms": 0.832,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 2423.36,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 2,
+            "total_sql_ms": 0.36,
+            "max_query_ms": 0.2,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s04_of_many_has_and_morph": {
+            "ops": 11,
+            "wall_ms": 31.335,
+            "user_cpu_ms": 11.25,
+            "sys_cpu_ms": 5.158,
+            "ops_per_sec": 351.04,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 27262976,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 27262976,
+            "query_count": 13,
+            "total_sql_ms": 21.81,
+            "max_query_ms": 7.03,
+            "cache": {
+                "get": 11,
+                "hit": 0,
+                "miss": 11,
+                "put": 0,
+                "forever": 11,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s05_bulk_get_values_cold": {
+            "ops": 1000,
+            "wall_ms": 2473.37,
+            "user_cpu_ms": 778.957,
+            "sys_cpu_ms": 604.748,
+            "ops_per_sec": 404.31,
+            "mem_before_bytes": 27262976,
+            "mem_after_bytes": 29360128,
+            "mem_delta_bytes": 2097152,
+            "mem_peak_bytes": 29360128,
+            "query_count": 1000,
+            "total_sql_ms": 2134.8,
+            "max_query_ms": 49.62,
+            "cache": {
+                "get": 1000,
+                "hit": 0,
+                "miss": 1000,
+                "put": 0,
+                "forever": 1000,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s05_bulk_get_values_warm_l1": {
+            "ops": 1000,
+            "wall_ms": 52.23,
+            "user_cpu_ms": 52.13,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 19146.17,
+            "mem_before_bytes": 29360128,
+            "mem_after_bytes": 29360128,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 29360128,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "cache": {
+                "get": 1000,
+                "hit": 1000,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s05_individual_access_cold": {
+            "ops": 1000,
+            "wall_ms": 1306.18,
+            "user_cpu_ms": 760.87,
+            "sys_cpu_ms": 545.028,
+            "ops_per_sec": 765.59,
+            "mem_before_bytes": 29360128,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 2097152,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1000,
+            "total_sql_ms": 973.45,
+            "max_query_ms": 5.63,
+            "cache": {
+                "get": 1000,
+                "hit": 0,
+                "miss": 1000,
+                "put": 0,
+                "forever": 1000,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s06_with_flow_fields_n10": {
+            "ops": 50,
+            "wall_ms": 14.683,
+            "user_cpu_ms": 14.691,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 3405.33,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 12,
+            "total_sql_ms": 6.25,
+            "max_query_ms": 2.64,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 50,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s06_with_flow_fields_n50": {
+            "ops": 250,
+            "wall_ms": 67.04,
+            "user_cpu_ms": 67.029,
+            "sys_cpu_ms": 0.018,
+            "ops_per_sec": 3729.12,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 52,
+            "total_sql_ms": 30.46,
+            "max_query_ms": 12.84,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 250,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s06_with_flow_fields_n100": {
+            "ops": 500,
+            "wall_ms": 133.822,
+            "user_cpu_ms": 133.83,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 3736.3,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 102,
+            "total_sql_ms": 61.18,
+            "max_query_ms": 25.28,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 500,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s06b_extended_batch_100": {
+            "ops": 400,
+            "wall_ms": 274.129,
+            "user_cpu_ms": 42.864,
+            "sys_cpu_ms": 7.155,
+            "ops_per_sec": 1459.16,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 3,
+            "total_sql_ms": 260.31,
+            "max_query_ms": 245.13
+        },
+        "s07_order_has_many_sum": {
+            "ops": 20,
+            "wall_ms": 727.652,
+            "user_cpu_ms": 651.241,
+            "sys_cpu_ms": 35.505,
+            "ops_per_sec": 27.49,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 726.13,
+            "max_query_ms": 726.13
+        },
+        "s07_order_has_many_doesnt_exist": {
+            "ops": 20,
+            "wall_ms": 419.309,
+            "user_cpu_ms": 384.394,
+            "sys_cpu_ms": 18.326,
+            "ops_per_sec": 47.7,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 418.12,
+            "max_query_ms": 418.12
+        },
+        "s07_order_has_many_distinct_sum": {
+            "ops": 20,
+            "wall_ms": 660.729,
+            "user_cpu_ms": 636.433,
+            "sys_cpu_ms": 24.307,
+            "ops_per_sec": 30.27,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 659.57,
+            "max_query_ms": 659.57
+        },
+        "s07_order_morph_many_count": {
+            "ops": 20,
+            "wall_ms": 71.725,
+            "user_cpu_ms": 60.656,
+            "sys_cpu_ms": 10.471,
+            "ops_per_sec": 278.84,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 70.58,
+            "max_query_ms": 70.58
+        },
+        "s07_order_self_referencing_count": {
+            "ops": 20,
+            "wall_ms": 2.715,
+            "user_cpu_ms": 2.418,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 7366.99,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 1.85,
+            "max_query_ms": 1.85
+        },
+        "s07_order_belongs_to_many_sum": {
+            "ops": 20,
+            "wall_ms": 8.33,
+            "user_cpu_ms": 7.801,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 2401.06,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 7.4,
+            "max_query_ms": 7.4
+        },
+        "s07_order_has_many_through_sum": {
+            "ops": 20,
+            "wall_ms": 752.549,
+            "user_cpu_ms": 610.897,
+            "sys_cpu_ms": 54.576,
+            "ops_per_sec": 26.58,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 751.43,
+            "max_query_ms": 751.43
+        },
+        "s07_order_has_one_through_sum": {
+            "ops": 20,
+            "wall_ms": 629.527,
+            "user_cpu_ms": 611.898,
+            "sys_cpu_ms": 17.556,
+            "ops_per_sec": 31.77,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 628.27,
+            "max_query_ms": 628.27
+        },
+        "s07_order_lookup_of_many_latest": {
+            "ops": 20,
+            "wall_ms": 1284.948,
+            "user_cpu_ms": 22.817,
+            "sys_cpu_ms": 21.217,
+            "ops_per_sec": 15.56,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 1283.68,
+            "max_query_ms": 1283.68
+        },
+        "s07_order_lookup_of_many_max_col": {
+            "ops": 20,
+            "wall_ms": 1053.766,
+            "user_cpu_ms": 17.013,
+            "sys_cpu_ms": 34.35,
+            "ops_per_sec": 18.98,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 1052.54,
+            "max_query_ms": 1052.54
+        },
+        "s07_order_morph_lookup_of_many": {
+            "ops": 20,
+            "wall_ms": 491.072,
+            "user_cpu_ms": 9.778,
+            "sys_cpu_ms": 21.665,
+            "ops_per_sec": 40.73,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 489.85,
+            "max_query_ms": 489.85
+        },
+        "s07_order_has_many_sum_join": {
+            "ops": 20,
+            "wall_ms": 846.02,
+            "user_cpu_ms": 828.377,
+            "sys_cpu_ms": 16.502,
+            "ops_per_sec": 23.64,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 844.74,
+            "max_query_ms": 844.74
+        },
+        "s07_order_has_many_doesnt_exist_join": {
+            "ops": 20,
+            "wall_ms": 737.35,
+            "user_cpu_ms": 603.585,
+            "sys_cpu_ms": 69.395,
+            "ops_per_sec": 27.12,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 736.19,
+            "max_query_ms": 736.19
+        },
+        "s07_order_has_many_distinct_sum_join": {
+            "ops": 20,
+            "wall_ms": 993.596,
+            "user_cpu_ms": 969.885,
+            "sys_cpu_ms": 23.189,
+            "ops_per_sec": 20.13,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 992.43,
+            "max_query_ms": 992.43
+        },
+        "s07_order_morph_many_count_join": {
+            "ops": 20,
+            "wall_ms": 121.88,
+            "user_cpu_ms": 114.028,
+            "sys_cpu_ms": 7.655,
+            "ops_per_sec": 164.1,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 120.66,
+            "max_query_ms": 120.66
+        },
+        "s07_order_has_many_sum_attr_join": {
+            "ops": 20,
+            "wall_ms": 820.426,
+            "user_cpu_ms": 782.991,
+            "sys_cpu_ms": 37.285,
+            "ops_per_sec": 24.38,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 818.33,
+            "max_query_ms": 818.33
+        },
+        "s07_order_has_many_sum_attr_subquery": {
+            "ops": 20,
+            "wall_ms": 712.99,
+            "user_cpu_ms": 683.453,
+            "sys_cpu_ms": 29.498,
+            "ops_per_sec": 28.05,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 711.77,
+            "max_query_ms": 711.77
+        },
+        "s07_order_has_many_sum_scope_join": {
+            "ops": 20,
+            "wall_ms": 839.19,
+            "user_cpu_ms": 809.514,
+            "sys_cpu_ms": 28.375,
+            "ops_per_sec": 23.83,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 837.95,
+            "max_query_ms": 837.95
+        },
+        "s07_order_has_many_sum_scope_subquery": {
+            "ops": 20,
+            "wall_ms": 715.233,
+            "user_cpu_ms": 692.427,
+            "sys_cpu_ms": 22.807,
+            "ops_per_sec": 27.96,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 714,
+            "max_query_ms": 714
+        },
+        "s08_writes_autowarm_off": {
+            "ops": 7,
+            "wall_ms": 24.176,
+            "user_cpu_ms": 12.867,
+            "sys_cpu_ms": 0.948,
+            "ops_per_sec": 289.54,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 24,
+            "total_sql_ms": 10.39,
+            "max_query_ms": 3.32,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 23,
+                "flush": 0,
+                "tag_flush": 27
+            }
+        },
+        "s08_writes_autowarm_on": {
+            "ops": 7,
+            "wall_ms": 644.431,
+            "user_cpu_ms": 371.298,
+            "sys_cpu_ms": 263.387,
+            "ops_per_sec": 10.86,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 365,
+            "total_sql_ms": 504.71,
+            "max_query_ms": 7.16,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 12,
+                "forever": 476,
+                "forget": 23,
+                "flush": 0,
+                "tag_flush": 27
+            }
+        },
+        "s08b_relationship_writes": {
+            "ops": 10,
+            "wall_ms": 44.841,
+            "user_cpu_ms": 27.587,
+            "sys_cpu_ms": 8.905,
+            "ops_per_sec": 223.01,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 48,
+            "total_sql_ms": 25.71,
+            "max_query_ms": 5.26,
+            "cache": {
+                "get": 3,
+                "hit": 0,
+                "miss": 3,
+                "put": 0,
+                "forever": 3,
+                "forget": 138,
+                "flush": 0,
+                "tag_flush": 36
+            }
+        },
+        "s08c_morph_pivot_writes": {
+            "ops": 3,
+            "wall_ms": 18.198,
+            "user_cpu_ms": 10.352,
+            "sys_cpu_ms": 0.815,
+            "ops_per_sec": 164.85,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 19,
+            "total_sql_ms": 3.93,
+            "max_query_ms": 0.94,
+            "cache": {
+                "get": 6,
+                "hit": 0,
+                "miss": 6,
+                "put": 0,
+                "forever": 6,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 7
+            }
+        },
+        "s09_multihop_depth_0": {
+            "ops": 2,
+            "wall_ms": 3.248,
+            "user_cpu_ms": 1.33,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 615.82,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 2,
+            "total_sql_ms": 2.22,
+            "max_query_ms": 1.42,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 3
+            }
+        },
+        "s09_multihop_depth_5": {
+            "ops": 2,
+            "wall_ms": 3.888,
+            "user_cpu_ms": 2.26,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 514.45,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 6,
+            "total_sql_ms": 1.98,
+            "max_query_ms": 1.04,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 7
+            }
+        },
+        "s09_cycle_guard": {
+            "ops": 2,
+            "wall_ms": 3.075,
+            "user_cpu_ms": 1.597,
+            "sys_cpu_ms": 0.155,
+            "ops_per_sec": 650.34,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 6,
+            "total_sql_ms": 1.65,
+            "max_query_ms": 0.75
+        },
+        "s10_mass_unbatched_100": {
+            "ops": 100,
+            "wall_ms": 213.42,
+            "user_cpu_ms": 126.671,
+            "sys_cpu_ms": 6.064,
+            "ops_per_sec": 468.56,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 400,
+            "total_sql_ms": 102.91,
+            "max_query_ms": 3.85,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 500
+            }
+        },
+        "s10_mass_batch_defer_100": {
+            "ops": 100,
+            "wall_ms": 160.04,
+            "user_cpu_ms": 104.493,
+            "sys_cpu_ms": 3.725,
+            "ops_per_sec": 624.84,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 400,
+            "total_sql_ms": 70.52,
+            "max_query_ms": 2.43,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 3
+            }
+        },
+        "s10_mass_sql_plus_record_20": {
+            "ops": 20,
+            "wall_ms": 220.781,
+            "user_cpu_ms": 50.751,
+            "sys_cpu_ms": 103.875,
+            "ops_per_sec": 90.59,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 1,
+            "total_sql_ms": 219.68,
+            "max_query_ms": 219.68,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 20
+            }
+        },
+        "s10_invalidate_many_20_dedup": {
+            "ops": 20,
+            "wall_ms": 0.553,
+            "user_cpu_ms": 0.558,
+            "sys_cpu_ms": 0,
+            "ops_per_sec": 36145.58,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 0,
+            "total_sql_ms": 0,
+            "max_query_ms": 0,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 20
+            }
+        },
+        "s11_fail_open_true_20": {
+            "ops": 20,
+            "wall_ms": 21.163,
+            "user_cpu_ms": 15.075,
+            "sys_cpu_ms": 1.204,
+            "ops_per_sec": 945.04,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 31457280,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 31457280,
+            "query_count": 40,
+            "total_sql_ms": 4.02,
+            "max_query_ms": 0.22
+        },
+        "s12_artisan_warm_items": {
+            "ops": 1000,
+            "wall_ms": 15282.801,
+            "user_cpu_ms": 4683.704,
+            "sys_cpu_ms": 6414.28,
+            "ops_per_sec": 65.43,
+            "mem_before_bytes": 31457280,
+            "mem_after_bytes": 37748736,
+            "mem_delta_bytes": 6291456,
+            "mem_peak_bytes": 37748736,
+            "query_count": 17,
+            "total_sql_ms": 14449.35,
+            "max_query_ms": 5682.89,
+            "exit_code": 0,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 3000,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "file_cache_before": {
+                "bytes": 0,
+                "files": 0
+            },
+            "file_cache_after": {
+                "bytes": 50170,
+                "files": 3000
+            }
+        },
+        "s12_artisan_flush_items": {
+            "ops": 1000,
+            "wall_ms": 193.416,
+            "user_cpu_ms": 128.147,
+            "sys_cpu_ms": 65.053,
+            "ops_per_sec": 5170.2,
+            "mem_before_bytes": 37748736,
+            "mem_after_bytes": 37748736,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 37748736,
+            "query_count": 6,
+            "total_sql_ms": 1.25,
+            "max_query_ms": 0.36,
+            "exit_code": 0,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 3000,
+                "flush": 0,
+                "tag_flush": 0
+            },
+            "file_cache_before": {
+                "bytes": 50170,
+                "files": 3000
+            },
+            "file_cache_after": {
+                "bytes": 0,
+                "files": 0
+            }
+        },
+        "s13_redis_mass_unbatched_100": {
+            "ops": 100,
+            "wall_ms": 210.245,
+            "user_cpu_ms": 149.077,
+            "sys_cpu_ms": 16.237,
+            "ops_per_sec": 475.63,
+            "mem_before_bytes": 39845888,
+            "mem_after_bytes": 39845888,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 39845888,
+            "query_count": 401,
+            "total_sql_ms": 49.39,
+            "max_query_ms": 1.38,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 500
+            }
+        },
+        "s13_redis_mass_batch_defer_100": {
+            "ops": 100,
+            "wall_ms": 149.019,
+            "user_cpu_ms": 106.642,
+            "sys_cpu_ms": 6.531,
+            "ops_per_sec": 671.06,
+            "mem_before_bytes": 39845888,
+            "mem_after_bytes": 39845888,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 39845888,
+            "query_count": 400,
+            "total_sql_ms": 53.44,
+            "max_query_ms": 6.22,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 3
+            }
+        },
+        "s13_redis_artisan_warm_items": {
+            "ops": 1000,
+            "wall_ms": 10806.714,
+            "user_cpu_ms": 4695.865,
+            "sys_cpu_ms": 5887.567,
+            "ops_per_sec": 92.54,
+            "mem_before_bytes": 39845888,
+            "mem_after_bytes": 39845888,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 39845888,
+            "query_count": 17,
+            "total_sql_ms": 10114.14,
+            "max_query_ms": 1556.11,
+            "exit_code": 0,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 3000,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 0
+            }
+        },
+        "s13_redis_artisan_flush_items": {
+            "ops": 1000,
+            "wall_ms": 229.9,
+            "user_cpu_ms": 125.466,
+            "sys_cpu_ms": 30.409,
+            "ops_per_sec": 4349.71,
+            "mem_before_bytes": 39845888,
+            "mem_after_bytes": 39845888,
+            "mem_delta_bytes": 0,
+            "mem_peak_bytes": 39845888,
+            "query_count": 6,
+            "total_sql_ms": 1.08,
+            "max_query_ms": 0.24,
+            "exit_code": 0,
+            "cache": {
+                "get": 0,
+                "hit": 0,
+                "miss": 0,
+                "put": 0,
+                "forever": 0,
+                "forget": 0,
+                "flush": 0,
+                "tag_flush": 1000
+            }
+        }
+    },
+    "explain_plans": {
+        "lookup_orderby_unindexed": [
+            "SEARCH bench_customers USING INTEGER PRIMARY KEY (rowid<?)",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SCAN bench_lines",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "lookup_orderby_indexed": [
+            "SEARCH bench_customers USING INTEGER PRIMARY KEY (rowid<?)",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING INDEX idx_bench_lines_cust_del_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_doesnt_exist": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_distinct_sum": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "morph_many_count": [
+            "SCAN bench_posts",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_comments USING COVERING INDEX idx_bench_comments_morph_len_id (commentable_type=? AND commentable_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "self_referencing_count": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH ff_bench_customers USING COVERING INDEX bench_customers_referred_by_id_index (referred_by_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "belongs_to_many_sum": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_customer_tag USING COVERING INDEX idx_bench_customer_tag_pair (customer_id=?)",
+            "SEARCH bench_tags USING INTEGER PRIMARY KEY (rowid=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_through_sum": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_projects USING COVERING INDEX idx_bench_projects_customer (customer_id=?)",
+            "SEARCH bench_tasks USING INDEX idx_bench_tasks_project (project_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_one_through_sum": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_projects USING COVERING INDEX idx_bench_projects_customer (customer_id=?)",
+            "SEARCH bench_tasks USING INDEX idx_bench_tasks_project (project_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "lookup_of_many_latest": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING INDEX idx_bench_lines_cust_del_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "lookup_of_many_max_col": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "morph_lookup_of_many": [
+            "SCAN bench_posts",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_comments USING INDEX idx_bench_comments_morph_len_id (commentable_type=? AND commentable_id=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum_join": [
+            "MATERIALIZE __ff_agg",
+            "SCAN bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id",
+            "SCAN bench_customers",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_doesnt_exist_join": [
+            "MATERIALIZE __ff_agg",
+            "SCAN bench_lines USING COVERING INDEX idx_bench_lines_cust_del_id",
+            "SCAN bench_customers",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_distinct_sum_join": [
+            "MATERIALIZE __ff_agg",
+            "SCAN bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id",
+            "USE TEMP B-TREE FOR sum(DISTINCT)",
+            "SCAN bench_customers",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "morph_many_count_join": [
+            "MATERIALIZE __ff_agg",
+            "SEARCH bench_comments USING COVERING INDEX idx_bench_comments_morph_len_id (commentable_type=?)",
+            "SCAN bench_posts",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum_attr_join": [
+            "MATERIALIZE __ff_agg",
+            "SCAN bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id",
+            "SCAN bench_customers",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum_attr_subquery": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum_scope_join": [
+            "MATERIALIZE __ff_agg",
+            "SCAN bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id",
+            "SCAN bench_customers",
+            "BLOOM FILTER ON __ff_agg (__ff_fk=?)",
+            "SEARCH __ff_agg USING AUTOMATIC COVERING INDEX (__ff_fk=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ],
+        "has_many_sum_scope_subquery": [
+            "SCAN bench_customers",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH bench_lines USING COVERING INDEX idx_bench_lines_cust_del_amt_id (customer_id=? AND deleted_at=?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+        ]
+    },
+    "disk_measurements": {
+        "db_after_seed_bytes": 1567027200,
+        "db_final_bytes": 2261626880
+    },
+    "assertions": {
+        "passed": 73,
+        "failed": 0,
+        "checks": [
+            {
+                "name": "Cached 20m dataset verified",
+                "status": "PASS",
+                "detail": "total=20046720 lines=10000000"
+            },
+            {
+                "name": "Indexed lookup orderBy returned expected rows",
+                "status": "PASS",
+                "detail": "limit=10"
+            },
+            {
+                "name": "L1 max_entries bound enforced",
+                "status": "PASS",
+                "detail": "entries=20"
+            },
+            {
+                "name": "All 7 methods sum exact",
+                "status": "PASS",
+                "detail": "got=-410174 exp=-410174"
+            },
+            {
+                "name": "All 7 methods count exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Distinct count exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Exists boolean true",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "doesnt_exist boolean false",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "average alias matches avg",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Distinct sum exact",
+                "status": "PASS",
+                "detail": "got=-80155 exp=-80155"
+            },
+            {
+                "name": "Distinct avg exact",
+                "status": "PASS",
+                "detail": "got=-205 exp=-205"
+            },
+            {
+                "name": "not_in filter exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "not_between filter exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "date filter exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Custom cacheKey matches balance",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "ttl:0 bypasses cache on every read",
+                "status": "PASS",
+                "detail": "queries=2"
+            },
+            {
+                "name": "Custom cacheKey stored in cache",
+                "status": "PASS",
+                "detail": "key=ffbench:bench:bench_customers:1:bal"
+            },
+            {
+                "name": "Connection-scoped delimiter encoding",
+                "status": "PASS",
+                "detail": "ffbench:conn%3Aa:bench_customers:tenant%3A42:sum%251"
+            },
+            {
+                "name": "Morph ofMany latest isolated",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Morph ofMany longest exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Morph ofMany + where exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "HasMany ofMany + where exact",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Morph video isolated from post",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "withFlowFields N=10 count",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "withFlowFields N=50 count",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "withFlowFields N=100 count",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Extended calculateBatch (BTM/HMT/HOT) uses 3 grouped queries without pivot_",
+                "status": "PASS",
+                "detail": "queries=3"
+            },
+            {
+                "name": "orderByFlowField has_many_sum",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_doesnt_exist",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_distinct_sum",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField morph_many_count",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField self_referencing_count",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField belongs_to_many_sum",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_through_sum",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_one_through_sum",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField lookup_of_many_latest",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField lookup_of_many_max_col",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField morph_lookup_of_many",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_sum_join",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_doesnt_exist_join",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField has_many_distinct_sum_join",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByFlowField morph_many_count_join",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByStrategy has_many_sum_attr_join precedence and parity",
+                "status": "PASS",
+                "detail": "left_join=yes queries=1"
+            },
+            {
+                "name": "orderByStrategy has_many_sum_attr_subquery precedence and parity",
+                "status": "PASS",
+                "detail": "left_join=no queries=1"
+            },
+            {
+                "name": "orderByStrategy has_many_sum_scope_join precedence and parity",
+                "status": "PASS",
+                "detail": "left_join=yes queries=1"
+            },
+            {
+                "name": "orderByStrategy has_many_sum_scope_subquery precedence and parity",
+                "status": "PASS",
+                "detail": "left_join=no queries=1"
+            },
+            {
+                "name": "Global order_by_strategy='join' falls back on non-join fields",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "orderByStrategy rejects typos and explicit join on non-join fields",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Writes auto_warm=off restored exact balance",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Writes auto_warm=on restored exact balance",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "morphMap create invalidates post",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "morphMap reassign invalidates old post & new video",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Irrelevant column update skips invalidation",
+                "status": "PASS",
+                "detail": "tagFlush=0"
+            },
+            {
+                "name": "Transaction rollback preserves cache with auto_warm",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Relationship write helpers invalidate parents (associate/counters/upserts)",
+                "status": "PASS",
+                "detail": "delta=40"
+            },
+            {
+                "name": "Custom MorphPivot attach/sync/detach invalidates morph and tag parents",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "max_invalidation_depth=0 skips grandparent Org",
+                "status": "PASS",
+                "detail": "got=1000 orig=1000"
+            },
+            {
+                "name": "max_invalidation_depth=5 invalidates grandparent Org",
+                "status": "PASS",
+                "detail": "got=1001 exp=1001"
+            },
+            {
+                "name": "Cycle guard A<->B terminates",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Batch defer deduplicates invalidations",
+                "status": "PASS",
+                "detail": "tagFlush=3"
+            },
+            {
+                "name": "invalidateMany clears all 20 records once each",
+                "status": "PASS",
+                "detail": "tagFlush=20"
+            },
+            {
+                "name": "fail_open=true returns live SQL balance",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "fail_open=false propagates cache exception",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Untagged flush() throws LogicException even with fail_open",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "flowfield:warm exits 0",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "flowfield:flush exits 0 and clears files",
+                "status": "PASS",
+                "detail": "files_after=0"
+            },
+            {
+                "name": "flowfield:warm skips ttl:0 field",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Artisan --id=0 works on warm and flush",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Redis tagged single-field flush preserves sibling field",
+                "status": "PASS",
+                "detail": "bal=null cnt=2000"
+            },
+            {
+                "name": "Redis root-tag flush preserves unrelated key",
+                "status": "PASS",
+                "detail": "unrelated='alive' cnt=NULL"
+            },
+            {
+                "name": "Redis batch defer deduplicates tag flushes",
+                "status": "PASS",
+                "detail": "tagFlush=3"
+            },
+            {
+                "name": "Redis flowfield:warm exits 0",
+                "status": "PASS",
+                "detail": ""
+            },
+            {
+                "name": "Redis flowfield:flush exits 0",
+                "status": "PASS",
+                "detail": ""
+            }
+        ]
+    },
+    "dataset_total_rows": 20046720,
+    "workload": {
+        "read_customers": 100,
+        "order_limit": 20,
+        "unindexed_limit": 10,
+        "with_flow_fields_limits": [
+            10,
+            50,
+            100
+        ],
+        "ext_batch_customers": 100,
+        "bulk_writes": 100,
+        "sql_record_customers": 20,
+        "fail_open_reads": 20
+    },
+    "total_run": {
+        "ops": 1,
+        "wall_ms": 48359.344,
+        "user_cpu_ms": 23562.123,
+        "sys_cpu_ms": 14793.669,
+        "ops_per_sec": 0.02,
+        "mem_before_bytes": 10485760,
+        "mem_after_bytes": 39845888,
+        "mem_delta_bytes": 29360128,
+        "mem_peak_bytes": 39845888
+    }
+}

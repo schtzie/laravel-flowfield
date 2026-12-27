@@ -214,11 +214,11 @@ Full guides, API references, code examples, and caveats live in [docs/](docs/REA
 | [Relationships and Invalidation](docs/relationships-and-invalidation.md) | Polymorphic relations, 11-relationship matrix, `chaperone()`, dot-notation rationale, `InvalidatesFlowFields`, `FlowFieldBatch`, and pivot invalidation |
 | [Configuration and Octane](docs/configuration-and-octane.md) | `config/flowfield.php`, recommended performance settings, cache key format, and Laravel Octane (FrankenPHP, Swoole, RoadRunner) |
 | [Use Cases and Limitations](docs/use-cases-and-limitations.md) | ERP, inventory, SaaS, and content examples, plus known package limitations |
-| [Benchmarks](docs/benchmarks.md) | Runner flags, SQLite 20M-row report, and cached 20M-row SQLite/MariaDB/PostgreSQL/Redis `medium`-workload metrics |
+| [Benchmarks](docs/benchmarks.md) | Benchmark CLI flags, SQLite 20M-row report, and 20M-row SQLite/MariaDB/PostgreSQL/Redis `medium`-workload metrics (local container and Linux VPS) |
 
 ## Benchmarks
 
-On the local `20,046,720`-row cached `20m` dataset with the `medium` workload (`73 / 0` assertions and `4,992` logged SQL queries on SQLite `3.54.1`, MariaDB `12.3.4`, PostgreSQL `18.6`, and Redis `7.4.12`), warm L1 reads finished in `3.78 ms` to `5.25 ms`, extended `calculateBatch()` ran in `3` queries with zero `pivot_*` columns, and PostgreSQL `order_by_strategy='join'` ran `2.15x` faster on `sum` and `1.61x` faster on `doesnt_exist` (while `'subquery'` ran faster on `distinct_sum`). See [docs/benchmarks.md](docs/benchmarks.md) for full tables and the standalone SQLite before/after query reduction report.
+On the `20,046,720`-row `medium` benchmark (`73 / 0` assertions and `4,992` logged SQL queries across SQLite, MariaDB, PostgreSQL, and Redis), warm L1 reads finished in `3.78 ms` to `5.25 ms` on the local `8`-core container (`2.58 ms` to `2.67 ms` on a `2` vCPU / `1.94 GB` Linux VPS), extended `calculateBatch()` ran in `3` queries with zero `pivot_*` columns, and PostgreSQL `'join'` ran `2.15x` faster on `sum` and `1.61x` faster on `doesnt_exist` on the `8`-core container (while `'subquery'` won on all three metrics on the `2` vCPU VPS). See [docs/benchmarks.md](docs/benchmarks.md) for both environment tables and the standalone SQLite before/after query reduction report.
 
 ## Testing and Code Style
 
