@@ -727,6 +727,9 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertCount($hasAfterQuery ? 3 : 5, $reWarmQueries);
         $this->assertSame(0, $spy->getCalls);
 
+        // Clear pending Laravel 10 retrieved-fallback state before plain reads without withFlowFields().
+        FlowFieldCache::clearPendingRetrievedFallbacks();
+
         DB::flushQueryLog();
         DB::enableQueryLog();
         $warmOnlyOrgs = CfgNestOrg::with('customers')->get();

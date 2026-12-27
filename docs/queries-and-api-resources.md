@@ -23,6 +23,7 @@ On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to
 Rules to keep in mind when calling `withFlowFields()`:
 
 - Both `warmBatch()` (Laravel 11+) and `calcFlowFields()` (Laravel 10) always recompute SQL and overwrite cache entries; they do not skip SQL when L2 is already warm. Call `withFlowFields()` to populate cold lists or force a batch refresh, and omit it when reading models whose FlowFields are already kept warm in cache (for example, via `auto_warm: true` or `flowfield:warm`).
+- On Laravel 10, the `retrieved` fallback stays armed on the dispatcher for subsequent queries on that model class until `FlowFieldCache::clearPendingRetrievedFallbacks()` (or Octane's `ResetFlowFieldState`) runs. Call `clearPendingRetrievedFallbacks()` before later queries in the same request when you do not want those queries to re-run `calcFlowFields()`.
 - Fields whose resolved TTL is `0` (via `#[FlowField(ttl: 0)]` or `config('flowfield.cache.ttl') = 0` without a positive field override) are skipped by `withFlowFields()` and `calcFlowFields()` and execute live SQL on every access.
 
 ## Sorting by FlowField (`orderByFlowField`)
