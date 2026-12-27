@@ -2,8 +2,11 @@
 
 namespace Schtzie\FlowField\Console\Commands;
 
-use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Collection;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Schtzie\FlowField\Support\FlowFieldDefinition;
 
 /**
  * Precomputes and caches FlowField values for discovered models or a targeted model,
@@ -25,7 +28,8 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
      */
     public function handle(): int
     {
-        $field = $this->option('field');
+        $rawField = $this->option('field');
+        $field = is_string($rawField) ? $rawField : null;
 
         return $this->runForModels(
             fn (string $model, ?string $id): int => $this->warmModel($model, $id, $field),
@@ -46,7 +50,11 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
             return self::FAILURE;
         }
 
-        $definitions = $modelClass::getFlowFieldDefinitions();
+        /** @var class-string<Model> $modelClass */
+        /** @var Model $instance */
+        $instance = new $modelClass;
+        /** @var array<string, FlowFieldDefinition> $definitions */
+        $definitions = $instance->getFlowFieldDefinitions();
         $hasField = $field !== null && $field !== '';
 
         if ($hasField) {
@@ -65,10 +73,13 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
 
         $fields = $hasField ? [$field] : null;
 
-        if ($id !== null && $id !== '') {
-            $model = $modelClass::find($id);
+        /** @var Builder<Model> $query */
+        $query = $instance->newQuery();
 
-            if (! $model) {
+        if ($id !== null && $id !== '') {
+            $model = $query->find($id);
+
+            if (! $model instanceof Model) {
                 $this->error("Record {$id} not found in {$modelClass}.");
 
                 return self::FAILURE;
@@ -82,11 +93,11 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
 
         $this->info("Warming FlowFields for {$modelClass}...");
 
-        $total = $modelClass::query()->count();
+        $total = $query->count();
         $bar = $this->output->createProgressBar($total);
         $bar->start();
 
-        $modelClass::query()->chunkById(200, function (Collection $records) use ($bar, $fields): void {
+        $query->chunkById(200, function (Collection $records) use ($bar, $fields): void {
             FlowFieldCache::warmBatch($records, $fields);
             $bar->advance($records->count());
         });

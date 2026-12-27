@@ -23,10 +23,12 @@ abstract class BaseFlowFieldCommand extends Command
      */
     protected function runForModels(callable $callback, ?string $successMessage = null): int
     {
-        $modelClass = $this->argument('model');
-        $id = $this->option('id');
+        $rawModel = $this->argument('model');
+        $modelClass = is_string($rawModel) ? $rawModel : null;
+        $rawId = $this->option('id');
+        $id = is_string($rawId) || is_int($rawId) ? (string) $rawId : null;
 
-        if ($modelClass) {
+        if ($modelClass !== null && $modelClass !== '') {
             return $callback($modelClass, $id);
         }
 
@@ -114,7 +116,10 @@ abstract class BaseFlowFieldCommand extends Command
                 continue;
             }
 
-            if (FlowFieldCache::usesFlowFields($className) && ! (new ReflectionClass($className))->isAbstract()) {
+            if (FlowFieldCache::usesFlowFields($className)
+                && is_subclass_of($className, Model::class)
+                && ! (new ReflectionClass($className))->isAbstract()
+            ) {
                 $models[] = $className;
             }
         }

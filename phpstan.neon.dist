@@ -1,0 +1,26 @@
+parameters:
+    level: max
+    paths:
+        - src
+        - config
+    treatPhpDocTypesAsCertain: false
+    ignoreErrors:
+        # Public package traits are consumed by user models and tests/Fixtures rather than src/.
+        - identifier: trait.unused
+          paths:
+              - src/Concerns/*
+        # Without Larastan (which locks illuminate/* majors), PHPStan sees Illuminate interfaces
+        # instead of concrete runtime implementations and HasFlowFields model trait methods.
+        - message: '#^Call to an undefined method Illuminate\\Contracts\\Cache\\Repository::tags\(\)\.$#'
+          path: src/Support/FlowFieldCache.php
+        - message: '#^Call to an undefined method Illuminate\\Database\\Eloquent\\Model::getFlowFieldDefinitions\(\)\.$#'
+          paths:
+              - src/Support/FlowFieldCache.php
+              - src/Console/Commands/FlowFieldWarmCommand.php
+        - message: '#^Call to an undefined method Illuminate\\Database\\ConnectionInterface::afterCommit\(\)\.$#'
+          path: src/Support/FlowFieldBatch.php
+        - message: '#^Call to an undefined static method Illuminate\\Database\\Eloquent\\Model::find\(\)\.$#'
+          path: src/Support/FlowFieldBatch.php
+        # Aggregate fragments are validated via COLUMN_IDENTIFIER_REGEX and grammar->wrap() before selectRaw().
+        - message: '#^Parameter \#1 \$expression of method Illuminate\\Database\\Query\\Builder::selectRaw\(\) expects literal-string, (non-falsy-)?string given\.$#'
+          path: src/Support/FlowFieldCalculator.php

@@ -26,7 +26,8 @@
     "require-dev": {
         "laravel/pint": "^1.0",
         "orchestra/testbench": "^8.0|^9.0|^10.0|^11.0|^12.0",
-        "phpunit/phpunit": "^10.1|^11.0|^12.0"
+        "phpunit/phpunit": "^10.1|^11.0|^12.0",
+        "phpstan/phpstan": "^2.0"
     },
     "autoload": {
         "psr-4": {
@@ -40,6 +41,8 @@
     },
     "scripts": {
         "test": "vendor/bin/phpunit",
+        "test:integration": "vendor/bin/phpunit tests/Integration",
+        "analyse": "vendor/bin/phpstan analyse --memory-limit=512M",
         "lint": "vendor/bin/pint",
         "lint:check": "vendor/bin/pint --test"
     },

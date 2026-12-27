@@ -36,7 +36,7 @@ class FlowFieldCalculator
             return static::calculateOfMany($parent, $definition);
         }
 
-        $query = $parent->{$definition->relation}();
+        $query = static::resolveRelation($parent, $definition->relation);
 
         if (static::isUnresolvedMorphTo($parent, $query)) {
             return match ($definition->method) {
@@ -93,7 +93,7 @@ class FlowFieldCalculator
             }
 
             $first = $group[0];
-            $query = $parent->{$first->relation}();
+            $query = static::resolveRelation($parent, $first->relation);
 
             if (static::isUnresolvedMorphTo($parent, $query)) {
                 foreach ($group as $def) {
@@ -141,7 +141,7 @@ class FlowFieldCalculator
 
         foreach ($models as $model) {
             $key = $model->getKey();
-            if ($key !== null) {
+            if (is_int($key) || is_string($key)) {
                 $results[(string) $key] = [];
                 $ids[] = $key;
             }
@@ -156,7 +156,7 @@ class FlowFieldCalculator
 
         foreach ($groups as $group) {
             $first = $group[0];
-            $relation = Relation::noConstraints(fn () => $sample->{$first->relation}());
+            $relation = Relation::noConstraints(fn () => static::resolveRelation($sample, $first->relation));
 
             $meta = static::resolveBatchRelationMeta($relation);
 
@@ -176,7 +176,7 @@ class FlowFieldCalculator
                 $lk = $model->getAttribute($localKey);
                 $pk = $model->getKey();
 
-                if ($lk !== null && $pk !== null) {
+                if ((is_int($lk) || is_string($lk)) && (is_int($pk) || is_string($pk))) {
                     $parentKeys[] = $lk;
                     $localToPrimary[(string) $lk][] = (string) $pk;
                 }
@@ -202,7 +202,10 @@ class FlowFieldCalculator
             $mapped = [];
 
             foreach ($rows as $row) {
-                $mapped[(string) $row->__ff_fk] = $row;
+                $fk = $row->__ff_fk;
+                if (is_int($fk) || is_string($fk)) {
+                    $mapped[(string) $fk] = $row;
+                }
             }
 
             foreach ($localToPrimary as $lkStr => $primaryKeys) {
@@ -221,7 +224,7 @@ class FlowFieldCalculator
         if (! empty($fallbacks)) {
             foreach ($models as $model) {
                 $pk = $model->getKey();
-                if ($pk === null) {
+                if (! is_int($pk) && ! is_string($pk)) {
                     continue;
                 }
 
@@ -417,11 +420,31 @@ class FlowFieldCalculator
     {
         return match ($method) {
             'sum' => $raw ?? 0,
-            'count' => (int) ($raw ?? 0),
+            'count' => is_numeric($raw) ? (int) $raw : 0,
             'exists' => (bool) ($raw ?? false),
             'doesnt_exist' => (bool) ($raw ?? true),
             default => $raw,
         };
+    }
+
+    /**
+     * Resolve and validate that a parent model method returns an Eloquent Relation.
+     *
+     * @param  Model  $parent
+     * @param  string  $relationName
+     * @return Relation<*, *, *>
+     */
+    protected static function resolveRelation(Model $parent, string $relationName): Relation
+    {
+        $relation = $parent->{$relationName}();
+
+        if (! $relation instanceof Relation) {
+            throw new InvalidArgumentException(
+                "FlowField relation '{$relationName}' on ".$parent::class.' must return an Eloquent Relation.'
+            );
+        }
+
+        return $relation;
     }
 
     /**
@@ -441,13 +464,21 @@ class FlowFieldCalculator
             );
         }
 
-        $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
+        $ofMany = $definition->ofMany;
+
+        if ($ofMany === null) {
+            throw new InvalidArgumentException(
+                "FlowField 'ofMany' selector is missing for field '{$definition->name}'."
+            );
+        }
+
+        $relation = Relation::noConstraints(fn () => static::resolveRelation($parent, $definition->relation));
 
         if ($relation instanceof MorphOneOrMany) {
-            $query = $parent->{$definition->relation}();
+            $query = static::resolveRelation($parent, $definition->relation);
             $definition->applyWhere($query);
             $keyName = $relation->getRelated()->getKeyName();
-            $columns = static::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+            $columns = static::resolveOfManyColumns($ofMany, $definition->column, $keyName);
             $table = $relation->getRelated()->getTable();
 
             foreach ($columns as $col => $agg) {
@@ -494,7 +525,7 @@ class FlowFieldCalculator
             $definition->applyWhere($subQuery);
         };
 
-        $columns = static::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+        $columns = static::resolveOfManyColumns($ofMany, $definition->column, $keyName);
         $query = $hasOne->ofMany($columns, $applyConstraints);
 
         $applyConstraints($query->getQuery());

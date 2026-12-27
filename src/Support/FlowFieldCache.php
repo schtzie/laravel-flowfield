@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Support;
 
 use Illuminate\Cache\TaggableStore;
+use Illuminate\Cache\TaggedCache;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
@@ -11,6 +12,7 @@ use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 use Throwable;
+use UnitEnum;
 use WeakMap;
 
 /**
@@ -161,7 +163,7 @@ class FlowFieldCache
         try {
             $value = static::readFromCache($model, $key);
 
-            return $value === static::CACHE_MISS ? null : $value;
+            return $value === self::CACHE_MISS ? null : $value;
         } catch (Throwable $e) {
             return static::handleCacheFailure('get', $e, $key, null);
         }
@@ -263,7 +265,7 @@ class FlowFieldCache
             return FlowFieldCalculator::calculate($model, $definition);
         }
 
-        if ($value !== static::CACHE_MISS) {
+        if ($value !== self::CACHE_MISS) {
             return $value;
         }
 
@@ -287,9 +289,9 @@ class FlowFieldCache
             return static::$l1Cache[$key];
         }
 
-        $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+        $value = static::taggedStore($model)->get($key, self::CACHE_MISS);
 
-        if ($value !== static::CACHE_MISS) {
+        if ($value !== self::CACHE_MISS) {
             static::setL1($key, $value);
         }
 
@@ -356,7 +358,9 @@ class FlowFieldCache
 
         if (static::usesTags()) {
             try {
-                static::store()->tags([$tag])->flush();
+                /** @var TaggedCache $tagged */
+                $tagged = static::store()->tags([$tag]);
+                $tagged->flush();
             } catch (Throwable $e) {
                 static::handleCacheFailure('invalidateAll', $e, $tag);
             }
@@ -364,6 +368,7 @@ class FlowFieldCache
             return;
         }
 
+        /** @var array<string, FlowFieldDefinition> $definitions */
         $definitions = (new $modelClass)->getFlowFieldDefinitions();
 
         foreach ($definitions as $definition) {
@@ -426,7 +431,9 @@ class FlowFieldCache
 
         static::requireModelKey($model);
 
-        $definitions = static::filterCacheableDefinitions($model->getFlowFieldDefinitions(), $fields);
+        /** @var array<string, FlowFieldDefinition> $rawDefinitions */
+        $rawDefinitions = $model->getFlowFieldDefinitions();
+        $definitions = static::filterCacheableDefinitions($rawDefinitions, $fields);
 
         if (empty($definitions)) {
             return;
@@ -460,7 +467,9 @@ class FlowFieldCache
             return;
         }
 
-        $definitions = static::filterCacheableDefinitions($list[0]->getFlowFieldDefinitions(), $fields);
+        /** @var array<string, FlowFieldDefinition> $rawDefinitions */
+        $rawDefinitions = $list[0]->getFlowFieldDefinitions();
+        $definitions = static::filterCacheableDefinitions($rawDefinitions, $fields);
 
         if (empty($definitions)) {
             return;
@@ -469,7 +478,11 @@ class FlowFieldCache
         $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
 
         foreach ($list as $model) {
-            $modelKey = (string) $model->getKey();
+            $pk = $model->getKey();
+            if (! is_int($pk) && ! is_string($pk)) {
+                continue;
+            }
+            $modelKey = (string) $pk;
             $values = $batchValues[$modelKey] ?? [];
 
             foreach ($definitions as $name => $definition) {
@@ -521,11 +534,13 @@ class FlowFieldCache
             );
         }
 
-        $tag = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield')).':all';
+        $tag = static::encodeSegment(static::cachePrefix()).':all';
         static::$l1Cache = [];
 
         try {
-            static::store()->tags([$tag])->flush();
+            /** @var TaggedCache $tagged */
+            $tagged = static::store()->tags([$tag]);
+            $tagged->flush();
         } catch (Throwable $e) {
             static::handleCacheFailure('flush', $e, $tag);
         }
@@ -544,7 +559,7 @@ class FlowFieldCache
             $model::class,
             static::requireModelKey($model),
             $field,
-            $model->getConnectionName() ?? config('database.default', 'default'),
+            $model->getConnectionName() ?? static::defaultConnectionName(),
             $model->getTable(),
         );
     }
@@ -590,8 +605,8 @@ class FlowFieldCache
             $table ??= $meta['table'];
         }
 
-        $prefix = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield'));
-        $conn = static::encodeSegment($connection ?? (string) config('database.default', 'default'));
+        $prefix = static::encodeSegment(static::cachePrefix());
+        $conn = static::encodeSegment($connection ?? static::defaultConnectionName());
         $tbl = static::encodeSegment($table);
         $encodedId = static::encodeSegment($id);
 
@@ -625,9 +640,9 @@ class FlowFieldCache
     {
         $key = $model->getKey();
 
-        if ($key === null) {
+        if (! is_int($key) && ! is_string($key)) {
             throw new InvalidArgumentException(
-                'FlowField cache requires a persisted model with a non-null primary key for '.$model::class.'.'
+                'FlowField cache requires a persisted model with a non-null int|string primary key for '.$model::class.'.'
             );
         }
 
@@ -665,7 +680,7 @@ class FlowFieldCache
             return static::taggedStoreFor(
                 $model::class,
                 static::requireModelKey($model),
-                $model->getConnectionName() ?? config('database.default', 'default'),
+                $model->getConnectionName() ?? static::defaultConnectionName(),
                 $model->getTable(),
             );
         }
@@ -684,10 +699,13 @@ class FlowFieldCache
      */
     protected static function taggedStoreFor(string $modelClass, int|string $id, ?string $connection = null, ?string $table = null): Repository
     {
-        $rootTag = static::encodeSegment((string) config('flowfield.cache.prefix', 'flowfield')).':all';
+        $rootTag = static::encodeSegment(static::cachePrefix()).':all';
         $tag = static::buildTag($modelClass, $id, $connection, $table);
 
-        return static::store()->tags([$rootTag, $tag]);
+        /** @var Repository $tagged */
+        $tagged = static::store()->tags([$rootTag, $tag]);
+
+        return $tagged;
     }
 
     /**
@@ -697,7 +715,43 @@ class FlowFieldCache
      */
     protected static function store(): Repository
     {
-        return Cache::store(config('flowfield.cache.store'));
+        return Cache::store(static::configuredStoreName());
+    }
+
+    /**
+     * Return the configured cache prefix as a string.
+     *
+     * @return string
+     */
+    protected static function cachePrefix(): string
+    {
+        $prefix = config('flowfield.cache.prefix', 'flowfield');
+
+        return is_string($prefix) ? $prefix : 'flowfield';
+    }
+
+    /**
+     * Return the configured database.default connection name as a string.
+     *
+     * @return string
+     */
+    protected static function defaultConnectionName(): string
+    {
+        $default = config('database.default', 'default');
+
+        return is_string($default) ? $default : 'default';
+    }
+
+    /**
+     * Return the configured cache store name or null for Laravel's default store.
+     *
+     * @return string|UnitEnum|null
+     */
+    protected static function configuredStoreName(): string|UnitEnum|null
+    {
+        $storeName = config('flowfield.cache.store');
+
+        return is_string($storeName) || $storeName instanceof UnitEnum ? $storeName : null;
     }
 
     /**
@@ -709,9 +763,10 @@ class FlowFieldCache
      */
     protected static function usesTags(): bool
     {
-        $storeName = config('flowfield.cache.store');
+        $storeName = static::configuredStoreName();
+        $storeKey = $storeName instanceof UnitEnum ? $storeName->name : ($storeName ?? '__default__');
         $tagBased = (bool) config('flowfield.tag_based', true);
-        $cacheKey = ($storeName ?? '__default__').':'.($tagBased ? '1' : '0');
+        $cacheKey = $storeKey.':'.($tagBased ? '1' : '0');
 
         if (isset(static::$usesTagsCache[$cacheKey])) {
             return static::$usesTagsCache[$cacheKey];
@@ -771,7 +826,8 @@ class FlowFieldCache
             return;
         }
 
-        $maxEntries = max(1, (int) config('flowfield.l1_max_entries', 500));
+        $rawMax = config('flowfield.l1_max_entries', 500);
+        $maxEntries = max(1, is_numeric($rawMax) ? (int) $rawMax : 500);
 
         if (! array_key_exists($key, static::$l1Cache) && count(static::$l1Cache) >= $maxEntries) {
             $oldestKey = array_key_first(static::$l1Cache);
