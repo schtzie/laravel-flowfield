@@ -10,6 +10,8 @@ use Schtzie\FlowField\Attributes\FlowField;
 /**
  * Immutable value object representing a parsed #[FlowField] attribute, including
  * where-clause application, cache key naming, and relevant-column extraction.
+ *
+ * @phpstan-consistent-constructor
  */
 class FlowFieldDefinition
 {

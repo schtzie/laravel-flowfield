@@ -44,6 +44,9 @@ jobs:
       - name: Check code style
         run: composer lint:check
 
+      - name: Run static analysis
+        run: composer analyse
+
       - name: Audit dependencies (non-blocking)
         continue-on-error: true
         run: composer audit --no-interaction
@@ -180,3 +183,97 @@ jobs:
 
       - name: Run tests
         run: composer test
+
+  integration:
+    name: Integration (MariaDB, PostgreSQL, Redis)
+    runs-on: ubuntu-latest
+
+    services:
+      mariadb:
+        image: mariadb:12.3
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: flowfield_ci_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping --silent -h 127.0.0.1 -uroot -psecret"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: flowfield_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d flowfield_ci_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: "8.4"
+          extensions: mbstring, pdo, pdo_mysql, pdo_pgsql, redis
+          coverage: none
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.composer/cache/files
+          key: composer-integration-php8.4-${{ hashFiles('composer.json') }}
+          restore-keys: |
+            composer-integration-php8.4-
+
+      - name: Install dependencies
+        env:
+          COMPOSER_NO_AUDIT: 1
+          COMPOSER_NO_BLOCKING: 1
+        run: composer update --prefer-dist --no-interaction --prefer-stable --no-scripts
+
+      - name: Run MariaDB + Redis integration tests
+        env:
+          FLOWFIELD_IT_DB_DRIVER: mariadb
+          FLOWFIELD_IT_DB_HOST: 127.0.0.1
+          FLOWFIELD_IT_DB_PORT: 3306
+          FLOWFIELD_IT_DB_DATABASE: flowfield_ci_test
+          FLOWFIELD_IT_DB_USERNAME: root
+          FLOWFIELD_IT_DB_PASSWORD: secret
+          FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
+          FLOWFIELD_IT_REDIS_PORT: 6379
+          FLOWFIELD_IT_REDIS_DB: 15
+        run: composer test:integration
+
+      - name: Run PostgreSQL + Redis integration tests
+        env:
+          FLOWFIELD_IT_DB_DRIVER: pgsql
+          FLOWFIELD_IT_DB_HOST: 127.0.0.1
+          FLOWFIELD_IT_DB_PORT: 5432
+          FLOWFIELD_IT_DB_DATABASE: flowfield_ci_test
+          FLOWFIELD_IT_DB_USERNAME: postgres
+          FLOWFIELD_IT_DB_PASSWORD: secret
+          FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
+          FLOWFIELD_IT_REDIS_PORT: 6379
+          FLOWFIELD_IT_REDIS_DB: 15
+        run: composer test:integration

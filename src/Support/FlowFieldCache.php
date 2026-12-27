@@ -161,7 +161,7 @@ class FlowFieldCache
         try {
             $value = static::readFromCache($model, $key);
 
-            return $value === static::CACHE_MISS ? null : $value;
+            return $value === self::CACHE_MISS ? null : $value;
         } catch (Throwable $e) {
             return static::handleCacheFailure('get', $e, $key, null);
         }
@@ -263,7 +263,7 @@ class FlowFieldCache
             return FlowFieldCalculator::calculate($model, $definition);
         }
 
-        if ($value !== static::CACHE_MISS) {
+        if ($value !== self::CACHE_MISS) {
             return $value;
         }
 
@@ -287,9 +287,9 @@ class FlowFieldCache
             return static::$l1Cache[$key];
         }
 
-        $value = static::taggedStore($model)->get($key, static::CACHE_MISS);
+        $value = static::taggedStore($model)->get($key, self::CACHE_MISS);
 
-        if ($value !== static::CACHE_MISS) {
+        if ($value !== self::CACHE_MISS) {
             static::setL1($key, $value);
         }
 

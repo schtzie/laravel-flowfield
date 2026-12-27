@@ -1,0 +1,21 @@
+parameters:
+    level: 5
+    paths:
+        - src
+        - config
+    treatPhpDocTypesAsCertain: false
+    ignoreErrors:
+        # Public package traits are consumed by user models and tests/Fixtures rather than src/.
+        - identifier: trait.unused
+          paths:
+              - src/Concerns/*
+        # Without Larastan (which locks illuminate/* majors), PHPStan sees Illuminate interfaces
+        # instead of concrete runtime implementations and HasFlowFields model trait methods.
+        - message: '#^Call to an undefined method Illuminate\\Contracts\\Cache\\Repository::tags\(\)\.$#'
+          path: src/Support/FlowFieldCache.php
+        - message: '#^Call to an undefined method Illuminate\\Database\\Eloquent\\Model::getFlowFieldDefinitions\(\)\.$#'
+          path: src/Support/FlowFieldCache.php
+        - message: '#^Call to an undefined method Illuminate\\Database\\ConnectionInterface::afterCommit\(\)\.$#'
+          path: src/Support/FlowFieldBatch.php
+        - message: '#^Call to an undefined static method Illuminate\\Database\\Eloquent\\Model::find\(\)\.$#'
+          path: src/Support/FlowFieldBatch.php
