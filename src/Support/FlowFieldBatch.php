@@ -155,7 +155,7 @@ class FlowFieldBatch
             if (config('flowfield.auto_warm', false)) {
                 $parent = $modelClass::find($id);
 
-                if ($parent) {
+                if ($parent instanceof Model) {
                     FlowFieldCache::warm($parent);
                 }
             }

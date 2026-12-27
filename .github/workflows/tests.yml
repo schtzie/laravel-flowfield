@@ -185,10 +185,23 @@ jobs:
         run: composer test
 
   integration:
-    name: Integration (MariaDB, PostgreSQL, Redis)
+    name: Integration (MySQL, MariaDB, PostgreSQL, Redis)
     runs-on: ubuntu-latest
 
     services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: flowfield_ci_test
+        ports:
+          - 3308:3306
+        options: >-
+          --health-cmd="mysqladmin ping --silent -h 127.0.0.1 -uroot -psecret"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
       mariadb:
         image: mariadb:12.3
         env:
@@ -251,6 +264,19 @@ jobs:
           COMPOSER_NO_AUDIT: 1
           COMPOSER_NO_BLOCKING: 1
         run: composer update --prefer-dist --no-interaction --prefer-stable --no-scripts
+
+      - name: Run MySQL 8.4 + Redis integration tests
+        env:
+          FLOWFIELD_IT_DB_DRIVER: mysql
+          FLOWFIELD_IT_DB_HOST: 127.0.0.1
+          FLOWFIELD_IT_DB_PORT: 3308
+          FLOWFIELD_IT_DB_DATABASE: flowfield_ci_test
+          FLOWFIELD_IT_DB_USERNAME: root
+          FLOWFIELD_IT_DB_PASSWORD: secret
+          FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
+          FLOWFIELD_IT_REDIS_PORT: 6379
+          FLOWFIELD_IT_REDIS_DB: 15
+        run: composer test:integration
 
       - name: Run MariaDB + Redis integration tests
         env:

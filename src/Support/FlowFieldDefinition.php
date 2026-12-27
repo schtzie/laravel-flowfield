@@ -2,6 +2,7 @@
 
 namespace Schtzie\FlowField\Support;
 
+use DateTimeInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use InvalidArgumentException;
@@ -186,15 +187,35 @@ class FlowFieldDefinition
 
         if ($operator === 'date') {
             if ($count === 2) {
-                $query->whereDate($column, $value[1]);
+                if (is_string($value[1]) || $value[1] instanceof DateTimeInterface || $value[1] === null) {
+                    $query->whereDate($column, $value[1]);
 
-                return true;
+                    return true;
+                }
+
+                if ($isExact) {
+                    throw new InvalidArgumentException(
+                        "FlowField 'date' operator for column '{$column}' requires a string, DateTimeInterface, or null value."
+                    );
+                }
+
+                return false;
             }
 
             if ($count === 3 && is_string($value[1]) && in_array($value[1], self::DATE_OPERATORS, true)) {
-                $query->whereDate($column, $value[1], $value[2]);
+                if (is_string($value[2]) || $value[2] instanceof DateTimeInterface || $value[2] === null) {
+                    $query->whereDate($column, $value[1], $value[2]);
 
-                return true;
+                    return true;
+                }
+
+                if ($isExact) {
+                    throw new InvalidArgumentException(
+                        "FlowField 'date' operator for column '{$column}' requires a string, DateTimeInterface, or null value."
+                    );
+                }
+
+                return false;
             }
 
             if ($isExact) {

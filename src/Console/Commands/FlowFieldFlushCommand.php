@@ -2,7 +2,9 @@
 
 namespace Schtzie\FlowField\Console\Commands;
 
-use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Collection;
 use Schtzie\FlowField\Support\FlowFieldCache;
 
 /**
@@ -43,6 +45,7 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
             return self::FAILURE;
         }
 
+        /** @var class-string<Model> $modelClass */
         if ($id !== null && $id !== '') {
             FlowFieldCache::invalidateAll($modelClass, $id);
             $this->info("Flushed FlowFields for {$modelClass} #{$id}.");
@@ -52,11 +55,23 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
         $this->info("Flushing FlowFields for {$modelClass}...");
 
-        $keyName = (new $modelClass)->getKeyName();
+        /** @var Model $instance */
+        $instance = new $modelClass;
+        $keyName = $instance->getKeyName();
 
-        $modelClass::query()->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass): void {
+        /** @var Builder<Model> $query */
+        $query = $instance->newQuery();
+        $query->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass): void {
             foreach ($records as $record) {
-                FlowFieldCache::invalidateAll($modelClass, $record->getKey(), $record->getConnectionName());
+                if (! $record instanceof Model) {
+                    continue;
+                }
+
+                $key = $record->getKey();
+                $connection = $record->getConnectionName();
+                if (is_int($key) || is_string($key)) {
+                    FlowFieldCache::invalidateAll($modelClass, $key, is_string($connection) ? $connection : null);
+                }
             }
         });
 

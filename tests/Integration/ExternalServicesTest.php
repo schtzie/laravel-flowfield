@@ -41,19 +41,19 @@ class ExternalServicesTest extends Orchestra
         $driver = strtolower((string) getenv('FLOWFIELD_IT_DB_DRIVER'));
         $this->itDriver = $driver;
 
-        if (! in_array($driver, ['mariadb', 'pgsql'], true)) {
+        if (! in_array($driver, ['mysql', 'mariadb', 'pgsql'], true)) {
             return;
         }
 
-        $isMaria = $driver === 'mariadb';
+        $isMysqlFamily = in_array($driver, ['mysql', 'mariadb'], true);
         $host = (string) (getenv('FLOWFIELD_IT_DB_HOST') ?: '127.0.0.1');
-        $port = (int) (getenv('FLOWFIELD_IT_DB_PORT') ?: ($isMaria ? 3306 : 5432));
+        $port = (int) (getenv('FLOWFIELD_IT_DB_PORT') ?: ($isMysqlFamily ? 3306 : 5432));
         $database = (string) (getenv('FLOWFIELD_IT_DB_DATABASE') ?: 'flowfield_ci_test');
-        $username = (string) (getenv('FLOWFIELD_IT_DB_USERNAME') ?: ($isMaria ? 'root' : 'postgres'));
+        $username = (string) (getenv('FLOWFIELD_IT_DB_USERNAME') ?: ($isMysqlFamily ? 'root' : 'postgres'));
         $password = (string) (getenv('FLOWFIELD_IT_DB_PASSWORD') ?: '');
 
         $app['config']->set('database.default', 'it_db');
-        $app['config']->set('database.connections.it_db', $isMaria ? [
+        $app['config']->set('database.connections.it_db', $isMysqlFamily ? [
             'driver' => 'mysql',
             'host' => $host,
             'port' => $port,
@@ -106,8 +106,8 @@ class ExternalServicesTest extends Orchestra
     {
         parent::setUp();
 
-        if (! in_array($this->itDriver, ['mariadb', 'pgsql'], true)) {
-            $this->markTestSkipped('Set FLOWFIELD_IT_DB_DRIVER=mariadb|pgsql to run external service integration tests.');
+        if (! in_array($this->itDriver, ['mysql', 'mariadb', 'pgsql'], true)) {
+            $this->markTestSkipped('Set FLOWFIELD_IT_DB_DRIVER=mysql|mariadb|pgsql to run external service integration tests.');
         }
 
         FlowFieldCache::resetMemoizedState();
@@ -120,7 +120,7 @@ class ExternalServicesTest extends Orchestra
 
     protected function tearDown(): void
     {
-        if (in_array($this->itDriver, ['mariadb', 'pgsql'], true)) {
+        if (in_array($this->itDriver, ['mysql', 'mariadb', 'pgsql'], true)) {
             $this->dropTables();
             Redis::connection('default')->flushdb();
         }
