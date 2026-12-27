@@ -8,7 +8,9 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Schtzie\FlowField\Support\FlowFieldDefinition;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
+use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\TestCase;
 
 class FlowFieldCacheTest extends TestCase
@@ -309,5 +311,100 @@ class FlowFieldCacheTest extends TestCase
         $this->assertCount(1, $queries);
         $this->assertStringNotContainsString('group by', strtolower($queries[0]['query']));
         $this->assertEquals(0, FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_global_zero_ttl_bypasses_l1_l2_and_warm(): void
+    {
+        config(['flowfield.cache.ttl' => 0]);
+        $customer = TestCustomer::create(['name' => 'GlobalNoCache']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $customer->id, 'amount' => 75, 'type' => 'invoice',
+        ]));
+
+        FlowFieldCache::put($customer, 'balance', 999);
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+
+        $definition = TestCustomer::getFlowFieldDefinitions()['balance'];
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $first = FlowFieldCache::remember($customer, 'balance', $definition);
+        $second = FlowFieldCache::remember($customer, 'balance', $definition);
+        FlowFieldCache::warm($customer, ['balance']);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertEquals(75, $first);
+        $this->assertEquals(75, $second);
+        $this->assertCount(2, $queries);
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_positive_field_ttl_overrides_global_zero_ttl(): void
+    {
+        config(['flowfield.cache.ttl' => 0]);
+        $customer = TestCustomer::create(['name' => 'OverrideZero']);
+        $definition = new FlowFieldDefinition('override_bal', 'sum', 'entries', 'amount', [], 300, null);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $first = FlowFieldCache::remember($customer, 'override_bal', $definition);
+        $second = FlowFieldCache::remember($customer, 'override_bal', $definition);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertEquals(0, $first);
+        $this->assertEquals(0, $second);
+        $this->assertCount(1, $queries);
+        $this->assertEquals(0, FlowFieldCache::get($customer, 'override_bal'));
+    }
+
+    public function test_calc_flow_fields_skips_attribute_and_global_zero_ttl(): void
+    {
+        $customer = TestCustomer::create(['name' => 'SkipCalc']);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $customer->calcFlowFields('live_balance');
+        $attrQueries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(0, $attrQueries);
+        $this->assertNull(FlowFieldCache::get($customer, 'live_balance'));
+
+        config(['flowfield.cache.ttl' => 0]);
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $customer->calcFlowFields('balance');
+        $globalQueries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(0, $globalQueries);
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_negative_ttl_in_put_and_invalid_config_ttl_throw(): void
+    {
+        $customer = TestCustomer::create(['name' => 'NegativeTtl']);
+
+        try {
+            FlowFieldCache::put($customer, 'balance', 10, -5);
+            $this->fail('Expected InvalidArgumentException for negative put TTL.');
+        } catch (InvalidArgumentException) {
+            $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        }
+
+        config(['flowfield.cache.ttl' => -10]);
+        try {
+            FlowFieldCache::put($customer, 'balance', 10);
+            $this->fail('Expected InvalidArgumentException for negative config TTL.');
+        } catch (InvalidArgumentException) {
+            $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        }
+
+        config(['flowfield.cache.ttl' => 'invalid']);
+        $this->expectException(InvalidArgumentException::class);
+        FlowFieldCache::resolveTtl(null);
     }
 }

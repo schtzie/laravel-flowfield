@@ -18,7 +18,12 @@ foreach ($customers as $customer) {
 }
 ```
 
-On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates sharing the same `(relation, where)` into grouped `WHERE key IN (...) GROUP BY key` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, `BelongsTo`, and `MorphTo`). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class (calling `calcFlowFields()` per model rather than grouped `GROUP BY`). Fields configured with `ttl: 0` still query the database on every read.
+On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates sharing the same `(relation, where)` into grouped `WHERE key IN (...) GROUP BY key` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, `BelongsTo`, and `MorphTo`). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class (calling `calcFlowFields()` per model rather than grouped `GROUP BY`).
+
+Rules to keep in mind when calling `withFlowFields()`:
+
+- Both `warmBatch()` (Laravel 11+) and `calcFlowFields()` (Laravel 10) always recompute SQL and overwrite cache entries; they do not skip SQL when L2 is already warm. Call `withFlowFields()` to populate cold lists or force a batch refresh, and omit it when reading models whose FlowFields are already kept warm in cache (for example, via `auto_warm: true` or `flowfield:warm`).
+- Fields whose resolved TTL is `0` (via `#[FlowField(ttl: 0)]` or `config('flowfield.cache.ttl') = 0` without a positive field override) are skipped by `withFlowFields()` and `calcFlowFields()` and execute live SQL on every access.
 
 ## Sorting by FlowField (`orderByFlowField`)
 

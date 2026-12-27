@@ -178,22 +178,55 @@ class FlowFieldCache
      * @param  ?int  $ttl
      * @return void
      */
+    /**
+     * Resolve an effective cache TTL (falling back to config), rejecting negative or non-integer values.
+     *
+     * @param  ?int  $ttl
+     * @return ?int
+     */
+    public static function resolveTtl(?int $ttl = null): ?int
+    {
+        $resolved = $ttl ?? config('flowfield.cache.ttl');
+
+        if ($resolved === null) {
+            return null;
+        }
+
+        if (! is_int($resolved) || $resolved < 0) {
+            throw new InvalidArgumentException(
+                'Invalid FlowField cache TTL. Expected a non-negative integer or null.'
+            );
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Store a FlowField value in cache and L1, skipping writes when the resolved TTL is 0.
+     *
+     * @param  Model  $model
+     * @param  string  $field
+     * @param  mixed  $value
+     * @param  ?int  $ttl
+     * @return void
+     */
     public static function put(Model $model, string $field, mixed $value, ?int $ttl = null): void
     {
-        if ($ttl === 0) {
+        $resolvedTtl = static::resolveTtl($ttl);
+
+        if ($resolvedTtl === 0) {
             return;
         }
 
         $key = static::buildKey($model, $field);
-        $ttl = $ttl ?? config('flowfield.cache.ttl');
 
         try {
             $store = static::taggedStore($model);
 
-            if ($ttl === null) {
+            if ($resolvedTtl === null) {
                 $store->forever($key, $value);
             } else {
-                $store->put($key, $value, $ttl);
+                $store->put($key, $value, $resolvedTtl);
             }
 
             static::setL1($key, $value);
@@ -216,7 +249,7 @@ class FlowFieldCache
      */
     public static function remember(Model $model, string $field, FlowFieldDefinition $definition): mixed
     {
-        if ($definition->ttl === 0) {
+        if (static::resolveTtl($definition->ttl) === 0) {
             return FlowFieldCalculator::calculate($model, $definition);
         }
 
@@ -463,7 +496,7 @@ class FlowFieldCache
                 continue;
             }
 
-            if ($definition->ttl === 0) {
+            if (static::resolveTtl($definition->ttl) === 0) {
                 continue;
             }
 

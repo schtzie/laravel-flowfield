@@ -14,7 +14,7 @@ Full reference for the `#[FlowField]` attribute, aggregate methods, `lookup` / `
 | `relation` | `string` | *(required)* | Name of the Eloquent relationship method |
 | `column` | `string` | `'*'` | Column to aggregate or fetch |
 | `where` | `array` | `[]` | Filter conditions (see [Filtering](#filtering)) |
-| `ttl` | `?int` | `null` | Cache TTL override in seconds; `0` disables caching |
+| `ttl` | `?int` | `null` | Cache TTL override in seconds (`>= 0`); `null` uses `config('flowfield.cache.ttl')`, `0` disables caching, and negative values throw `InvalidArgumentException` |
 | `cacheKey` | `?string` | `null` | Custom cache key suffix |
 | `distinct` | `bool` | `false` | Apply `DISTINCT` to `count`, `sum`, `avg`, and `average` (`sum`, `avg`, and `average` require `column !== '*'`) |
 | `ofMany` | `string\|array\|null` | `null` | One-of-many selector for `lookup` fields |
@@ -324,7 +324,7 @@ For `sum`, `avg`, and `average`, `distinct: true` applies only when `column !== 
 
 ## No-Cache Mode (`ttl: 0`)
 
-Set `ttl: 0` to bypass cache reads and writes. The value is calculated directly from the database on every access:
+Set `ttl: 0` on `#[FlowField]` or set `'ttl' => 0` in `config/flowfield.php` to bypass both L1 and L2 cache reads and writes. The value is calculated directly from the database on every access. A field with an explicit positive `ttl` (for example, `ttl: 300`) still caches when global `cache.ttl` is `0`, and negative or non-integer TTL values throw `InvalidArgumentException`.
 
 ```php
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', ttl: 0)]
@@ -339,7 +339,9 @@ $customer->live_balance; // queries DB on every read
 $customer->balance;      // served from cache, invalidated on write
 ```
 
-`flowfield:warm` skips `ttl: 0` fields in both full warms and explicit `--field` runs (printing a skipped notice when targeted with `--field`).
+- `calcFlowFields()`, `FlowFieldCache::warm()`, `FlowFieldCache::warmBatch()`, `withFlowFields()` (Laravel 11+), `auto_warm`, and `flowfield:warm` skip fields whose resolved TTL is `0` before executing SQL (when `--field` targets a `ttl: 0` field, `flowfield:warm` prints a skipped notice).
+- Event-driven `invalidateAll()` still attempts to clear L2 entries even when `config('flowfield.cache.ttl') = 0`, so stale keys from earlier positive TTLs or fields with positive attribute overrides are removed on write. With `fail_open: false`, a cache store outage during a write event can still throw an exception.
+- Positive `ttl` values apply only to the L2 cache store (`$store->put($key, $value, $ttl)`). The in-request L1 array cache does not expire entries by timer; it clears on invalidation, FIFO eviction (`l1_max_entries`), `flushL1()`, or Octane's `ResetFlowFieldState`.
 
 ## Bulk Access (`getFlowFieldValues`)
 

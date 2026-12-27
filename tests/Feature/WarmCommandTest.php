@@ -124,6 +124,22 @@ class WarmCommandTest extends TestCase
         $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:live_balance"));
     }
 
+    public function test_warm_command_skips_field_when_global_ttl_is_zero(): void
+    {
+        config(['flowfield.cache.ttl' => 0]);
+        $customer = TestCustomer::create(['name' => 'GlobalZeroWarm']);
+
+        $this->artisan('flowfield:warm', [
+            'model' => TestCustomer::class,
+            '--id' => $customer->id,
+            '--field' => 'balance',
+        ])
+            ->expectsOutput("Skipped no-cache FlowField 'balance' (ttl: 0) on ".TestCustomer::class.'.')
+            ->assertSuccessful();
+
+        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+    }
+
     public function test_warm_command_with_missing_models_directory_succeeds(): void
     {
         $originalAppPath = $this->app->path();

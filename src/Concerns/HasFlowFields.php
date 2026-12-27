@@ -71,7 +71,7 @@ trait HasFlowFields
         $selected = [];
 
         foreach ($this->resolveFieldList($definitions, $fields) as $field) {
-            if (isset($definitions[$field])) {
+            if (isset($definitions[$field]) && FlowFieldCache::resolveTtl($definitions[$field]->ttl) !== 0) {
                 $selected[$field] = $definitions[$field];
             }
         }

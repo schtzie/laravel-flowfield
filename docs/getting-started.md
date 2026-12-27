@@ -101,7 +101,7 @@ Use these helpers when you want to recompute values on demand, clear cached entr
 
 ### Force Recalculate (`calcFlowFields`)
 
-Computes and stores FlowField values immediately (coalescing compatible aggregates on the same relation and `where` signature into one query):
+Computes and stores cacheable FlowField values immediately (coalescing compatible aggregates on the same relation and `where` signature into one query, and skipping fields whose resolved TTL is `0` without running SQL):
 
 ```php
 $customer->calcFlowFields('balance', 'entry_count');
@@ -179,7 +179,7 @@ Both commands discover concrete `App\Models\*` classes using `HasFlowFields` und
 
 ### Warm Cache
 
-Precomputes and stores cacheable FlowFields (`ttl !== 0`). `flowfield:warm` verifies that a targeted `--id` record exists before warming, skips `ttl: 0` fields in both full warms (via `warmBatch()`) and `--field` targeted warms, and prints a skipped notice when `--field` names a `ttl: 0` field:
+Precomputes and stores cacheable FlowFields (resolved `ttl !== 0`). `flowfield:warm` verifies that a targeted `--id` record exists before warming, skips fields whose resolved TTL is `0` in both full warms (via `warmBatch()`) and `--field` targeted warms, and prints a skipped notice when `--field` resolves to `0`:
 
 ```bash
 # Warm all discovered models in app/Models

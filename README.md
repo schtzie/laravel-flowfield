@@ -90,12 +90,12 @@ sequenceDiagram
     Caller->>Model: $model->field or getFlowFieldValues()
     Model->>Cache: remember(model, keyName, definition)
 
-    alt ttl == 0 (no-cache mode)
+    alt resolved ttl == 0 (attribute or config)
         Cache->>Calc: calculate(model, definition)
         Calc->>DB: Execute aggregate / lookup SQL
         DB-->>Calc: Raw result
         Calc-->>Caller: Live value (no cache write)
-    else ttl != 0 (cached)
+    else resolved ttl != 0 (cached)
         Cache->>L1: Check in-request L1 (if l1_cache enabled)
         alt L1 hit
             L1-->>Caller: Cached value (0 SQL, 0 L2 calls)
@@ -127,7 +127,7 @@ sequenceDiagram
     end
 ```
 
-For list queries, `scopeWithFlowFields()` routes through `FlowFieldCache::warmBatch()` via `Builder::afterQuery()` on Laravel 11+ (or a single guarded `retrieved` listener calling `calcFlowFields()` on Laravel 10), populating both L2 and L1 in advance.
+For list queries, `scopeWithFlowFields()` routes through `FlowFieldCache::warmBatch()` via `Builder::afterQuery()` on Laravel 11+ (or a single guarded `retrieved` listener calling `calcFlowFields()` on Laravel 10). Both always recompute SQL and overwrite L2 and L1 rather than skipping warm keys; skip `withFlowFields()` when entries are already kept warm in cache.
 
 ### 3. Write Invalidation and Multi-Hop Flow
 
@@ -227,7 +227,7 @@ composer test
 composer lint:check
 ```
 
-Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `307 tests, 1,152 assertions` passing, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
+Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `338 tests, 1,306 assertions` passing, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
 
 ## Based on
 

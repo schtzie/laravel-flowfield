@@ -314,4 +314,28 @@ class FlowFieldDefinitionTest extends TestCase
         $this->assertContains('amount', $columns);
         $this->assertContains('posted_at', $columns);
     }
+
+    public function test_negative_ttl_throws_invalid_argument_exception(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new FlowFieldDefinition(
+            name: 'balance',
+            method: 'sum',
+            relation: 'entries',
+            column: 'amount',
+            where: [],
+            ttl: -1,
+            cacheKey: null,
+        );
+    }
+
+    public function test_zero_and_positive_ttl_are_accepted(): void
+    {
+        $zero = new FlowFieldDefinition('live', 'sum', 'entries', 'amount', [], 0, null);
+        $positive = new FlowFieldDefinition('cached', 'sum', 'entries', 'amount', [], 60, null);
+
+        $this->assertSame(0, $zero->ttl);
+        $this->assertSame(60, $positive->ttl);
+    }
 }

@@ -133,7 +133,7 @@ Notes on the matrix:
 
 - `ofMany` requires `method: 'lookup'` and throws `InvalidArgumentException` for any relation other than `HasOneOrMany` or `MorphOneOrMany`.
 - Unresolved `MorphTo` records (where morph type is `null` or `''`, or foreign key is `null`) short-circuit directly to empty values (`0` for `sum`/`count`, `false` for `exists`, `true` for `doesnt_exist`, `null` for `avg`/`average`/`min`/`max`/`lookup`) without issuing SQL, avoiding Laravel 10's invalid empty owner-key query.
-- `BelongsTo`, `MorphTo`, `lookup`, and `ofMany` fall back to per-model `calculateMany()` inside `calculateBatch()`, so avoid mixing them into large `withFlowFields()` list queries unless already warm in cache.
+- `BelongsTo`, `MorphTo`, `lookup`, and `ofMany` fall back to per-model `calculateMany()` inside `calculateBatch()`. Because `warmBatch()` always recomputes SQL without checking L1/L2 first, avoid mixing those fields into large `withFlowFields()` list queries (omit `withFlowFields()` and read `$model->field` directly when entries are already warm in cache).
 - `orderByFlowField()` uses the `'join'` strategy only for `HasOneOrMany` and `MorphOneOrMany` aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany`. When `'join'` comes from global config, `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` fall back to `'subquery'`. When `'join'` is passed explicitly via `#[FlowField(orderByStrategy: 'join')]` or the 3rd argument to `orderByFlowField()`, those non-join fields/relations throw `InvalidArgumentException`. `BelongsTo` and `MorphTo` always throw `InvalidArgumentException`.
 - `MorphedByMany` extends `MorphToMany`, so `calculateBatch()` applies its pivot morph-type constraint automatically even under `Relation::noConstraints()`.
 - `calculateMany()` and `calculateBatch()` use `->toBase()->select([])->selectRaw(...)` so `BelongsToMany`, `MorphToMany`, and `MorphedByMany` queries do not leak `pivot_*` columns under strict SQL `GROUP BY`.
@@ -201,6 +201,8 @@ class Organization extends Model
 }
 ```
 
+`orderByFlowField()` on `HasManyThrough` and `HasOneThrough` relations supports only the `'subquery'` strategy; passing `'join'` explicitly on the attribute or scope argument throws `InvalidArgumentException`.
+
 ## Automatic Invalidation (`InvalidatesFlowFields`)
 
 `InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
@@ -242,6 +244,119 @@ class Order extends Model
     ];
 }
 ```
+
+### Aggregating 3+ Hop Relationships
+
+For chains with three or more hops (for example, `Organization -> Customer -> Order -> OrderLine`), keep the FlowField at the 2-hop level (`Customer`) using `hasManyThrough()`, relay invalidations through every intermediate model, and sum the cached child FlowFields at the root in PHP:
+
+```php
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Schtzie\FlowField\Attributes\FlowField;
+use Schtzie\FlowField\Concerns\HasFlowFields;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
+
+/**
+ * Leaf source model: notifies Order after commit.
+ */
+class OrderLine extends Model
+{
+    use InvalidatesFlowFields;
+
+    protected array $flowFieldTargets = [
+        Order::class => 'order_id',
+    ];
+}
+
+/**
+ * Pure relay model: omit HasFlowFields when Order defines no FlowFields of its
+ * own so column-diff checks never block propagation to Customer.
+ */
+class Order extends Model
+{
+    use InvalidatesFlowFields;
+
+    protected array $flowFieldTargets = [
+        Customer::class => 'customer_id',
+    ];
+}
+
+/**
+ * 2-hop aggregate holder: caches total_revenue across orders and lines.
+ */
+class Customer extends Model
+{
+    use HasFlowFields;
+
+    public function orderLines(): HasManyThrough
+    {
+        return $this->hasManyThrough(OrderLine::class, Order::class);
+    }
+
+    #[FlowField(method: 'sum', relation: 'orderLines', column: 'amount')]
+    protected function totalRevenue(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+/**
+ * Root model (plain Eloquent): aggregate cached Customer FlowFields in PHP.
+ */
+class Organization extends Model
+{
+    public function customers(): HasMany
+    {
+        return $this->hasMany(Customer::class);
+    }
+
+    public function calculateTotalRevenue(): float
+    {
+        return (float) $this->customers()
+            ->withFlowFields('total_revenue')
+            ->get()
+            ->sum(fn (Customer $customer): float => (float) $customer->total_revenue);
+    }
+}
+```
+
+#### Calling Rules for 3+ Hop Aggregation
+
+Choose the calling pattern based on whether you read one root model or a collection:
+
+- **Single `Organization`:** call `$organization->calculateTotalRevenue()` directly (`2` queries on Laravel 11+ because `withFlowFields()` always runs `warmBatch()`; `1` query only when reading already-warm `customers` without `withFlowFields()`; `1 + N` on Laravel 10 even when L2 is warm because the `retrieved` fallback calls `calcFlowFields()` per `Customer`).
+- **Multiple `Organization` models (list / loop):** do not call `$org->calculateTotalRevenue()` inside a loop. Eager-load `customers` with `withFlowFields('total_revenue')` so `Builder::afterQuery()` attaches to the eager-load query (`customers WHERE organization_id IN (...)`) and runs one grouped `warmBatch()` query on Laravel 11+ (`3` queries cold or re-warming; `2` queries when omitting `withFlowFields()` against already-warm caches):
+
+```php
+// Single Organization (Laravel 11+): 2 queries (withFlowFields() always runs warmBatch())
+$orgRevenue = $organization->calculateTotalRevenue();
+
+// Multiple Organizations (Laravel 11+): 3 queries (organizations, customers, 1 GROUP BY)
+$orgs = Organization::with([
+    'customers' => fn ($query) => $query->withFlowFields('total_revenue'),
+])->get();
+
+foreach ($orgs as $org) {
+    $revenue = (float) $org->customers
+        ->sum(fn (Customer $customer): float => (float) $customer->total_revenue);
+}
+```
+
+| Calling Scenario | N+1? | Query Count |
+|---|---|---|
+| Single `Organization` with `withFlowFields()` (Laravel 11+) | No | `2` (`customers` + `1` `GROUP BY` from `warmBatch()`, even if already cached) |
+| Single `Organization` reading warm cache without `withFlowFields()` | No | `1` (`customers`; reads `total_revenue` from L1/L2) |
+| Single `Organization` with `withFlowFields()` (Laravel 10) | Yes | `1 + N` (`retrieved` fallback calls `calcFlowFields()` per `Customer`, even if L2 is warm) |
+| Loop calling `$org->calculateTotalRevenue()` | Yes | `N` `customers()` queries (plus up to `N` `warmBatch()` queries on Laravel 11+) |
+| Eager-loaded `Organization::with(['customers' => ...])` (Laravel 11+) | No | `3` (`organizations`, `customers WHERE organization_id IN (...)`, and `1` `GROUP BY`) |
+| Eager-loaded `Organization::with('customers')->get()` (warm cache) | No | `2` (no aggregate query) |
+| Resolved `ttl: 0` (attribute or global `cache.ttl => 0`) | Yes | `1 + N` single / `2 + N` eager-loaded (always bypasses L1 and L2 caches) |
+
+- **Large customer counts (`l1_max_entries`):** the default `flowfield.l1_max_entries` is `500` with FIFO eviction. When a single `Organization` or eager-load fetches more than `500` `Customer` models, oldest L1 entries are evicted during `warmBatch()`, so `->sum(...)` triggers extra L2 Redis round-trips (still `0` extra SQL when L2 is warm). For hundreds or thousands of `Customer` rows per `Organization`, or when `orderByFlowField()` is needed on `Organization`, store `organization_id` directly on `orders` to collapse the path back to 2-hop `hasManyThrough()`.
+- **Do not aggregate a virtual FlowField as a SQL column:** `#[FlowField(method: 'sum', relation: 'customers', column: 'total_revenue')]` fails with a column-not-found SQL error because `total_revenue` is cached virtually, not stored on the `customers` table.
+- **When `orderByFlowField()` is needed at `Organization`:** store `organization_id` directly on `orders` (`Organization -> Order -> OrderLine` via `hasManyThrough()`), and add `Organization::class => 'organization_id'` to `Order::$flowFieldTargets`. Alternatively, return a single Eloquent `Relation` object from a deep-relationship package and verify batch/sort compatibility separately.
 
 ### Supported Inserting and Updating Mechanisms
 

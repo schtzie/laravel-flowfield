@@ -52,6 +52,12 @@ class FlowFieldDefinition
         public readonly string|array|null $ofMany = null,
         public readonly ?string $orderByStrategy = null,
     ) {
+        if ($this->ttl !== null && $this->ttl < 0) {
+            throw new InvalidArgumentException(
+                "Invalid FlowField ttl '{$this->ttl}' for field '{$this->name}'. Expected a non-negative integer or null."
+            );
+        }
+
         if ($this->orderByStrategy !== null) {
             if (! in_array($this->orderByStrategy, self::ORDER_BY_STRATEGIES, true)) {
                 throw new InvalidArgumentException(

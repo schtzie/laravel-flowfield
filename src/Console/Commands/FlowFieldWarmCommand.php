@@ -56,7 +56,7 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
                 return self::FAILURE;
             }
 
-            if ($definitions[$field]->ttl === 0) {
+            if (FlowFieldCache::resolveTtl($definitions[$field]->ttl) === 0) {
                 $this->info("Skipped no-cache FlowField '{$field}' (ttl: 0) on {$modelClass}.");
 
                 return self::SUCCESS;
