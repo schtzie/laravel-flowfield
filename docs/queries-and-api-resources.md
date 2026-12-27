@@ -22,27 +22,46 @@ On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to
 
 ## Sorting by FlowField (`orderByFlowField`)
 
-Sort query results with a correlated subquery:
+Sort query results using a correlated subquery (default) or an opt-in derived-table `LEFT JOIN ... GROUP BY`:
 
 ```php
+// Uses attribute orderByStrategy, or falls back to config('flowfield.order_by_strategy', 'subquery')
 $customers = Customer::orderByFlowField('balance', 'desc')->get();
 
+// Override the strategy for a single query (3rd argument: 'subquery' | 'join' | null)
 $customers = Customer::where('active', true)
-    ->orderByFlowField('entry_count', 'desc')
+    ->orderByFlowField('entry_count', 'desc', 'join')
     ->paginate(25);
 ```
 
+Strategy resolution precedence:
+
+1. **Scope argument** (`orderByFlowField($field, $direction, $orderByStrategy)`)
+2. **Attribute parameter** (`#[FlowField(..., orderByStrategy: 'join')]`)
+3. **Global config** (`config('flowfield.order_by_strategy')`, defaulting to `'subquery'` when unset or `null`)
+
+Validation and fallback rules:
+
+| Case | Behavior |
+|---|---|
+| Invalid value or typo (for example, `'joiin'`, `''`, or non-string config) | Throws `InvalidArgumentException` from the attribute definition, scope argument, or global config |
+| Global config `'join'` on non-join fields (`lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, `HasOneThrough`) | Falls back silently to `'subquery'` so one global PostgreSQL setting works across all models |
+| Explicit attribute or scope `'join'` on `lookup` or `ofMany` | Throws `InvalidArgumentException` (`FlowFieldDefinition::__construct()` rejects attribute-level `'join'`; `orderByFlowField()` rejects scope-level `'join'`) |
+| Explicit attribute or scope `'join'` on `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, or `HasOneThrough` | Throws `InvalidArgumentException` in `orderByFlowField()` (unless overridden to `'subquery'` via the scope argument) |
+
+Additional sorting details:
+
 - Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
 - Supports `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist` (with 0-row parents sorting as `1`), `distinct: true` on `count`/`sum`/`avg`/`average`, and `lookup` / `ofMany`.
-- With `order_by_strategy: 'join'`, 0-row parents sort as `0` for `sum`, `count`, and `exists`, `1` for `doesnt_exist`, and SQL `NULL` for `avg`, `average`, `min`, and `max`.
-- Supports `order_by_strategy` (`'subquery'` default, or opt-in `'join'` using a derived-table `LEFT JOIN ... GROUP BY` for `HasOneOrMany` / `MorphOneOrMany` aggregates). On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in the 20M-row benchmark; on the 2.27M-row PostgreSQL run, `'join'` was `11.1x` faster on `sum` and `15.6x` faster on `doesnt_exist`.
+- With `'join'` (on `HasOneOrMany` / `MorphOneOrMany` aggregates without `ofMany`), 0-row parents sort as `0` for `sum`, `count`, and `exists`, `1` for `doesnt_exist`, and SQL `NULL` for `avg`, `average`, `min`, and `max`.
+- On SQLite with covering indexes, `'subquery'` performed slightly faster than `'join'` in the 20M-row benchmark. On the 2.27M-row benchmark, `'join'` beat `'subquery'` across PostgreSQL (`11.1x` on `sum`, `15.6x` on `doesnt_exist`), while SQLite and MariaDB were faster with `'join'` on `sum` and `'subquery'` on `doesnt_exist` and `distinct_sum`. Using `orderByStrategy` per field lets you pick the faster strategy for each metric.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
 - Constrains morph type automatically for `morphMany`, `morphOne`, `morphToMany`, and `morphedByMany` relations.
 - Aliases the subquery table automatically for self-referencing relations.
 - Validates column identifiers and wraps non-`*` names with the query grammar.
-- Leaves the query unchanged when the given field name is not declared on the model.
-- Throws `InvalidArgumentException` for wildcard `lookup` columns, unsupported methods, invalid identifiers, or unsupported relations (`BelongsTo` and `MorphTo`).
+- Leaves the query unchanged when the given field name is not declared on the model (still validating an explicit `$orderByStrategy` argument first).
+- Throws `InvalidArgumentException` for wildcard `lookup` columns, unsupported methods, invalid identifiers, invalid strategy values, explicit `'join'` on unsupported fields/relations, or unsupported relations (`BelongsTo` and `MorphTo`).
 
 ## API Resources
 

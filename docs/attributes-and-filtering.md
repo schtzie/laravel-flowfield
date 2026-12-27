@@ -18,6 +18,7 @@ Full reference for the `#[FlowField]` attribute, aggregate methods, `lookup` / `
 | `cacheKey` | `?string` | `null` | Custom cache key suffix |
 | `distinct` | `bool` | `false` | Apply `DISTINCT` to `count`, `sum`, `avg`, and `average` (`sum`, `avg`, and `average` require `column !== '*'`) |
 | `ofMany` | `string\|array\|null` | `null` | One-of-many selector for `lookup` fields |
+| `orderByStrategy` | `?string` | `null` | Per-field `orderByFlowField()` strategy override (`'subquery'` or `'join'`); `null` uses `config('flowfield.order_by_strategy')`. Invalid values and explicit `'join'` on `lookup` / `ofMany` throw `InvalidArgumentException` |
 
 ## Aggregate Methods
 

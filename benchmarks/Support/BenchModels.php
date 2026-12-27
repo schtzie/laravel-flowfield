@@ -339,6 +339,21 @@ class BenchCustomer extends Model
     }
 }
 
+class BenchOrderStrategyCustomer extends BenchCustomer
+{
+    #[FlowField(method: 'sum', relation: 'directLines', column: 'amount', orderByStrategy: 'join')]
+    protected function balanceJoinAttr(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'sum', relation: 'directLines', column: 'amount', orderByStrategy: 'subquery')]
+    protected function balanceSubqueryAttr(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
 class BenchOrder extends Model
 {
     use HasFlowFields;

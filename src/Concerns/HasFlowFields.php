@@ -215,10 +215,19 @@ trait HasFlowFields
      * @param  Builder<static>  $query
      * @param  string  $field
      * @param  string  $direction
+     * @param  ?string  $orderByStrategy
      * @return Builder<static>
      */
-    public function scopeOrderByFlowField(Builder $query, string $field, string $direction = 'asc'): Builder
-    {
+    public function scopeOrderByFlowField(
+        Builder $query,
+        string $field,
+        string $direction = 'asc',
+        ?string $orderByStrategy = null,
+    ): Builder {
+        if ($orderByStrategy !== null) {
+            $this->assertValidOrderByStrategy($orderByStrategy);
+        }
+
         $definitions = static::getFlowFieldDefinitions();
 
         if (! isset($definitions[$field])) {
@@ -226,14 +235,30 @@ trait HasFlowFields
         }
 
         $definition = $definitions[$field];
+        $explicitStrategy = $orderByStrategy ?? $definition->orderByStrategy;
+        $strategy = $explicitStrategy ?? (config('flowfield.order_by_strategy') ?? 'subquery');
+
+        if (! is_string($strategy)) {
+            throw new InvalidArgumentException("Invalid FlowField orderByStrategy. Expected 'subquery' or 'join'.");
+        }
+
+        $this->assertValidOrderByStrategy($strategy);
+        $isExplicitJoin = $explicitStrategy === 'join';
+
         $parent = new static;
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
         if ($relation instanceof HasOneOrMany) {
-            $strategy = config('flowfield.order_by_strategy', 'subquery');
+            if ($strategy === 'join') {
+                if ($this->canUseJoinOrderBy($definition)) {
+                    return $this->applyJoinOrderBy($query, $parent, $relation, $definition, $direction);
+                }
 
-            if ($strategy === 'join' && $this->canUseJoinOrderBy($definition)) {
-                return $this->applyJoinOrderBy($query, $parent, $relation, $definition, $direction);
+                if ($isExplicitJoin) {
+                    throw new InvalidArgumentException(
+                        "FlowField orderByStrategy 'join' is not supported for method '{$definition->method}' or ofMany lookups on field '{$field}'."
+                    );
+                }
             }
 
             $related = $relation->getRelated();
@@ -259,6 +284,12 @@ trait HasFlowFields
                 $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
             }
         } elseif ($relation instanceof BelongsToMany || $relation instanceof HasManyThrough || $relation instanceof HasOneThrough) {
+            if ($isExplicitJoin) {
+                throw new InvalidArgumentException(
+                    "FlowField orderByStrategy 'join' is not supported for ".$relation::class." relations ('{$field}')."
+                );
+            }
+
             $relationQuery = $relation->getQuery();
             $removedScopes = $relationQuery->removedScopes();
             $relatedQuery = $relation->getRelated()->newQuery();
@@ -290,6 +321,21 @@ trait HasFlowFields
         $definition->applyWhere($subQuery);
 
         return $query->orderBy($subQuery, $direction);
+    }
+
+    /**
+     * Validate that an orderByFlowField() strategy is either 'subquery' or 'join'.
+     *
+     * @param  string  $strategy
+     * @return void
+     */
+    protected function assertValidOrderByStrategy(string $strategy): void
+    {
+        if (! in_array($strategy, FlowFieldDefinition::ORDER_BY_STRATEGIES, true)) {
+            throw new InvalidArgumentException(
+                "Invalid FlowField orderByStrategy '{$strategy}'. Expected 'subquery' or 'join'."
+            );
+        }
     }
 
     /**

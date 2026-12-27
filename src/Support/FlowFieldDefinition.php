@@ -24,6 +24,11 @@ class FlowFieldDefinition
     private const DATE_OPERATORS = ['=', '>', '<', '>=', '<=', '!=', '<>'];
 
     /**
+     * Supported query strategies for orderByFlowField().
+     */
+    public const ORDER_BY_STRATEGIES = ['subquery', 'join'];
+
+    /**
      * @param  string  $name
      * @param  string  $method
      * @param  string  $relation
@@ -33,6 +38,7 @@ class FlowFieldDefinition
      * @param  ?string  $cacheKey
      * @param  bool  $distinct
      * @param  string|array<int, string>|null  $ofMany
+     * @param  ?string  $orderByStrategy
      */
     public function __construct(
         public readonly string $name,
@@ -44,7 +50,26 @@ class FlowFieldDefinition
         public readonly ?string $cacheKey,
         public readonly bool $distinct = false,
         public readonly string|array|null $ofMany = null,
-    ) {}
+        public readonly ?string $orderByStrategy = null,
+    ) {
+        if ($this->orderByStrategy !== null) {
+            if (! in_array($this->orderByStrategy, self::ORDER_BY_STRATEGIES, true)) {
+                throw new InvalidArgumentException(
+                    "Invalid FlowField orderByStrategy '{$this->orderByStrategy}' for field '{$this->name}'. Expected 'subquery', 'join', or null."
+                );
+            }
+
+            if ($this->orderByStrategy === 'join'
+                && ($this->method === 'lookup'
+                    || $this->ofMany !== null
+                    || ! in_array($this->method, ['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist'], true))
+            ) {
+                throw new InvalidArgumentException(
+                    "FlowField orderByStrategy 'join' is not supported for method '{$this->method}' or ofMany lookups on field '{$this->name}'."
+                );
+            }
+        }
+    }
 
     /**
      * Construct a FlowFieldDefinition from a resolved #[FlowField] attribute instance.
@@ -65,6 +90,7 @@ class FlowFieldDefinition
             cacheKey: $attribute->cacheKey,
             distinct: $attribute->distinct,
             ofMany: $attribute->ofMany,
+            orderByStrategy: $attribute->orderByStrategy,
         );
     }
 

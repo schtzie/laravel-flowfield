@@ -35,7 +35,7 @@ return [
 - **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, `flushL1()`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`, clamped to at least `1`; uses FIFO eviction of the oldest inserted key when full).
-- **`order_by_strategy`**: Query strategy for `orderByFlowField()` on `HasOneOrMany` / `MorphOneOrMany` aggregates (`'subquery'` default; `'join'` enables a derived-table `LEFT JOIN ... GROUP BY`; `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations always use `'subquery'`).
+- **`order_by_strategy`**: Default query strategy for `orderByFlowField()` (`'subquery'` default, or `'join'` for a derived-table `LEFT JOIN ... GROUP BY` on `HasOneOrMany` / `MorphOneOrMany` aggregates). Can be overridden per field via `#[FlowField(orderByStrategy: ...)]` or per query via the 3rd argument to `orderByFlowField($field, $direction, $orderByStrategy)` (precedence: scope argument > attribute > config). Invalid values throw `InvalidArgumentException`. When `'join'` comes from global config, `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations fall back silently to `'subquery'`; when `'join'` is set explicitly on the attribute or scope argument for those fields, `InvalidArgumentException` is thrown.
 
 ### Recommended Performance Configuration
 

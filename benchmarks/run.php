@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase as OrchestraTestCase;
+use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Benchmarks\Support\BenchComment;
 use Schtzie\FlowField\Benchmarks\Support\BenchCustomer;
 use Schtzie\FlowField\Benchmarks\Support\BenchCycleNode;
@@ -26,6 +27,7 @@ use Schtzie\FlowField\Benchmarks\Support\BenchDriver;
 use Schtzie\FlowField\Benchmarks\Support\BenchItem;
 use Schtzie\FlowField\Benchmarks\Support\BenchLine;
 use Schtzie\FlowField\Benchmarks\Support\BenchOrder;
+use Schtzie\FlowField\Benchmarks\Support\BenchOrderStrategyCustomer;
 use Schtzie\FlowField\Benchmarks\Support\BenchOrg;
 use Schtzie\FlowField\Benchmarks\Support\BenchPost;
 use Schtzie\FlowField\Benchmarks\Support\BenchVideo;
@@ -38,6 +40,7 @@ use Schtzie\FlowField\FlowFieldServiceProvider;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
+use Schtzie\FlowField\Support\FlowFieldDefinition;
 
 $opts = getopt('', [
     'driver::',
@@ -580,8 +583,9 @@ try {
     $m = Metrics::start();
     $live1 = $c1->live_balance;
     $live2 = $c1->live_balance;
-    $liveQueries = Metrics::queryLogSummary('bench')['query_count'];
-    $s3Live = Metrics::stop($m, 2) + ['query_count' => $liveQueries, 'cache' => $arrayStats->toArray()];
+    $liveQ = Metrics::queryLogSummary('bench');
+    $liveQueries = $liveQ['query_count'];
+    $s3Live = Metrics::stop($m, 2) + $liveQ + ['cache' => $arrayStats->toArray()];
     $assert('ttl:0 bypasses cache on every read', $liveQueries === 2 && abs((float) $live1 - $expectedSum) < 0.01 && abs((float) $live2 - $expectedSum) < 0.01, "queries={$liveQueries}");
 
     $customKey = FlowFieldCache::buildKey($c1, 'bal');
@@ -704,6 +708,7 @@ try {
         'morph_lookup_of_many' => fn () => BenchPost::orderByFlowField('longest_comment_body', 'desc')->limit(20)->get(),
     ];
 
+    $baselineOrderIds = [];
     foreach ($orderCases as $caseName => $fn) {
         $resetAll();
         $m = Metrics::start();
@@ -713,6 +718,9 @@ try {
         $plan = [];
         if (! empty($qLog)) {
             $plan = BenchDriver::explain($db, $driverName, $qLog[0]['query'], $qLog[0]['bindings']);
+        }
+        if ($caseName === 'has_many_sum') {
+            $baselineOrderIds = $rows->pluck('id')->all();
         }
         $results['scenarios']["s07_order_{$caseName}"] = Metrics::stop($m, $rows->count()) + $qSum;
         $results['explain_plans'][$caseName] = $plan;
@@ -737,6 +745,91 @@ try {
         $results['explain_plans'][$caseName] = $plan;
         $assert("orderByFlowField {$caseName}", $rows->count() === 20);
     }
+
+    // Verify per-attribute and per-scope orderByStrategy overrides (scope > attribute > config)
+    $overrideCases = [
+        'has_many_sum_attr_join' => [
+            'config' => 'subquery',
+            'expect_join' => true,
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc')->limit(20)->get(),
+        ],
+        'has_many_sum_attr_subquery' => [
+            'config' => 'join',
+            'expect_join' => false,
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc')->limit(20)->get(),
+        ],
+        'has_many_sum_scope_join' => [
+            'config' => 'subquery',
+            'expect_join' => true,
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_subquery_attr', 'desc', 'join')->limit(20)->get(),
+        ],
+        'has_many_sum_scope_subquery' => [
+            'config' => 'join',
+            'expect_join' => false,
+            'fn' => fn () => BenchOrderStrategyCustomer::orderByFlowField('balance_join_attr', 'desc', 'subquery')->limit(20)->get(),
+        ],
+    ];
+    foreach ($overrideCases as $caseName => $spec) {
+        config(['flowfield.order_by_strategy' => $spec['config']]);
+        $resetAll();
+        $m = Metrics::start();
+        $rows = ($spec['fn'])();
+        $qLog = $db->getQueryLog();
+        $qSum = Metrics::queryLogSummary('bench');
+        $sql = strtolower($qLog[0]['query'] ?? '');
+        $hasJoin = str_contains($sql, 'left join');
+        $plan = ! empty($qLog) ? BenchDriver::explain($db, $driverName, $qLog[0]['query'], $qLog[0]['bindings']) : [];
+        $results['scenarios']["s07_order_{$caseName}"] = Metrics::stop($m, $rows->count()) + $qSum;
+        $results['explain_plans'][$caseName] = $plan;
+        $assert(
+            "orderByStrategy {$caseName} precedence and parity",
+            $rows->count() === 20 && $hasJoin === $spec['expect_join'] && $rows->pluck('id')->all() === $baselineOrderIds,
+            'left_join='.($hasJoin ? 'yes' : 'no')." queries={$qSum['query_count']}"
+        );
+    }
+
+    // Global config 'join' falls back to 'subquery' for non-join fields/relations
+    config(['flowfield.order_by_strategy' => 'join']);
+    $fallbackOk = true;
+    $fallbackDetail = '';
+    foreach (['latest_entry_type', 'tag_weight', 'task_points', 'primary_task_points'] as $nonJoinField) {
+        $db->flushQueryLog();
+        $rows = BenchCustomer::orderByFlowField($nonJoinField, 'desc')->limit(5)->get();
+        $sql = strtolower($db->getQueryLog()[0]['query'] ?? '');
+        if ($rows->count() !== 5 || str_contains($sql, 'left join')) {
+            $fallbackOk = false;
+            $fallbackDetail = "field={$nonJoinField}";
+            break;
+        }
+    }
+    $assert("Global order_by_strategy='join' falls back on non-join fields", $fallbackOk, $fallbackDetail);
+
+    // Explicit invalid values and explicit 'join' on non-join targets throw InvalidArgumentException
+    config(['flowfield.order_by_strategy' => 'subquery']);
+    $throwsOk = true;
+    $throwsFailed = '';
+    $throwChecks = [
+        'scope_typo' => fn () => BenchCustomer::orderByFlowField('balance', 'desc', 'joiin')->limit(1)->get(),
+        'scope_join_lookup' => fn () => BenchCustomer::orderByFlowField('latest_entry_type', 'desc', 'join')->limit(1)->get(),
+        'scope_join_btm' => fn () => BenchCustomer::orderByFlowField('tag_weight', 'desc', 'join')->limit(1)->get(),
+        'scope_join_hmt' => fn () => BenchCustomer::orderByFlowField('task_points', 'desc', 'join')->limit(1)->get(),
+        'attr_typo' => fn () => FlowFieldDefinition::fromAttribute('x', new FlowField(method: 'sum', relation: 'directLines', column: 'amount', orderByStrategy: 'joiin')),
+        'attr_join_lookup' => fn () => FlowFieldDefinition::fromAttribute('x', new FlowField(method: 'lookup', relation: 'directLines', column: 'type', ofMany: 'latest', orderByStrategy: 'join')),
+    ];
+    foreach ($throwChecks as $label => $call) {
+        $threw = false;
+        try {
+            $call();
+        } catch (InvalidArgumentException) {
+            $threw = true;
+        }
+        if (! $threw) {
+            $throwsOk = false;
+            $throwsFailed = $label;
+            break;
+        }
+    }
+    $assert('orderByStrategy rejects typos and explicit join on non-join fields', $throwsOk, $throwsFailed);
     config(['flowfield.order_by_strategy' => 'subquery']);
 
     // -------------------------------------------------------------------------
@@ -1137,6 +1230,13 @@ try {
     $lines[] = "| Memory Limit | `{$env['memory_limit']}` |";
     $lines[] = '| Total Rows | `'.number_format($results['dataset_total_rows']).'` |';
     $lines[] = '| Database Size (seeded / final) | '.$fmtBytes($results['disk_measurements']['db_after_seed_bytes']).' / '.$fmtBytes($results['disk_measurements']['db_final_bytes']).' |';
+    $totalLoggedQueries = 0;
+    foreach ($s as $scenarioData) {
+        if (isset($scenarioData['query_count']) && is_int($scenarioData['query_count'])) {
+            $totalLoggedQueries += $scenarioData['query_count'];
+        }
+    }
+    $lines[] = "| Total SQL Queries Logged (measured scenarios) | `".number_format($totalLoggedQueries).'` |';
     $lines[] = "| Total Runtime | `{$results['total_run']['wall_ms']} ms` |";
     $lines[] = '';
     $lines[] = '## Dataset Row Counts';
@@ -1199,8 +1299,15 @@ try {
     $lines[] = '## Side-by-Side Comparisons';
     $lines[] = '';
     $lines[] = '- **Unindexed vs composite-indexed `orderByFlowField(latest_entry_type)`**: '
-        ."`{$s['s01b_lookup_orderby_unindexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_unindexed']['total_sql_ms']} ms SQL) vs "
-        ."`{$s['s01b_lookup_orderby_indexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_indexed']['total_sql_ms']} ms SQL).";
+        ."`{$s['s01b_lookup_orderby_unindexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_unindexed']['query_count']} queries, {$s['s01b_lookup_orderby_unindexed']['total_sql_ms']} ms SQL) vs "
+        ."`{$s['s01b_lookup_orderby_indexed']['wall_ms']} ms` ({$s['s01b_lookup_orderby_indexed']['query_count']} queries, {$s['s01b_lookup_orderby_indexed']['total_sql_ms']} ms SQL).";
+    $lines[] = '- **`orderByStrategy` precedence (`has_many_sum`, 20 rows)**: '
+        ."config `subquery`: `{$s['s07_order_has_many_sum']['query_count']} queries / {$s['s07_order_has_many_sum']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum']['wall_ms']} ms`; "
+        ."config `join`: `{$s['s07_order_has_many_sum_join']['query_count']} queries / {$s['s07_order_has_many_sum_join']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_join']['wall_ms']} ms`; "
+        ."attr `join` (over config `subquery`): `{$s['s07_order_has_many_sum_attr_join']['query_count']} queries / {$s['s07_order_has_many_sum_attr_join']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_attr_join']['wall_ms']} ms`; "
+        ."attr `subquery` (over config `join`): `{$s['s07_order_has_many_sum_attr_subquery']['query_count']} queries / {$s['s07_order_has_many_sum_attr_subquery']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_attr_subquery']['wall_ms']} ms`; "
+        ."scope `join` (over attr+config `subquery`): `{$s['s07_order_has_many_sum_scope_join']['query_count']} queries / {$s['s07_order_has_many_sum_scope_join']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_scope_join']['wall_ms']} ms`; "
+        ."scope `subquery` (over attr+config `join`): `{$s['s07_order_has_many_sum_scope_subquery']['query_count']} queries / {$s['s07_order_has_many_sum_scope_subquery']['total_sql_ms']} ms SQL / {$s['s07_order_has_many_sum_scope_subquery']['wall_ms']} ms`.";
     $lines[] = '- **`auto_warm: false` vs `true` (7 writes)**: '
         ."`{$s['s08_writes_autowarm_off']['wall_ms']} ms` ({$s['s08_writes_autowarm_off']['query_count']} queries) vs "
         ."`{$s['s08_writes_autowarm_on']['wall_ms']} ms` ({$s['s08_writes_autowarm_on']['query_count']} queries).";
@@ -1208,8 +1315,8 @@ try {
         ."`{$s['s09_multihop_depth_0']['wall_ms']} ms` ({$s['s09_multihop_depth_0']['query_count']} queries) vs "
         ."`{$s['s09_multihop_depth_5']['wall_ms']} ms` ({$s['s09_multihop_depth_5']['query_count']} queries).";
     $lines[] = '- **Mass writes (100 rows): unbatched vs `FlowFieldBatch::defer()`**: '
-        ."`{$s['s10_mass_unbatched_100']['wall_ms']} ms` (tag_flush={$s['s10_mass_unbatched_100']['cache']['tag_flush']}) vs "
-        ."`{$s['s10_mass_batch_defer_100']['wall_ms']} ms` (tag_flush={$s['s10_mass_batch_defer_100']['cache']['tag_flush']}).";
+        ."`{$s['s10_mass_unbatched_100']['wall_ms']} ms` ({$s['s10_mass_unbatched_100']['query_count']} queries, tag_flush={$s['s10_mass_unbatched_100']['cache']['tag_flush']}) vs "
+        ."`{$s['s10_mass_batch_defer_100']['wall_ms']} ms` ({$s['s10_mass_batch_defer_100']['query_count']} queries, tag_flush={$s['s10_mass_batch_defer_100']['cache']['tag_flush']}).";
     $lines[] = '- **`scopeWithFlowFields()` scaling (5 fields)**: '
         ."N=10: `{$s['s06_with_flow_fields_n10']['query_count']} queries / {$s['s06_with_flow_fields_n10']['wall_ms']} ms`, "
         ."N=50: `{$s['s06_with_flow_fields_n50']['query_count']} queries / {$s['s06_with_flow_fields_n50']['wall_ms']} ms`, "
@@ -1218,14 +1325,14 @@ try {
         ."`{$s['s06b_extended_batch_100']['query_count']} queries / {$s['s06b_extended_batch_100']['wall_ms']} ms` ({$s['s06b_extended_batch_100']['total_sql_ms']} ms SQL).";
     $lines[] = "- **Artisan `flowfield:warm` / `flowfield:flush` ({$itemCount} items, file cache)**: "
         ."warm `{$s[$warmKey]['wall_ms']} ms` ({$s[$warmKey]['query_count']} queries, {$s[$warmKey]['file_cache_after']['files']} files, ".$fmtBytes($s[$warmKey]['file_cache_after']['bytes']).'), '
-        ."flush `{$s[$flushKey]['wall_ms']} ms` ({$s[$flushKey]['file_cache_after']['files']} files remaining).";
+        ."flush `{$s[$flushKey]['wall_ms']} ms` ({$s[$flushKey]['query_count']} queries, {$s[$flushKey]['file_cache_after']['files']} files remaining).";
     if ($hasRedis) {
         $lines[] = '- **Redis mass writes (100 rows): unbatched vs `FlowFieldBatch::defer()`**: '
-            ."`{$s['s13_redis_mass_unbatched_100']['wall_ms']} ms` (tag_flush={$s['s13_redis_mass_unbatched_100']['cache']['tag_flush']}) vs "
-            ."`{$s['s13_redis_mass_batch_defer_100']['wall_ms']} ms` (tag_flush={$s['s13_redis_mass_batch_defer_100']['cache']['tag_flush']}).";
+            ."`{$s['s13_redis_mass_unbatched_100']['wall_ms']} ms` ({$s['s13_redis_mass_unbatched_100']['query_count']} queries, tag_flush={$s['s13_redis_mass_unbatched_100']['cache']['tag_flush']}) vs "
+            ."`{$s['s13_redis_mass_batch_defer_100']['wall_ms']} ms` ({$s['s13_redis_mass_batch_defer_100']['query_count']} queries, tag_flush={$s['s13_redis_mass_batch_defer_100']['cache']['tag_flush']}).";
         $lines[] = "- **Artisan `flowfield:warm` / `flowfield:flush` ({$itemCount} items, Redis cache)**: "
             ."warm `{$s['s13_redis_artisan_warm_items']['wall_ms']} ms` ({$s['s13_redis_artisan_warm_items']['query_count']} queries) vs "
-            ."flush `{$s['s13_redis_artisan_flush_items']['wall_ms']} ms` (tag_flush={$s['s13_redis_artisan_flush_items']['cache']['tag_flush']}).";
+            ."flush `{$s['s13_redis_artisan_flush_items']['wall_ms']} ms` ({$s['s13_redis_artisan_flush_items']['query_count']} queries, tag_flush={$s['s13_redis_artisan_flush_items']['cache']['tag_flush']}).";
     }
     $lines[] = '';
     $lines[] = '## EXPLAIN Output (orderByFlowField)';

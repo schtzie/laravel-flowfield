@@ -227,7 +227,7 @@ composer test
 composer lint:check
 ```
 
-Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `301 tests, 1,120 assertions` passing, `66 / 66` cross-database smoke checks passing on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6`, and `composer lint:check` (Laravel Pint) passing cleanly.
+Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `307 tests, 1,152 assertions` passing, `66 / 66` cross-database smoke checks passing on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6`, and `composer lint:check` (Laravel Pint) passing cleanly.
 
 ## Based on
 
