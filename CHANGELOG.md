@@ -1,93 +1,162 @@
 # Changelog
 
-All notable changes to `laravel-flowfield` will be documented in this file.
+All notable changes to `schtzie/laravel-flowfield` are documented in this file.
 
-## 1.0.0 - 2026-09-04
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Version dates match the published GitHub releases and tags.
+
+## [Unreleased]
+
+## [1.2.1] - 2026-12-28
+
+`v1.2.1: PHPStan level max, multi-DB/Redis integration CI, and README banners`
+
+Changes merged on `main` since `v1.2.0` (`57e02dc...00ba8a1`; `7` commits including PR #2 and PR #3).
 
 ### Added
 
-#### New FlowField Types
-- **`lookup` FlowField** — the 7th Navision type. Fetches a single column value from a related record via `->value($column)`. Returns `null` when no related record exists. Cached identically to aggregate FlowFields and invalidated on write.
-
-#### One-of-Many (`ofMany` parameter)
-- New `ofMany` parameter on `#[FlowField]` for declaring "pick one record from many" lookups **without a separate relation method**. Converts the `hasMany` relation to `hasOneOfMany` internally.
-  - `ofMany: 'latest'` → `hasOne()->latestOfMany()` (newest by primary key)
-  - `ofMany: 'oldest'` → `hasOne()->oldestOfMany()` (oldest by primary key)
-  - `ofMany: 'max'` → `hasOne()->ofMany($column, 'max')` (highest value)
-  - `ofMany: 'min'` → `hasOne()->ofMany($column, 'min')` (lowest value)
-  - `ofMany: ['col', 'agg']` → `hasOne()->ofMany($col, $agg)` (custom aggregate column)
-
-#### Advanced `where` Filtering
-- **Comparison operators** in `where` conditions: `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`
-  ```php
-  where: ['amount' => ['>', 0]]
-  where: ['reference' => ['like', 'INV-%']]
-  ```
-- **`between`** operator:
-  ```php
-  where: ['amount' => ['between', 100, 999]]
-  ```
-- **`whereNull`** — pass `null` as the value:
-  ```php
-  where: ['voided_at' => null]   // WHERE voided_at IS NULL
-  ```
-- **`whereNotNull`** — use the `not_null` keyword:
-  ```php
-  where: ['voided_at' => ['not_null']]  // WHERE voided_at IS NOT NULL
-  ```
-
-#### Distinct Count
-- New `distinct: bool` parameter on `#[FlowField]`. When `true` on a `count` field, generates `COUNT(DISTINCT column)` instead of `COUNT(column)`:
-  ```php
-  #[FlowField(method: 'count', relation: 'movements', column: 'type', distinct: true)]
-  ```
-
-#### No-Cache Mode
-- `ttl: 0` now fully disables caching for a specific FlowField. The value is always calculated fresh from the database on every access — never stored in or read from cache. Useful for real-time dashboards or fields updated by raw SQL.
-
-#### Bulk Access
-- New `getFlowFieldValues(string ...$fields): array` method on `HasFlowFields`. Returns all (or specified) FlowField values as an associative array. Cache behaviour is identical to normal attribute access.
-  ```php
-  $customer->getFlowFieldValues();                        // all fields
-  $customer->getFlowFieldValues('balance', 'entry_count'); // specific fields
-  ```
-
-#### Polymorphic Relation Support
-- **`morphMany` / `morphOne` aggregates** — all FlowField types (`sum`, `count`, `avg`, `min`, `max`, `exists`, `lookup`) now work correctly on polymorphic parent models. Laravel's morph-type constraint is automatically applied — counts and sums are isolated per morph type.
-- **`morphFlowFieldTargets` property** on `InvalidatesFlowFields` — enables polymorphic child models to invalidate their morph parent's FlowFields automatically:
-  ```php
-  protected array $morphFlowFieldTargets = ['commentable'];
-  // Resolves commentable_type + commentable_id at runtime
-  ```
-  - Supports standard naming convention (`'commentable'`) and explicit column-pair syntax (`['type' => 'col', 'id' => 'col']`)
-  - Handles **morph parent reassignment** — invalidates both old and new parent when the morph target changes
-  - Smart invalidation applies: irrelevant column updates are skipped
-
-### Fixed
-
-- **`orderByFlowField()` with polymorphic relations** — the correlated subquery now includes the morph-type constraint (`WHERE commentable_type = ?`), preventing aggregate bleed across different morph parent types (e.g., Post comments were previously mixing with Video comments).
+- PHPStan `level: max` static analysis (`phpstan/phpstan: ^2.0`, `phpstan.neon.dist`, and `composer analyse`), chosen over Larastan so the Laravel 10 to 13 and `prefer-lowest` CI matrix stays compatible (PR #2, PR #3).
+- External-service integration test suite (`tests/Integration/ExternalServicesTest.php`, `647` lines, `4 tests, 52 assertions` per engine), run via `composer test:integration` and excluded from `phpunit.xml` so `composer test` stays service-free; skips cleanly when `FLOWFIELD_IT_DB_DRIVER` is unset (PR #2, PR #3).
+- Covers aggregates, filters, `distinct`, `ofMany`, strict-mode `GROUP BY` `calculateBatch()` without `pivot_*` leakage, `orderByFlowField()` `subquery` and `join` parity, `HasManyThrough` fallback, live Redis tagged invalidation (`l1_cache: false`, `cache.ttl => 0`), transaction rollback, multi-hop relay `auto_warm`, and custom `MorphPivot` attach/detach.
+- GitHub Actions `integration` job (`Integration (MySQL, MariaDB, PostgreSQL, Redis)`) with health checks and existing SHA-pinned actions: MySQL `8.4` (`3308:3306`), MariaDB `12.3` (`3306:3306`), PostgreSQL `18` (`5432:5432`), and Redis `7` (`6379:6379`) (PR #2, PR #3).
+- Light and dark README banners (`docs/images/banner-readme-light.{png,svg}` at `42,616 B`, `docs/images/banner-readme-dark.{png,svg}` at `41,963 B`, `1500x500`, wired via `<picture>` with `width="100%"` to preserve the `3:1` aspect ratio on GitHub) and a full-bleed `1280x640` GitHub social preview asset (`docs/images/banner-social-preview.{png,svg}` at `37,492 B`).
 
 ### Changed
 
-- `#[FlowField]` attribute now has two additional parameters: `distinct` (bool, default `false`) and `ofMany` (string|array|null, default `null`).
-- `FlowFieldDefinition` constructor updated to include `distinct` and `ofMany` fields.
+- Hardened type narrowing and runtime guards across `src/` for PHPStan `level: max`:
+  - `FlowFieldCalculator`: added `resolveRelation()` to validate Eloquent `Relation` returns (throws `InvalidArgumentException` otherwise), narrowed keys to `int|string`, and cast `count` values with `is_numeric()`.
+  - `FlowFieldCache`: switched `static::CACHE_MISS` to `self::CACHE_MISS`, added `protected static` config helpers (`cachePrefix()`, `defaultConnectionName()`, `configuredStoreName()` supporting `string|UnitEnum|null`), required `int|string` model keys, typed `TaggedCache` for `flush()`, annotated definition arrays, and guarded `l1_max_entries` with `is_numeric()`.
+  - `FlowFieldDefinition`: added `@phpstan-consistent-constructor` and validated `'date'` operator values to accept only `string|DateTimeInterface|null` (throws `InvalidArgumentException` on exact `'date'`, returns `false` otherwise).
+  - `FlowFieldBatch`: guarded `$parent` with `instanceof Model`.
+  - `BaseFlowFieldCommand`, `FlowFieldFlushCommand`, and `FlowFieldWarmCommand`: narrowed argument, option, model, key, and connection types while preserving `string|int` `--id` inputs, checked `is_subclass_of(Model::class)` during discovery, and used `Illuminate\Support\Collection` with `$instance->newQuery()`.
+  - Kept `declare(strict_types=1)` disabled to preserve dynamic coercion from PDO, Artisan options, and environment values.
+- Kept PHPStan ignores narrow: `trait.unused` on `src/Concerns/*`, four Illuminate interface/trait methods unavailable without Larastan (`Repository::tags()`, `Model::getFlowFieldDefinitions()` in `FlowFieldCache` and `FlowFieldWarmCommand`, `ConnectionInterface::afterCommit()`, `Model::find()`), and one `Query\Builder::selectRaw()` `literal-string` ignore in `FlowFieldCalculator` (validated via `COLUMN_IDENTIFIER_REGEX` and `grammar->wrap()`).
+- Renamed the CI `lint` job to `Code style & static analysis` in `.github/workflows/tests.yml`.
+- Updated `README.md` (`composer analyse`, PHPStan `level: max` result, link to `CONTRIBUTING.md#integration-tests`) and `CONTRIBUTING.md` (concise `Static Analysis` and `Integration Tests` sections with a runnable example, table-drop and Redis `flushdb()` warning for default DB `15`, and links to `ExternalServicesTest.php` and `.github/workflows/tests.yml`).
 
-### Infrastructure
+### Verification Notes
 
-- Laravel 13 support added.
-- `laravel/pint` added as a dev dependency for enforcing PSR-12 / Laravel code style.
-- `pint.json` configuration added.
+- `composer analyse` (PHPStan `level: max`, `13/13` files): `[OK] No errors`.
+- `composer lint:check` (Laravel Pint): `passed`.
+- `composer test` (PHP `8.4.28` / PHPUnit `12.5.51`): `338 tests, 1,306 assertions`.
+- `composer test:integration`: MariaDB `12.3.4` + Redis `7.4.12` (`4 tests, 52 assertions`) and PostgreSQL `18.6` + Redis `7.4.12` (`4 tests, 52 assertions`).
+- MySQL `8.4` is not installed locally and runs for the first time in GitHub Actions; upload `docs/images/banner-social-preview.png` manually in GitHub **Settings > General > Social preview**.
 
----
+## [1.2.0] - 2026-12-27
 
-## 1.0.0 - 2026-03-17
+`v1.2.0: orderByStrategy overrides, centralized TTL resolution, modular docs, and 20M benchmarks`
 
-- Initial release
-- `#[FlowField]` attribute for declaring aggregate fields
-- `HasFlowFields` trait with cache-backed attribute resolution
-- `InvalidatesFlowFields` trait with automatic cache invalidation
-- Support for `sum`, `count`, `avg`, `min`, `max`, `exists` aggregations
-- `withFlowFields()` scope for eager computation
-- `orderByFlowField()` scope for sorting by aggregate values
-- `flowfield:warm` and `flowfield:flush` artisan commands
-- Works with any Laravel cache driver
+### Added
+
+- Per-attribute `orderByStrategy` parameter on `#[FlowField]` and `FlowFieldDefinition` (`'subquery'`, `'join'`, or `null`) plus optional 3rd `$orderByStrategy` argument on `scopeOrderByFlowField()`. Precedence: scope argument > attribute > `config('flowfield.order_by_strategy')` > `'subquery'`.
+- `FlowFieldCache::resolveTtl(?int $ttl = null): ?int` to centralize attribute-to-config TTL resolution and reject negative or non-integer values with `InvalidArgumentException`.
+- Cached `20,046,720`-row benchmark harness in `BenchDriver` with manifest validation (`--seed-dir`, `--seed-db`, `--fresh-seed`), workload scaling (`--scale=small|medium|20m`), `s08b_relationship_writes`, `s08c_morph_pivot_writes`, SQL query hit counts, and deterministic `->orderBy('id')` parity tie-breakers.
+- Modular documentation under `docs/` (`README.md`, `getting-started.md`, `attributes-and-filtering.md`, `queries-and-api-resources.md`, `relationships-and-invalidation.md`, `configuration-and-octane.md`, `use-cases-and-limitations.md`, and `benchmarks.md`) plus three Mermaid architecture diagrams in `README.md`.
+- `tests/Feature/ConfigurationBehaviorTest.php` (`24 tests, 131 assertions` covering all 10 `config/flowfield.php` keys, multi-config combinations, and 2-hop / 3+ hop nested hierarchies), `OrderByStrategyOverrideTest.php`, `RelationshipWriteInvalidationTest.php`, and targeted TTL unit/feature tests.
+
+### Changed
+
+- Applied `resolveTtl()` across `FlowFieldCache::put()`, `remember()`, `filterCacheableDefinitions()`, `HasFlowFields::calcFlowFields()`, and `FlowFieldWarmCommand`, so global `config('flowfield.cache.ttl') = 0` fully bypasses L1 and L2 (positive field overrides still cache) and `calcFlowFields()` skips `ttl: 0` fields before running SQL.
+- Updated `README.md`, `docs/queries-and-api-resources.md`, and `docs/relationships-and-invalidation.md` to clarify `warmBatch()` / `calcFlowFields()` always recompute SQL, document the recommended 3+ hop pattern with calling rules and `l1_max_entries` FIFO caveats, and publish `20,046,720`-row `medium` benchmark reports for both local container (`8` cores, `5,908.02 MB` RAM, PHP `8.4.28`, Redis `7.4.12`) and Linux VPS (`2` vCPU, `1,935.65 MB` RAM, PHP `8.6.1`, Redis `8.12.2`). All six runs passed `73 / 0` assertions (`4,992` logged SQL queries).
+
+### Fixed
+
+- Added `InvalidatesFlowFields::resolveMorphTypeAttribute()` to fall back to `MorphPivot::$morphClass` via `ReflectionProperty` when Laravel `10.0.0` omits the morph type column from `detach()` attributes.
+- Cleared pending Laravel 10 `retrieved` fallback state via `FlowFieldCache::clearPendingRetrievedFallbacks()` before plain warm-cache reads in `ConfigurationBehaviorTest`.
+- Fixed a single-quote Pint style issue in `benchmarks/run.php`.
+
+### Upgrade Notes
+
+- Explicit `'join'` on `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, or `HasOneThrough` now throws `InvalidArgumentException`. Global `config('flowfield.order_by_strategy') = 'join'` continues falling back to `'subquery'`.
+- Negative or non-integer TTL values throw `InvalidArgumentException`. Global `cache.ttl => 0` disables caching for fields inheriting `null` while event-driven `invalidateAll()` still attempts L2 cleanup for stale keys or positive overrides.
+- On Laravel 10, call `FlowFieldCache::clearPendingRetrievedFallbacks()` before later plain queries in the same request when a preceding `withFlowFields()` query should not re-trigger `calcFlowFields()`.
+- Seed cache misses and `--fresh-seed` in PostgreSQL benchmarks run `DROP DATABASE` / `CREATE DATABASE` via `dbname=postgres`, so `--username` needs database ownership plus `CREATEDB` (or superuser `postgres`).
+
+## [1.1.0] - 2026-12-26
+
+`v1.1.0: Extended Aggregates, Grouped Batching, Octane Support, and Hardened Invalidation`
+
+### Added
+
+- `doesnt_exist` method, `average` alias for `avg`, and `distinct: true` on `sum`, `avg`, and `average` across `calculate()`, `calculateMany()`, `calculateBatch()`, and `orderByFlowField()` (`subquery` and `join`).
+- `not_in`, `not_between`, and `date` (2-argument and 3-argument forms) `where` operators with strict arity validation and `whereIn` fallback preservation.
+- Grouped `calculateBatch()` / `withFlowFields()` batching for `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` using strict-mode-safe `GROUP BY` queries with zero `pivot_*` column leakage and explicit morph-type isolation.
+- `fail_open` cache fallback with `Log::warning()`, `FlowFieldBatch::defer()` / `record()` for bulk and mass-query writes, `FlowFieldCache::invalidateMany()`, multi-hop invalidation (`max_invalidation_depth`), and cycle protection (`A <-> B`).
+- Bounded in-request L1 cache (`l1_cache`, `l1_max_entries`), `FlowFieldCache::flushL1()`, and opt-in derived-table `LEFT JOIN ... GROUP BY` sorting via `order_by_strategy: 'join'` for `HasOneOrMany` and `MorphOneOrMany` aggregates.
+- Native Laravel Octane listener `Schtzie\FlowField\Listeners\ResetFlowFieldState` registered automatically on `RequestReceived`, `TaskReceived`, `TickReceived`, and `OperationTerminated` when `laravel/octane` is installed.
+- Multi-database `2,268,820`-row `medium` benchmarks across SQLite `3.54.1`, MariaDB `12.3.4`, PostgreSQL `18.6`, and Redis `7.4.12`, plus API Resources (`JsonResource`), Octane, pivot invalidation, relationship matrix, and performance configuration docs.
+
+### Changed
+
+- Consolidated shared helpers across `FlowFieldCalculator`, `BaseFlowFieldCommand`, `InvalidatesFlowFields`, and `FlowFieldCache`, and restored `FlowFieldCache::warm()` validation (`InvalidArgumentException` on unpersisted models) and single-model non-`GROUP BY` behavior.
+- Hardened `.github/workflows/tests.yml` (read-only permissions, concurrency, SHA-pinned actions, `prefer-lowest` matrix, lint/audit job), added PHP `8.6` matrix leg for Laravel `13`, and raised PHPUnit requirement to `^10.1`.
+
+### Fixed
+
+- Short-circuited unresolved `MorphTo` relations in `FlowFieldCalculator::isUnresolvedMorphTo()` to prevent Laravel 10 `SQLSTATE[HY000]: no such column` errors.
+- Scoped Laravel 10 `withFlowFields()` `retrieved` fallback per event dispatcher using a `WeakMap` in `FlowFieldCache` to prevent listener stacking across requests.
+- Preserved `removedScopes()` and base relation `wheres` / bindings in `calculateOfMany()` and `orderByFlowField()` for `BelongsToMany`, `HasManyThrough`, and `HasOneThrough` (fixing `SoftDeletes` consistency).
+- Hardened cache safety: tagged single-field invalidation, root-tag `FlowFieldCache::flush()` (throwing `LogicException` on untagged stores even with `fail_open`), connection-scoped encoded keys (`%` and `:`), null primary key guards, `FlowFieldCache::resetMemoizedState()`, `DB::afterCommit()` deferral, and `doesnt_exist` handling in `InvalidatesFlowFields::getAffectedFields()`.
+- Resolved `Relation::morphMap()` aliases via `Relation::getMorphedModel()`, validated column identifiers inside `buildAggregateFragment()`, wrapped columns via the query grammar, and aliased self-referencing subqueries in `orderByFlowField()`.
+- Hardened `flowfield:warm` and `flowfield:flush` (`--id=0`, requiring a model with `--id`, validating `--field`, propagating exit codes, skipping `ttl: 0` on warm, and chunking via `chunkById(200)`).
+
+### Upgrade Notes
+
+- Republish or merge the new `config/flowfield.php` keys if you published the file earlier: `fail_open`, `max_invalidation_depth`, `l1_cache`, `l1_max_entries`, and `order_by_strategy`.
+- `FlowFieldCache::flush()` throws `LogicException` on untagged stores to avoid wiping unrelated entries; use `php artisan flowfield:flush` instead.
+- Set `FLOWFIELD_L1_CACHE=false` on Swoole coroutine mode and avoid `FlowFieldBatch::defer()` across coroutine yields.
+
+## [1.0.1] - 2026-09-05
+
+`v1.0.1: Fix Laravel 10 compatibility & Upgrade GitHub Actions to Node 24`
+
+### Fixed
+
+- Fixed `BadMethodCallException: Call to undefined method Builder::afterQuery()` on Laravel 10.x by falling back to the model's `retrieved` event in `scopeWithFlowFields()`.
+
+### Changed
+
+- Upgraded `actions/checkout` and `actions/cache` to `v5` for GitHub Actions Node 24 runners.
+- Added `--dev` to `composer require` and set `COMPOSER_NO_AUDIT=1` and `COMPOSER_NO_BLOCKING=1` across CI matrix legs.
+
+## [1.0.0] - 2026-09-04
+
+First release of the `schtzie/laravel-flowfield` fork of [openplain/laravel-flowfield](https://github.com/openplain/laravel-flowfield).
+
+### Added
+
+- `lookup` FlowField (the 7th Navision type) fetching a single column via `->value($column)` and returning `null` when no related record exists.
+- `ofMany` parameter on `#[FlowField]` for inline one-of-many lookups (`'latest'`, `'oldest'`, `'max'`, `'min'`, or `['col', 'agg']`).
+- Polymorphic relation support (`morphMany` / `morphOne`) with `morphFlowFieldTargets` on `InvalidatesFlowFields` (including morph parent reassignment invalidation).
+- Advanced `where` operators: `>`, `<`, `>=`, `<=`, `!=`, `<>`, `like`, `between`, `null` (`whereNull`), and `['not_null']` (`whereNotNull`).
+- `distinct: true` on `#[FlowField]` for `COUNT(DISTINCT column)`.
+- `ttl: 0` no-cache mode for individual FlowFields.
+- `getFlowFieldValues(string ...$fields): array` bulk accessor on `HasFlowFields`.
+- Laravel 13 support, `laravel/pint` (`pint.json`), and GitHub Actions CI matrix across PHP `8.1` to `8.5` and Laravel `10` to `13`.
+
+### Changed
+
+- Renamed package from `openplain/laravel-flowfield` to `schtzie/laravel-flowfield` and namespace from `Openplain\FlowField` to `Schtzie\FlowField`.
+- Added `distinct` and `ofMany` parameters to `#[FlowField]` and `FlowFieldDefinition`.
+
+### Fixed
+
+- Added the morph-type constraint to correlated subqueries in `orderByFlowField()` for polymorphic relations.
+
+## Upstream Initial Release (`openplain/laravel-flowfield`) - 2026-03-17
+
+Original baseline commit (`2066577`) prior to the `schtzie/laravel-flowfield` fork:
+
+- `#[FlowField]` attribute for declaring aggregate fields.
+- `HasFlowFields` trait with cache-backed attribute resolution.
+- `InvalidatesFlowFields` trait with automatic cache invalidation.
+- `sum`, `count`, `avg`, `min`, `max`, and `exists` aggregations.
+- `withFlowFields()` and `orderByFlowField()` query scopes.
+- `flowfield:warm` and `flowfield:flush` Artisan commands.
+- Support for any Laravel cache driver.
+
+[Unreleased]: https://github.com/schtzie/laravel-flowfield/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/schtzie/laravel-flowfield/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/schtzie/laravel-flowfield/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/schtzie/laravel-flowfield/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/schtzie/laravel-flowfield/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/schtzie/laravel-flowfield/releases/tag/v1.0.0
