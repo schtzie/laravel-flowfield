@@ -50,6 +50,28 @@ composer lint:check
 
 All pull requests must pass Pint checks.
 
+### Static Analysis
+
+Run PHPStan (`phpstan.neon.dist`, `level: max` across `src` and `config`):
+
+```bash
+composer analyse
+```
+
+All pull requests must pass `composer analyse` with no errors.
+
+### Integration Tests
+
+`tests/Integration/ExternalServicesTest.php` tests real MySQL, MariaDB, PostgreSQL, and Redis instances (requiring `pdo_mysql` / `pdo_pgsql` and `phpredis`). It is excluded from `phpunit.xml` so `composer test` stays service-free, and it skips cleanly when `FLOWFIELD_IT_DB_DRIVER` is unset.
+
+```bash
+FLOWFIELD_IT_DB_DRIVER=pgsql \
+FLOWFIELD_IT_DB_PASSWORD=secret \
+composer test:integration
+```
+
+Use a dedicated database and Redis DB index: `tearDown()` drops tables in `FLOWFIELD_IT_DB_DATABASE` and runs `flushdb()` on `FLOWFIELD_IT_REDIS_DB` (default `15`). See [tests/Integration/ExternalServicesTest.php](tests/Integration/ExternalServicesTest.php) for all `FLOWFIELD_IT_*` variables and defaults, and [.github/workflows/tests.yml](.github/workflows/tests.yml) for CI examples.
+
 ### Testing Your Changes
 
 To test changes in a real Laravel application, add a path repository to your test app's `composer.json`:

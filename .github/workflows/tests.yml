@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Code style
+    name: Code style & static analysis
     runs-on: ubuntu-latest
 
     steps:
