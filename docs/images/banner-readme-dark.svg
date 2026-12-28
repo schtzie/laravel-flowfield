@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 500" width="1500" height="500" role="img" aria-labelledby="title">
+  <title id="title">Laravel FlowField</title>
+  <rect x="0.75" y="0.75" width="1498.5" height="498.5" rx="24" fill="#141210" stroke="#2E2823" stroke-width="1.5"/>
+  <g font-family="Avenir Next, Helvetica Neue, Arial, sans-serif">
+    <text x="118" y="204" fill="#C4B9AB" font-size="32" font-weight="500" letter-spacing="1.8">Laravel</text>
+    <text x="115" y="298" fill="#F5F0E8" font-size="100" font-weight="700" letter-spacing="-2.6">FlowField</text>
+  </g>
+  <path d="M 793.97 189.87 A 68.1 68.1 0 0 1 793.97 310.13" fill="none" stroke="#4A4139" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M 833.8 226.08 C 1033.17 226.08, 1099.63 98.0, 1308.5000000000002 98.0" fill="none" stroke="#544B42" stroke-width="2.0" stroke-opacity="0.56" stroke-linecap="round"/>
+  <circle cx="1308.5000000000002" cy="98.0" r="2.2" fill="#544B42" fill-opacity="0.71"/>
+  <rect x="1325.1" y="91.35" width="60.9" height="13.3" rx="3.5" fill="#433B33" fill-opacity="0.95"/>
+  <path d="M 833.8 233.97 C 1014.86 233.97, 1075.22 148.16, 1264.9 148.16" fill="none" stroke="#7A6E62" stroke-width="2.2" stroke-opacity="0.78" stroke-linecap="round"/>
+  <circle cx="1264.9" cy="148.16" r="2.2" fill="#7A6E62" fill-opacity="0.93"/>
+  <rect x="1281.5" y="141.51" width="104.5" height="13.3" rx="3.5" fill="#665A4E" fill-opacity="0.95"/>
+  <path d="M 833.8 242.11 C 1027.04 242.11, 1091.46 199.84, 1293.9 199.84" fill="none" stroke="#544B42" stroke-width="2.2" stroke-opacity="0.64" stroke-linecap="round"/>
+  <circle cx="1293.9" cy="199.84" r="2.2" fill="#544B42" fill-opacity="0.79"/>
+  <rect x="1310.5" y="193.19" width="75.5" height="13.3" rx="3.5" fill="#433B33" fill-opacity="0.95"/>
+  <path d="M 833.8 250.0 C 1005.12 250.0, 1062.22 250.0, 1241.7000000000003 250.0" fill="none" stroke="#EB4637" stroke-width="3.0" stroke-opacity="1.0" stroke-linecap="round"/>
+  <circle cx="1241.7000000000003" cy="250.0" r="2.8" fill="#EB4637" fill-opacity="1.00"/>
+  <rect x="1258.3" y="243.35" width="127.7" height="13.3" rx="3.5" fill="#EB4637" fill-opacity="0.96"/>
+  <path d="M 833.8 257.89 C 1020.95 257.89, 1083.34 300.16, 1279.4 300.16" fill="none" stroke="#7A6E62" stroke-width="2.2" stroke-opacity="0.7" stroke-linecap="round"/>
+  <circle cx="1279.4" cy="300.16" r="2.2" fill="#7A6E62" fill-opacity="0.85"/>
+  <rect x="1296.0" y="293.51" width="90.0" height="13.3" rx="3.5" fill="#433B33" fill-opacity="0.95"/>
+  <path d="M 833.8 266.03 C 1030.74 266.03, 1096.38 351.84, 1302.7000000000003 351.84" fill="none" stroke="#544B42" stroke-width="2.0" stroke-opacity="0.58" stroke-linecap="round"/>
+  <circle cx="1302.7000000000003" cy="351.84" r="2.2" fill="#544B42" fill-opacity="0.73"/>
+  <rect x="1319.3" y="345.19" width="66.7" height="13.3" rx="3.5" fill="#433B33" fill-opacity="0.95"/>
+  <path d="M 833.8 273.92 C 1017.3 273.92, 1078.46 402.0, 1270.7000000000003 402.0" fill="none" stroke="#7A6E62" stroke-width="2.2" stroke-opacity="0.82" stroke-linecap="round"/>
+  <circle cx="1270.7000000000003" cy="402.0" r="2.2" fill="#7A6E62" fill-opacity="0.97"/>
+  <rect x="1287.3" y="395.35" width="98.7" height="13.3" rx="3.5" fill="#665A4E" fill-opacity="0.95"/>
+  <rect x="705.9" y="214.1" width="92" height="92" rx="20.2" fill="none" stroke="#4A4139" stroke-width="1.5"/>
+  <rect x="716" y="204" width="92" height="92" rx="20.2" fill="#EB4637"/>
+  <rect x="739.0" y="228.6" width="46.0" height="7.8" rx="3.9" fill="#141210"/>
+  <rect x="739.0" y="246.1" width="33.1" height="7.8" rx="3.9" fill="#141210"/>
+  <rect x="739.0" y="263.6" width="22.1" height="7.8" rx="3.9" fill="#141210"/>
+</svg>
