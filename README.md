@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-readme-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-readme-light.png">
-    <img src="docs/images/banner-readme-light.png" alt="Laravel FlowField" width="1500" height="500">
+    <img src="docs/images/banner-readme-light.png" alt="Laravel FlowField" width="100%">
   </picture>
 </p>
 
