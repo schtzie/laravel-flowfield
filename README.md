@@ -224,10 +224,13 @@ On the `20,046,720`-row `medium` benchmark (`73 / 0` assertions and `4,992` logg
 
 ```bash
 composer test
+composer analyse
 composer lint:check
 ```
 
-Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `338 tests, 1,306 assertions` passing, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
+Verified locally on PHP `8.4.28` / PHPUnit `12.5.51`: `338 tests, 1,306 assertions` passing, `composer analyse` (PHPStan `level: max`, `13/13` files) passing with no errors, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
+
+External-service integration tests live in `tests/Integration/ExternalServicesTest.php` and run via `composer test:integration` (excluded from `phpunit.xml` so `composer test` stays service-free; skips cleanly when `FLOWFIELD_IT_DB_DRIVER` is unset). See [CONTRIBUTING.md](CONTRIBUTING.md#integration-tests) for usage and safety notes.
 
 ## Based on
 
