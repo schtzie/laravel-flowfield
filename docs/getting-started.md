@@ -139,7 +139,7 @@ $definitions['balance']->orderByStrategy; // null (or 'subquery' / 'join')
 
 ### Direct Cache Helper (`FlowFieldCache`)
 
-`FlowFieldCache` exposes static helpers including `get()`, `put()`, `remember()`, `invalidate()`, `invalidateAll()`, `invalidateMany()`, `warm()`, `warmBatch()`, `flush()`, `flushL1()`, `buildKey()`, `buildKeyFromParts()`, `buildTag()`, `usesFlowFields()`, and `resetMemoizedState()`.
+`FlowFieldCache` exposes static helpers including `get()`, `put()`, `remember()`, `invalidate()`, `invalidateAll()`, `invalidateMany()`, `warm()`, `warmBatch()`, `flush()`, `flushL1()`, `buildKey()`, `buildKeyFromParts()`, `buildTag()`, `usesFlowFields()`, `usesInvalidatesFlowFields()`, and `resetMemoizedState()`.
 
 - `FlowFieldCache::warm()` throws `InvalidArgumentException` on unpersisted `HasFlowFields` models (`getKey() === null`) and uses single-model `calculateMany()` without `GROUP BY`.
 - `FlowFieldCache::flush()` only flushes the FlowField root tag when `tag_based` is `true` and the store supports tags. When `tag_based` is `false` or the store does not support tags, it throws `LogicException` rather than wiping the application's shared cache store.
@@ -159,9 +159,10 @@ FlowFieldCache::invalidate(Customer::class, $customer->id, 'balance');
 FlowFieldCache::invalidateAll(Customer::class, $customer->id);
 FlowFieldCache::invalidateMany(Customer::class, [$customerA->id, $customerB->id]);
 
-// Warm one persisted model (single-model calculateMany) or a batch (GROUP BY)
+// Warm one persisted model (single-model calculateMany) or a batch (GROUP BY; pass true as 3rd arg to skip cached keys)
 FlowFieldCache::warm($customer, ['balance']);
 FlowFieldCache::warmBatch($customers, ['balance', 'entry_count']);
+FlowFieldCache::warmBatch($customers, ['balance', 'entry_count'], onlyMissing: true);
 
 // Clear only in-request L1 values (keeps trait/metadata caches warm)
 FlowFieldCache::flushL1();
@@ -175,18 +176,27 @@ FlowFieldCache::resetMemoizedState();
 
 ## Artisan Commands
 
-Both commands discover concrete `App\Models\*` classes using `HasFlowFields` under `app_path('Models')` and iterate records via `chunkById(200)`. Models outside `app/Models` must be passed explicitly. Both support `--id=0` and reject `--id` when no model argument is supplied.
+All commands discover concrete `HasFlowFields` models using `config('flowfield.model_paths')` (defaulting at runtime to `App\Models\` under `app_path('Models')` when empty; see [Model Discovery Paths](configuration-and-octane.md#model-discovery-paths) for custom paths and `config:cache` notes). `flowfield:warm` and `flowfield:flush` support `--id=0` and reject `--id` when no model argument is supplied.
+
+### Inspect Definitions (`flowfield:list`)
+
+Lists declared FlowFields, resolved TTLs, effective `orderByStrategy`, cache keys, `where` clauses, and `[v2.0 deprecation]` warnings for `v2.0`-deferred definitions (`lookup` + `'*'`, `distinct: true` on non-distinct methods, and `sum`/`avg`/`average` + `'*'`):
+
+```bash
+php artisan flowfield:list
+php artisan flowfield:list "App\Models\Customer" --json
+```
 
 ### Warm Cache
 
-Precomputes and stores cacheable FlowFields (resolved `ttl !== 0`). `flowfield:warm` verifies that a targeted `--id` record exists before warming, skips fields whose resolved TTL is `0` in both full warms (via `warmBatch()`) and `--field` targeted warms, and prints a skipped notice when `--field` resolves to `0`:
+Precomputes and stores cacheable FlowFields (resolved `ttl !== 0`). `flowfield:warm` verifies that a targeted `--id` record exists before warming, skips fields whose resolved TTL is `0`, supports `--missing` to skip entries already present in cache via `warmBatch(..., true)`, and accepts `--chunk=200` to tune chunk size:
 
 ```bash
-# Warm all discovered models in app/Models
+# Warm all discovered models
 php artisan flowfield:warm
 
-# Warm a specific model
-php artisan flowfield:warm "App\Models\Customer"
+# Warm only cache-missing fields in chunks of 500
+php artisan flowfield:warm "App\Models\Customer" --missing --chunk=500
 
 # Warm a specific record (supports --id=0; requires model)
 php artisan flowfield:warm "App\Models\Customer" --id=42
@@ -200,7 +210,7 @@ php artisan flowfield:warm "App\Models\Customer" --field=balance
 Invalidates FlowField cache keys per record without querying unrelated tables or wiping non-FlowField entries. When `--id` is supplied, `flowfield:flush` calls `FlowFieldCache::invalidateAll()` directly without loading the record from the database:
 
 ```bash
-# Invalidate FlowField entries for all discovered models in app/Models
+# Invalidate FlowField entries for all discovered models (configured model_paths, defaulting to app/Models)
 php artisan flowfield:flush
 
 # Invalidate FlowField entries for a specific model (selects key column only)

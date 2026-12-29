@@ -121,20 +121,20 @@ Relation::enforceMorphMap([
 | `HasMany` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
 | `MorphOne` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
 | `MorphMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
-| `BelongsTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (changes on parent target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates parent-side targets) |
-| `BelongsToMany` | Yes (coalesced) | Grouped `GROUP BY` (no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomPivot::class)` + `InvalidatesFlowFields` |
-| `HasManyThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
-| `HasOneThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` only | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
-| `MorphTo` | Yes (coalesced) | Per-model fallback | No (throws) | No (throws) | Manual (changes on morph target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates morph parent-side targets) |
-| `MorphToMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
-| `MorphedByMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` only | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
+| `BelongsTo` | Yes (coalesced) | Grouped `GROUP BY` (owner key) | No (throws) | No (throws) | Manual (changes on parent target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates parent-side targets) |
+| `BelongsToMany` | Yes (coalesced) | Grouped `GROUP BY` (no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomPivot::class)` + `InvalidatesFlowFields` |
+| `HasManyThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` and `join` | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
+| `HasOneThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` and `join` | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
+| `MorphTo` | Yes (coalesced) | Grouped `GROUP BY` per resolved morph type | No (throws) | No (throws) | Manual (changes on morph target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates morph parent-side targets) |
+| `MorphToMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
+| `MorphedByMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
 
 Notes on the matrix:
 
 - `ofMany` requires `method: 'lookup'` and throws `InvalidArgumentException` for any relation other than `HasOneOrMany` or `MorphOneOrMany`.
 - Unresolved `MorphTo` records (where morph type is `null` or `''`, or foreign key is `null`) short-circuit directly to empty values (`0` for `sum`/`count`, `false` for `exists`, `true` for `doesnt_exist`, `null` for `avg`/`average`/`min`/`max`/`lookup`) without issuing SQL, avoiding Laravel 10's invalid empty owner-key query.
-- `BelongsTo`, `MorphTo`, `lookup`, and `ofMany` fall back to per-model `calculateMany()` inside `calculateBatch()`. Because `warmBatch()` always recomputes SQL without checking L1/L2 first, avoid mixing those fields into large `withFlowFields()` list queries (omit `withFlowFields()` and read `$model->field` directly when entries are already warm in cache).
-- `orderByFlowField()` uses the `'join'` strategy only for `HasOneOrMany` and `MorphOneOrMany` aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany`. When `'join'` comes from global config, `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` fall back to `'subquery'`. When `'join'` is passed explicitly via `#[FlowField(orderByStrategy: 'join')]` or the 3rd argument to `orderByFlowField()`, those non-join fields/relations throw `InvalidArgumentException`. `BelongsTo` and `MorphTo` always throw `InvalidArgumentException`.
+- `lookup` and `ofMany` fall back to per-model `calculateMany()` inside `calculateBatch()`. Use `withFlowFieldsIfMissing()` (or `FlowFieldCache::warmBatch(..., onlyMissing: true)`) on warm lists so cached entries skip SQL recalculation.
+- `orderByFlowField()` supports `'join'` for aggregate methods (`sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist`) without `ofMany` across `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough`. When `'join'` comes from global config, `lookup` and `ofMany` fall back to `'subquery'`; explicit `'join'` on `lookup` or `ofMany` throws `InvalidArgumentException`. `BelongsTo` and `MorphTo` always throw `InvalidArgumentException`.
 - `MorphedByMany` extends `MorphToMany`, so `calculateBatch()` applies its pivot morph-type constraint automatically even under `Relation::noConstraints()`.
 - `calculateMany()` and `calculateBatch()` use `->toBase()->select([])->selectRaw(...)` so `BelongsToMany`, `MorphToMany`, and `MorphedByMany` queries do not leak `pivot_*` columns under strict SQL `GROUP BY`.
 - Global scopes (`SoftDeletes` and custom `addGlobalScope()` definitions) and explicit removals (`withTrashed()`, `onlyTrashed()`, `withoutGlobalScope()`) are preserved across `calculate()`, `calculateMany()`, `calculateBatch()`, `ofMany`, and `orderByFlowField()`.
@@ -201,13 +201,13 @@ class Organization extends Model
 }
 ```
 
-`orderByFlowField()` on `HasManyThrough` and `HasOneThrough` relations supports only the `'subquery'` strategy; passing `'join'` explicitly on the attribute or scope argument throws `InvalidArgumentException`.
+`orderByFlowField()` on `HasManyThrough` and `HasOneThrough` relations supports both `'subquery'` and opt-in `'join'` strategies for aggregate methods (explicit `'join'` on `lookup` or `ofMany` throws `InvalidArgumentException`).
 
 ## Automatic Invalidation (`InvalidatesFlowFields`)
 
 `InvalidatesFlowFields` hooks Eloquent `created`, `updated`, `deleted`, and (when present) `restored` events, deferring cache invalidation and optional `auto_warm` via `DB::afterCommit()`. If a database transaction rolls back, cached values are neither wiped nor overwritten with uncommitted data.
 
-When a parent model also uses `InvalidatesFlowFields`, invalidations propagate recursively up the parent chain (for example, `OrderLine -> Order -> Customer`) up to `flowfield.max_invalidation_depth` (default `5`) with cycle protection. Both the child and every intermediate model must use `InvalidatesFlowFields`:
+When a parent model also uses `InvalidatesFlowFields`, invalidations propagate recursively up the parent chain (for example, `OrderLine -> Order -> Customer`) up to `flowfield.max_invalidation_depth` (default `5`) with cycle protection. Both the child and every intermediate model must use `InvalidatesFlowFields`. `loadParentForPropagation()` removes `SoftDeletingScope` for pointer-only traversal (never used during `auto_warm` parent loading), so propagation continues through soft-deleted intermediate parents without re-warming deleted records. Trait detection delegates to `FlowFieldCache::usesInvalidatesFlowFields()`, which is cleared by `FlowFieldCache::resetMemoizedState()` and kept warm by `flushL1()`.
 
 ```php
 use Illuminate\Database\Eloquent\Model;
@@ -452,7 +452,9 @@ DB::transaction(function () use ($rows, $affectedOrderIds): void {
 ```
 
 - **Column-scoped selective invalidation and warming**: updates that touch only columns absent from the target model's FlowField definitions (including `where` keys, non-`*` aggregated columns, `distinct` columns, and `ofMany` ordering columns) skip invalidation. Unfiltered `count`, `exists`, and `doesnt_exist` fields over `'*'` (without `distinct` or `where`) also skip updates. Table-qualified column names (e.g. `entries.amount`) are normalized before comparison. On a non-pointer Eloquent update outside `FlowFieldBatch::defer()`, only affected fields are invalidated (and re-warmed when `auto_warm` is enabled). When `auto_warm` is off, multi-hop propagation selects only primary key and foreign/morph pointer columns instead of `SELECT *`.
-- **Batch flush scope**: `FlowFieldBatch::record()` deduplicates by `(class, connection, id)` without per-field lists, so flushing a `defer()` block calls `invalidateAll()` on each recorded target (and `auto_warm` re-warms all cacheable fields on that target).
+- **Batch flush scope**: `FlowFieldBatch::record()` and `FlowFieldBatch::recordMany()` deduplicate by `(class, connection, id)` without per-field lists. `FlowFieldBatch::flushPending()` groups entries by `(db, class, connection)` and registers one `afterCommit()` callback per group, calling `FlowFieldCache::invalidateMany()` and, when `auto_warm` is enabled, loading parents via chunked `whereIn()` (`200` per batch) + `FlowFieldCache::warmBatch()` on the target connection.
+- **Soft-deleted intermediate propagation**: `loadParentForPropagation()` removes `SoftDeletingScope` for pointer-only multi-hop traversal (never used during `auto_warm` parent loading), so invalidations continue to ancestors when an intermediate parent is soft-deleted without re-warming the deleted model.
+- **Trait lookup caching**: `InvalidatesFlowFields::usesInvalidatesFlowFields()` delegates to `FlowFieldCache::usesInvalidatesFlowFields()`, which is cleared by `FlowFieldCache::resetMemoizedState()` and kept warm by `flushL1()`.
 - **Foreign key reassignment**: moving a child record to another parent bypasses column-diff filtering and invalidates both the old and new parent after commit.
 
 ## Pivot Invalidation

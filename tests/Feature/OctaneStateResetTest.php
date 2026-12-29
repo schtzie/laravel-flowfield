@@ -29,18 +29,26 @@ class OctaneStateResetTest extends TestCase
 
         $this->assertEquals(150, (float) $customer->balance);
         $this->assertTrue(FlowFieldCache::usesFlowFields(TestCustomer::class));
+        $this->assertTrue(FlowFieldCache::usesInvalidatesFlowFields(TestEntry::class));
 
         $reflection = new ReflectionClass(FlowFieldCache::class);
         $l1Prop = $reflection->getProperty('l1Cache');
         $traitProp = $reflection->getProperty('usesFlowFieldsCache');
+        $invTraitProp = $reflection->getProperty('usesInvalidatesFlowFieldsCache');
 
         $this->assertNotEmpty($l1Prop->getValue());
         $this->assertArrayHasKey(TestCustomer::class, $traitProp->getValue());
+        $this->assertArrayHasKey(TestEntry::class, $invTraitProp->getValue());
 
         FlowFieldCache::flushL1();
 
         $this->assertSame([], $l1Prop->getValue());
         $this->assertArrayHasKey(TestCustomer::class, $traitProp->getValue());
+        $this->assertArrayHasKey(TestEntry::class, $invTraitProp->getValue());
+
+        FlowFieldCache::resetMemoizedState();
+
+        $this->assertSame([], $invTraitProp->getValue());
     }
 
     public function test_reset_listener_clears_l1_batch_and_pending_retrieved_fallback_without_stacking(): void

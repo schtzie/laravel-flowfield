@@ -91,39 +91,53 @@ abstract class BaseFlowFieldCommand extends Command
     }
 
     /**
-     * Discover concrete App\Models\* classes using HasFlowFields under app_path('Models').
+     * Discover concrete Eloquent models using HasFlowFields under configured flowfield.model_paths
+     * (defaulting at runtime to App\Models under app_path('Models')).
      *
      * @return array<int, class-string<Model>>
      */
     protected function discoverModels(): array
     {
-        $modelsPath = app_path('Models');
-
-        if (! is_dir($modelsPath)) {
-            return [];
-        }
+        $configuredPaths = config('flowfield.model_paths', []);
+        $paths = is_array($configuredPaths) && ! empty($configuredPaths)
+            ? $configuredPaths
+            : ['App\\Models\\' => app_path('Models')];
 
         $models = [];
 
-        foreach (File::allFiles($modelsPath) as $file) {
-            $className = 'App\\Models\\'.str_replace(
-                ['/', '.php'],
-                ['\\', ''],
-                $file->getRelativePathname()
-            );
-
-            if (! class_exists($className)) {
+        foreach ($paths as $namespace => $dir) {
+            if (! is_string($namespace) || ! is_string($dir) || $dir === '') {
                 continue;
             }
 
-            if (FlowFieldCache::usesFlowFields($className)
-                && is_subclass_of($className, Model::class)
-                && ! (new ReflectionClass($className))->isAbstract()
-            ) {
-                $models[] = $className;
+            $realDir = realpath($dir);
+
+            if ($realDir === false || ! is_dir($realDir)) {
+                continue;
+            }
+
+            $prefix = rtrim($namespace, '\\').'\\';
+
+            foreach (File::allFiles($realDir) as $file) {
+                $className = $prefix.str_replace(
+                    ['/', '.php'],
+                    ['\\', ''],
+                    $file->getRelativePathname()
+                );
+
+                if (! class_exists($className)) {
+                    continue;
+                }
+
+                if (FlowFieldCache::usesFlowFields($className)
+                    && is_subclass_of($className, Model::class)
+                    && ! (new ReflectionClass($className))->isAbstract()
+                ) {
+                    $models[] = $className;
+                }
             }
         }
 
-        return $models;
+        return array_values(array_unique($models));
     }
 }

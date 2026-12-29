@@ -18,7 +18,7 @@ Full reference for the `#[FlowField]` attribute, aggregate methods, `lookup` / `
 | `cacheKey` | `?string` | `null` | Custom cache key suffix |
 | `distinct` | `bool` | `false` | Apply `DISTINCT` to `count`, `sum`, `avg`, and `average` (`sum`, `avg`, and `average` require `column !== '*'`) |
 | `ofMany` | `string\|array\|null` | `null` | One-of-many selector for `lookup` fields |
-| `orderByStrategy` | `?string` | `null` | Per-field `orderByFlowField()` strategy override (`'subquery'` or `'join'`); `null` uses `config('flowfield.order_by_strategy')`. Invalid values and explicit `'join'` on `lookup` / `ofMany` throw `InvalidArgumentException` |
+| `orderByStrategy` | `?string` | `null` | Per-field `orderByFlowField()` strategy override (`'subquery'` or `'join'`); `null` uses `config('flowfield.order_by_strategy')`. Invalid values and explicit `'join'` on `lookup`, `ofMany`, or unsupported aggregate methods throw `InvalidArgumentException` |
 
 ## Aggregate Methods
 
@@ -87,6 +87,8 @@ class Customer extends Model
 $customer->latest_entry_status; // 'paid' | 'pending' | null
 ```
 
+For `lookup` fields, specifying an explicit column name is recommended. In `v1.3.0`, `column: '*'` still works in `calculate()` / `ofMany` (`->value('*')`) for SemVer safety, while throwing in `orderByFlowField()` and emitting a `[v2.0 deprecation]` warning in `flowfield:list`.
+
 ## One-of-Many (`ofMany`)
 
 The `ofMany` parameter declares a one-of-many lookup without defining an extra `hasOne()->ofMany()` method on the model. It is only valid with `method: 'lookup'`.
@@ -133,7 +135,7 @@ class Customer extends Model
 | `'min'` | `hasOne()->ofMany($column, 'min')` | Record with the minimum `$column` value |
 | `['col', 'agg']` | `hasOne()->ofMany($col, $agg)` | Custom aggregate column (`'min'` or `'max'`, case-insensitive; ties broken by primary key) |
 
-`ofMany` supports both `HasOneOrMany` and polymorphic (`MorphOneOrMany`) relations (including `Relation::morphMap()` aliases). Note that `FlowFieldDefinition::getRelevantColumns()` tracks `'created_at'` for `'latest'` and `'oldest'` (even though the SQL ordering uses the primary key) and tracks `'col'` for `['col', 'agg']`.
+`ofMany` supports both `HasOneOrMany` and polymorphic (`MorphOneOrMany`) relations (including `Relation::morphMap()` aliases). `FlowFieldDefinition::getRelevantColumns(?string $relatedKeyName = null)` tracks `$relatedKeyName ?? 'id'` for `'latest'` and `'oldest'` (matching SQL primary-key ordering) and tracks `'col'` for `['col', 'agg']`.
 
 ## Filtering
 
@@ -184,7 +186,7 @@ Supported operators:
 | `not_between` | `['not_between', 100, 999]` | Exactly 3 elements | `whereNotBetween($col, [$min, $max])` |
 | `not_in` | `['not_in', ['draft', 'void']]` | Exactly 2 elements; second element must be an array | `whereNotIn($col, $values)` |
 | `not_null` | `['not_null']` | Exactly 1 element | `whereNotNull($col)` |
-| `date` | `['date', '2026-01-15']` or `['date', '>=', '2026-01-15']` | 2 elements, or 3 elements where element 2 is one of `=`, `>`, `<`, `>=`, `<=`, `!=`, `<>` | `whereDate($col, ...)` |
+| `date` | `['date', '2026-01-15']` or `['date', '>=', '2026-01-15']` | 2 elements, or 3 elements where element 2 is one of `=`, `>`, `<`, `>=`, `<=`, `!=`, `<>`; value must be `string`, `DateTimeInterface`, or `null` | `whereDate($col, ...)` |
 
 Operator names are matched case-insensitively. When an exact lowercase operator name has the wrong element count or invalid arguments (for example, a non-array value for `not_in` or an unsupported comparison operator in a 3-element `date` clause), `FlowFieldDefinition` throws `InvalidArgumentException`. Uppercase or mixed-case operator names with wrong arity or invalid arguments (for example, `['NOT_IN', 'draft']` or `['BETWEEN', 10]`) fall back to `whereIn()` instead of throwing.
 

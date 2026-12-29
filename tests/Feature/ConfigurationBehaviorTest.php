@@ -68,6 +68,7 @@ class ConfigurationBehaviorTest extends TestCase
             'l1_cache' => env('FLOWFIELD_L1_CACHE', true),
             'l1_max_entries' => 500,
             'order_by_strategy' => env('FLOWFIELD_ORDER_BY_STRATEGY', 'subquery'),
+            'model_paths' => [],
         ], $defaults);
     }
 
@@ -875,13 +876,14 @@ class ConfigurationBehaviorTest extends TestCase
         $this->seedNestedHierarchy();
 
         config(['flowfield.order_by_strategy' => 'join']);
-        $fallbackQuery = CfgNestCustomer::orderByFlowField('total_revenue', 'desc');
-        $fallbackSql = strtolower($fallbackQuery->toSql());
-        $this->assertStringNotContainsString('left join', $fallbackSql);
-        $this->assertSame(['C2', 'C1', 'C3'], $fallbackQuery->pluck('name')->all());
+        $joinQuery = CfgNestCustomer::orderByFlowField('total_revenue', 'desc');
+        $joinSql = strtolower($joinQuery->toSql());
+        $this->assertStringContainsString('left join', $joinSql);
+        $this->assertSame(['C2', 'C1', 'C3'], $joinQuery->pluck('name')->all());
 
-        $this->expectException(InvalidArgumentException::class);
-        CfgNestCustomer::orderByFlowField('total_revenue', 'desc', 'join');
+        $explicitJoin = CfgNestCustomer::orderByFlowField('total_revenue', 'desc', 'join');
+        $this->assertStringContainsString('left join', strtolower($explicitJoin->toSql()));
+        $this->assertSame(['C2', 'C1', 'C3'], $explicitJoin->pluck('name')->all());
     }
 }
 

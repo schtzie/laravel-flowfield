@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
@@ -643,22 +644,26 @@ class StrictAggregatesAndRelationshipsMatrixTest extends TestCase
             }
         };
 
-        $ownerKey = FlowFieldCache::buildKey($ownerWithTotal::findOrFail($owner->id), 'member_score_sum');
+        $ownerRecord = SmOwner::findOrFail($owner->id);
+        $ownerKey = FlowFieldCache::buildKey($ownerRecord, 'count_all');
         $groupRecord = $groupWithInvalidation::findOrFail($group->id);
         $groupKey = FlowFieldCache::buildKey($groupRecord, 'group_score_sum');
 
         $this->assertEquals(0, $groupRecord->group_score_sum);
-        FlowFieldCache::put($ownerWithTotal::findOrFail($owner->id), 'member_score_sum', 50, null);
-        $this->assertEquals(50, FlowFieldCache::get($ownerWithTotal::findOrFail($owner->id), 'member_score_sum'));
+        FlowFieldCache::put($ownerRecord, 'count_all', 50, null);
+        $this->assertEquals(50, FlowFieldCache::get($ownerRecord, 'count_all'));
 
-        // Soft-delete intermediate group; adding a child invalidates the group key and stops cleanly without throwing.
+        // Soft-delete intermediate group; adding a child invalidates both group and ancestor owner via pointer-only SoftDeletingScope removal without warming the trashed group.
+        config(['flowfield.auto_warm' => true]);
         $groupRecord->delete();
         $memberModel::create(['group_id' => $group->id, 'score' => 25]);
 
-        $this->assertNull(FlowFieldCache::get($groupRecord, 'group_score_sum'));
+        $this->assertNull(Cache::store('array')->get($groupKey));
         $this->assertNotEmpty($ownerKey);
         $this->assertNotEmpty($groupKey);
-        $this->assertEquals(50, FlowFieldCache::get($ownerWithTotal::findOrFail($owner->id), 'member_score_sum'));
+        // Ancestor SmOwner was invalidated and re-warmed (50 -> 0) while soft-deleted SmGroup stayed null.
+        $this->assertSame(0, Cache::store('array')->get($ownerKey));
+        config(['flowfield.auto_warm' => false]);
     }
 
     public function test_belongs_to_and_morph_to_respect_soft_deletes_scopes(): void

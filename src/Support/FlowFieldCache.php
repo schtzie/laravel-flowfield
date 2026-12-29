@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
+use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 use Throwable;
 use UnitEnum;
 use WeakMap;
@@ -30,6 +31,9 @@ class FlowFieldCache
     /** @var array<class-string|string, bool> */
     protected static array $usesFlowFieldsCache = [];
 
+    /** @var array<class-string|string, bool> */
+    protected static array $usesInvalidatesFlowFieldsCache = [];
+
     /** @var array<string, mixed> */
     protected static array $l1Cache = [];
 
@@ -37,7 +41,7 @@ class FlowFieldCache
      * Tracks pending Laravel 10 withFlowFields() fallback registrations per event dispatcher
      * across all models so request resets clear pending fields without stacking listeners.
      *
-     * @var WeakMap<object, array<class-string, array<int, string>|null>>|null
+     * @var WeakMap<object, array<class-string, array{fields: array<int, string>, onlyMissing: bool}|null>>|null
      */
     protected static ?WeakMap $retrievedFallbackState = null;
 
@@ -65,6 +69,27 @@ class FlowFieldCache
     }
 
     /**
+     * Check whether a model instance or class string is a concrete Eloquent Model using InvalidatesFlowFields.
+     *
+     * @param  Model|string  $model
+     * @return bool
+     */
+    public static function usesInvalidatesFlowFields(Model|string $model): bool
+    {
+        $class = is_string($model) ? $model : $model::class;
+
+        if (isset(static::$usesInvalidatesFlowFieldsCache[$class])) {
+            return static::$usesInvalidatesFlowFieldsCache[$class];
+        }
+
+        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
+            return static::$usesInvalidatesFlowFieldsCache[$class] = false;
+        }
+
+        return static::$usesInvalidatesFlowFieldsCache[$class] = in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+    }
+
+    /**
      * Clear memoized model metadata, trait checks, tag-support flags, and the L1 in-request cache
      * (useful for runtime config switches, multi-tenant switching, or tests).
      *
@@ -75,6 +100,7 @@ class FlowFieldCache
         static::$modelMetaCache = [];
         static::$usesTagsCache = [];
         static::$usesFlowFieldsCache = [];
+        static::$usesInvalidatesFlowFieldsCache = [];
         static::$l1Cache = [];
         static::clearPendingRetrievedFallbacks();
     }
@@ -97,14 +123,22 @@ class FlowFieldCache
      * @param  object  $dispatcher
      * @param  class-string<Model>  $modelClass
      * @param  array<int, string>  $fields
+     * @param  bool  $onlyMissing
      * @return bool
      */
-    public static function recordRetrievedFallback(object $dispatcher, string $modelClass, array $fields): bool
-    {
+    public static function recordRetrievedFallback(
+        object $dispatcher,
+        string $modelClass,
+        array $fields,
+        bool $onlyMissing = false,
+    ): bool {
         static::$retrievedFallbackState ??= new WeakMap;
         $state = static::$retrievedFallbackState[$dispatcher] ?? [];
         $alreadyRegistered = array_key_exists($modelClass, $state);
-        $state[$modelClass] = $fields;
+        $state[$modelClass] = [
+            'fields' => $fields,
+            'onlyMissing' => $onlyMissing,
+        ];
         static::$retrievedFallbackState[$dispatcher] = $state;
 
         return ! $alreadyRegistered;
@@ -115,7 +149,7 @@ class FlowFieldCache
      *
      * @param  object  $dispatcher
      * @param  class-string<Model>  $modelClass
-     * @return array<int, string>|null
+     * @return array{fields: array<int, string>, onlyMissing: bool}|null
      */
     public static function getPendingRetrievedFallback(object $dispatcher, string $modelClass): ?array
     {
@@ -169,17 +203,6 @@ class FlowFieldCache
         }
     }
 
-    /**
-     * Store a FlowField value using the given TTL or config default; skips writes when TTL is 0.
-     *
-     * When flowfield.fail_open is enabled, cache write errors are logged and suppressed.
-     *
-     * @param  Model  $model
-     * @param  string  $field
-     * @param  mixed  $value
-     * @param  ?int  $ttl
-     * @return void
-     */
     /**
      * Resolve an effective cache TTL (falling back to config), rejecting negative or non-integer values.
      *
@@ -447,13 +470,118 @@ class FlowFieldCache
     }
 
     /**
+     * Check L1 and the backing store for multiple keys using PSR-16 getMultiple(),
+     * scoping tagged reads per model entity and never storing CACHE_MISS in L1/L2.
+     *
+     * @param  array<string, Model>  $keyModels
+     * @param  bool  $readFailed
+     * @return array<string, mixed>
+     */
+    protected static function readManyFromCache(array $keyModels, bool &$readFailed = false): array
+    {
+        $results = [];
+        $remaining = [];
+        $useL1 = (bool) config('flowfield.l1_cache', true);
+
+        foreach ($keyModels as $key => $model) {
+            if ($useL1 && array_key_exists($key, static::$l1Cache)) {
+                $results[$key] = static::$l1Cache[$key];
+
+                continue;
+            }
+
+            $remaining[$key] = $model;
+        }
+
+        if (empty($remaining)) {
+            return $results;
+        }
+
+        $storeGroups = [];
+
+        if (static::usesTags()) {
+            foreach ($remaining as $key => $model) {
+                $tag = static::buildTag(
+                    $model::class,
+                    static::requireModelKey($model),
+                    $model->getConnectionName() ?? static::defaultConnectionName(),
+                    $model->getTable(),
+                );
+                $storeGroups[$tag]['model'] = $model;
+                $storeGroups[$tag]['keys'][] = $key;
+            }
+        } else {
+            $firstModel = reset($remaining);
+            $storeGroups['__untagged__'] = [
+                'model' => $firstModel,
+                'keys' => array_keys($remaining),
+            ];
+        }
+
+        foreach ($storeGroups as $group) {
+            /** @var array<int, string> $keys */
+            $keys = $group['keys'];
+
+            if ($readFailed) {
+                foreach ($keys as $key) {
+                    $results[$key] = self::CACHE_MISS;
+                }
+
+                continue;
+            }
+
+            try {
+                $targetStore = static::usesTags()
+                    ? static::taggedStore($group['model'])
+                    : static::store();
+
+                $fetched = $targetStore->getMultiple($keys, self::CACHE_MISS);
+
+                $seen = [];
+
+                foreach ($fetched as $fetchedKey => $value) {
+                    if (! is_string($fetchedKey)) {
+                        continue;
+                    }
+
+                    $seen[$fetchedKey] = true;
+                    $results[$fetchedKey] = $value;
+
+                    if ($value !== self::CACHE_MISS) {
+                        static::setL1($fetchedKey, $value);
+                    }
+                }
+
+                foreach ($keys as $key) {
+                    if (! isset($seen[$key])) {
+                        $results[$key] = self::CACHE_MISS;
+                    }
+                }
+            } catch (Throwable $e) {
+                static::handleCacheFailure('readMany', $e, 'batch');
+                $readFailed = true;
+
+                foreach ($keys as $key) {
+                    $results[$key] = self::CACHE_MISS;
+                }
+            }
+        }
+
+        return $results;
+    }
+
+    /**
      * Compute and cache FlowFields for a collection of same-class models in batched GROUP BY queries.
+     *
+     * When $onlyMissing is true, L1 and L2 are checked first via readManyFromCache() so already-warm
+     * fields (including 0 and false) skip SQL recalculation and cache writes.
      *
      * @param  iterable<int, Model>  $models
      * @param  ?array<int, string>  $fields
+     * @param  bool  $onlyMissing
      * @return void
      */
-    public static function warmBatch(iterable $models, ?array $fields = null): void
+    public static function warmBatch(iterable $models, ?array $fields = null, bool $onlyMissing = false): void
     {
         $list = [];
 
@@ -475,19 +603,101 @@ class FlowFieldCache
             return;
         }
 
-        $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
+        if (! $onlyMissing) {
+            $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
 
-        foreach ($list as $model) {
+            foreach ($list as $model) {
+                $pk = $model->getKey();
+                if (! is_int($pk) && ! is_string($pk)) {
+                    continue;
+                }
+                $modelKey = (string) $pk;
+                $values = $batchValues[$modelKey] ?? [];
+
+                foreach ($definitions as $name => $definition) {
+                    if (array_key_exists($name, $values)) {
+                        static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+                    }
+                }
+            }
+
+            return;
+        }
+
+        $keyModels = [];
+        $modelFieldKeys = [];
+
+        foreach ($list as $idx => $model) {
             $pk = $model->getKey();
             if (! is_int($pk) && ! is_string($pk)) {
                 continue;
             }
-            $modelKey = (string) $pk;
-            $values = $batchValues[$modelKey] ?? [];
 
             foreach ($definitions as $name => $definition) {
-                if (array_key_exists($name, $values)) {
-                    static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+                $key = static::buildKey($model, $definition->getCacheKeyName());
+                $keyModels[$key] = $model;
+                $modelFieldKeys[$idx][$name] = $key;
+            }
+        }
+
+        if (empty($keyModels)) {
+            return;
+        }
+
+        $readFailed = false;
+        $cachedValues = static::readManyFromCache($keyModels, $readFailed);
+
+        $signatureGroups = [];
+
+        foreach ($modelFieldKeys as $idx => $fieldKeys) {
+            $missingNames = [];
+
+            foreach ($fieldKeys as $name => $key) {
+                if (($cachedValues[$key] ?? self::CACHE_MISS) === self::CACHE_MISS) {
+                    $missingNames[] = $name;
+                }
+            }
+
+            if (empty($missingNames)) {
+                continue;
+            }
+
+            $signature = implode("\0", $missingNames);
+            $signatureGroups[$signature]['names'] = $missingNames;
+            $signatureGroups[$signature]['models'][] = $list[$idx];
+        }
+
+        if (empty($signatureGroups)) {
+            return;
+        }
+
+        foreach ($signatureGroups as $group) {
+            $groupModels = $group['models'];
+            $groupDefinitions = [];
+
+            foreach ($group['names'] as $name) {
+                $groupDefinitions[$name] = $definitions[$name];
+            }
+
+            $batchValues = FlowFieldCalculator::calculateBatch($groupModels, $groupDefinitions);
+
+            // Avoid N x F failing writes/warnings when the backing store already failed readManyFromCache().
+            if ($readFailed) {
+                continue;
+            }
+
+            foreach ($groupModels as $model) {
+                $pk = $model->getKey();
+                if (! is_int($pk) && ! is_string($pk)) {
+                    continue;
+                }
+
+                $values = $batchValues[(string) $pk] ?? [];
+
+                foreach ($groupDefinitions as $name => $definition) {
+                    if (array_key_exists($name, $values)) {
+                        static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+                    }
                 }
             }
         }

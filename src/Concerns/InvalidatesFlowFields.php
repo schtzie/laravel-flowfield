@@ -6,6 +6,8 @@ use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphPivot;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
 use ReflectionProperty;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
@@ -227,19 +229,29 @@ trait InvalidatesFlowFields
             return;
         }
 
-        $parent = $autoWarm
-            ? $targetClass::find($parentId)
-            : static::loadParentForPropagation($targetClass, $parentId);
-
-        if (! $parent) {
-            return;
-        }
+        $parent = null;
 
         if ($autoWarm) {
-            FlowFieldCache::warm($parent, $affectedFields);
+            $parentQuery = $connectionName !== null
+                ? $targetClass::on($connectionName)
+                : $targetClass::query();
+            $parent = $parentQuery->find($parentId);
+
+            if ($parent instanceof Model) {
+                FlowFieldCache::warm($parent, $affectedFields);
+            }
         }
 
         if (! $canPropagate || $depth >= $maxDepth) {
+            return;
+        }
+
+        // Fall back to pointer-only loading (withTrashed) when auto_warm skipped a soft-deleted parent.
+        if (! $parent instanceof Model) {
+            $parent = static::loadParentForPropagation($targetClass, $parentId, $connectionName);
+        }
+
+        if (! $parent instanceof Model) {
             return;
         }
 
@@ -304,7 +316,7 @@ trait InvalidatesFlowFields
             return;
         }
 
-        $parent = static::loadParentForPropagation($targetClass, $parentId);
+        $parent = static::loadParentForPropagation($targetClass, $parentId, $connectionName);
 
         if (! $parent || ! static::usesInvalidatesFlowFields($parent)) {
             return;
@@ -331,17 +343,33 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Load only the key and target pointer columns needed to continue propagation.
+     * Load only the key and target pointer columns needed to continue propagation,
+     * including soft-deleted intermediate records without warming them.
      *
      * @param  class-string<Model>  $targetClass
      * @param  int|string  $parentId
+     * @param  ?string  $connectionName
      * @return ?Model
      */
-    protected static function loadParentForPropagation(string $targetClass, int|string $parentId): ?Model
-    {
-        return $targetClass::query()
-            ->select((new $targetClass)->getFlowFieldPropagationColumns())
-            ->find($parentId);
+    protected static function loadParentForPropagation(
+        string $targetClass,
+        int|string $parentId,
+        ?string $connectionName = null,
+    ): ?Model {
+        $instance = new $targetClass;
+
+        if ($connectionName !== null) {
+            $instance->setConnection($connectionName);
+        }
+
+        $query = $instance->newQuery()
+            ->select($instance->getFlowFieldPropagationColumns());
+
+        if (in_array(SoftDeletes::class, class_uses_recursive($targetClass), true)) {
+            $query->withoutGlobalScope(SoftDeletingScope::class);
+        }
+
+        return $query->find($parentId);
     }
 
     /**
@@ -398,18 +426,7 @@ trait InvalidatesFlowFields
      */
     protected static function usesInvalidatesFlowFields(Model|string $model): bool
     {
-        static $cache = [];
-        $class = is_string($model) ? $model : $model::class;
-
-        if (isset($cache[$class])) {
-            return $cache[$class];
-        }
-
-        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class))) {
-            return $cache[$class] = false;
-        }
-
-        return $cache[$class] = in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+        return FlowFieldCache::usesInvalidatesFlowFields($model);
     }
 
     /**
@@ -452,7 +469,7 @@ trait InvalidatesFlowFields
                 continue;
             }
 
-            $relevantColumns = $definition->getRelevantColumns();
+            $relevantColumns = $definition->getRelevantColumns($this->getKeyName());
 
             if (empty($relevantColumns)) {
                 $affected[] = $name;

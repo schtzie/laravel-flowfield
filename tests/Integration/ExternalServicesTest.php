@@ -274,12 +274,21 @@ class ExternalServicesTest extends Orchestra
         $subSum = ItCustomer::orderByFlowField('balance', 'desc')->orderBy('id')->pluck('name')->all();
         $subDoesnt = ItCustomer::orderByFlowField('no_lines', 'desc')->orderBy('id')->pluck('name')->all();
         $subDistinct = ItCustomer::orderByFlowField('distinct_amount_sum', 'desc')->orderBy('id')->pluck('name')->all();
+        $subTags = ItCustomer::orderByFlowField('tag_count', 'desc')->orderBy('id')->pluck('name')->all();
+        $subThrough = ItCustomer::orderByFlowField('through_sum', 'desc')->orderBy('id')->pluck('name')->all();
+        $subOneThrough = ItCustomer::orderByFlowField('first_through_amount', 'desc')->orderBy('id')->pluck('name')->all();
+        $subPostTags = ItPost::orderByFlowField('tag_count', 'desc')->orderBy('id')->pluck('id')->all();
+        $subTagPosts = ItTag::orderByFlowField('post_count', 'desc')->orderBy('id')->pluck('id')->all();
 
         config(['flowfield.order_by_strategy' => 'join']);
         $joinSum = ItCustomer::orderByFlowField('balance', 'desc')->orderBy('id')->pluck('name')->all();
         $joinDoesnt = ItCustomer::orderByFlowField('no_lines', 'desc')->orderBy('id')->pluck('name')->all();
         $joinDistinct = ItCustomer::orderByFlowField('distinct_amount_sum', 'desc')->orderBy('id')->pluck('name')->all();
-        $throughFallback = ItCustomer::orderByFlowField('through_sum', 'desc')->orderBy('id')->pluck('name')->all();
+        $joinTagsQuery = ItCustomer::orderByFlowField('tag_count', 'desc')->orderBy('id');
+        $joinThroughQuery = ItCustomer::orderByFlowField('through_sum', 'desc')->orderBy('id');
+        $joinOneThroughQuery = ItCustomer::orderByFlowField('first_through_amount', 'desc')->orderBy('id');
+        $joinPostTagsQuery = ItPost::orderByFlowField('tag_count', 'desc')->orderBy('id');
+        $joinTagPostsQuery = ItTag::orderByFlowField('post_count', 'desc')->orderBy('id');
         $lookupSorted = ItCustomer::orderByFlowField('latest_kind', 'desc')->orderBy('id')->pluck('name')->all();
 
         $this->assertSame(['Alpha', 'Beta'], $subSum);
@@ -288,11 +297,20 @@ class ExternalServicesTest extends Orchestra
         $this->assertSame($subDoesnt, $joinDoesnt);
         $this->assertSame(['Alpha', 'Beta'], $subDistinct);
         $this->assertSame($subDistinct, $joinDistinct);
-        $this->assertSame(['Alpha', 'Beta'], $throughFallback);
+        $this->assertStringContainsString('left join', strtolower($joinTagsQuery->toSql()));
+        $this->assertSame($subTags, $joinTagsQuery->pluck('name')->all());
+        $this->assertStringContainsString('left join', strtolower($joinThroughQuery->toSql()));
+        $this->assertSame($subThrough, $joinThroughQuery->pluck('name')->all());
+        $this->assertStringContainsString('left join', strtolower($joinOneThroughQuery->toSql()));
+        $this->assertSame($subOneThrough, $joinOneThroughQuery->pluck('name')->all());
+        $this->assertStringContainsString('left join', strtolower($joinPostTagsQuery->toSql()));
+        $this->assertSame($subPostTags, $joinPostTagsQuery->pluck('id')->all());
+        $this->assertStringContainsString('left join', strtolower($joinTagPostsQuery->toSql()));
+        $this->assertSame($subTagPosts, $joinTagPostsQuery->pluck('id')->all());
         $this->assertCount(2, $lookupSorted);
 
         $this->expectException(InvalidArgumentException::class);
-        ItCustomer::orderByFlowField('through_sum', 'desc', 'join');
+        ItCustomer::orderByFlowField('latest_kind', 'desc', 'join');
     }
 
     public function test_redis_tagged_invalidation_l1_off_and_global_zero_ttl(): void
@@ -330,6 +348,47 @@ class ExternalServicesTest extends Orchestra
         config(['flowfield.cache.ttl' => 0, 'flowfield.l1_cache' => true]);
         $this->assertEquals(250, (float) $c1->balance);
         $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+
+        // warmBatch(onlyMissing: true) on tagged Redis preserves 0 and false hits with l1_cache = false.
+        config(['flowfield.cache.ttl' => null, 'flowfield.l1_cache' => false]);
+        FlowFieldCache::flush();
+        FlowFieldCache::warmBatch([$c2], ['balance', 'has_lines']);
+        $this->assertEquals(0, (float) FlowFieldCache::get($c2, 'balance'));
+        $this->assertFalse(FlowFieldCache::get($c2, 'has_lines'));
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        FlowFieldCache::warmBatch([$c2], ['balance', 'has_lines'], true);
+        $warmQueries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertCount(0, $warmQueries);
+
+        // Missing sibling field on c1 is computed while already-warm c2 skips SQL.
+        FlowFieldCache::warmBatch([$c1, $c2], ['balance', 'has_lines'], true);
+        $this->assertEquals(250, (float) FlowFieldCache::get($c1, 'balance'));
+        $this->assertTrue(FlowFieldCache::get($c1, 'has_lines'));
+
+        // Unrelated app key survives and fail_open gracefully handles unreadable Redis store config.
+        $this->assertSame('alive', Cache::store('it_redis')->get('app:ci_keep'));
+
+        config([
+            'cache.stores.it_redis_broken' => [
+                'driver' => 'redis',
+                'connection' => 'it_redis_broken_conn',
+            ],
+            'database.redis.it_redis_broken_conn' => [
+                'host' => '127.0.0.1',
+                'port' => 1,
+                'database' => 15,
+                'timeout' => 0.2,
+                'read_timeout' => 0.2,
+            ],
+            'flowfield.cache.store' => 'it_redis_broken',
+            'flowfield.fail_open' => true,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+        FlowFieldCache::warmBatch([$c1], ['balance'], true);
+        $this->addToAssertionCount(1);
     }
 
     public function test_after_commit_rollback_multihop_and_morph_pivot_invalidation(): void

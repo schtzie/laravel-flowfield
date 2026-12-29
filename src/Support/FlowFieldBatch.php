@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -97,6 +98,62 @@ class FlowFieldBatch
     }
 
     /**
+     * Record multiple target record IDs of a model class for deduplicated invalidation.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  iterable<int|string|null>  $ids
+     * @param  ?string  $connection
+     * @param  ?ConnectionInterface  $db
+     * @return void
+     */
+    public static function recordMany(
+        string $modelClass,
+        iterable $ids,
+        ?string $connection = null,
+        ?ConnectionInterface $db = null,
+    ): void {
+        if (! FlowFieldCache::usesFlowFields($modelClass)) {
+            return;
+        }
+
+        $uniqueIds = [];
+        $seen = [];
+
+        foreach ($ids as $id) {
+            if (! is_int($id) && ! is_string($id)) {
+                continue;
+            }
+
+            $dedupeKey = (string) $id;
+
+            if (isset($seen[$dedupeKey])) {
+                continue;
+            }
+
+            $seen[$dedupeKey] = true;
+            $uniqueIds[] = $id;
+        }
+
+        if (empty($uniqueIds)) {
+            return;
+        }
+
+        if (static::isActive()) {
+            foreach ($uniqueIds as $id) {
+                static::record($modelClass, $id, $connection, $db);
+            }
+
+            return;
+        }
+
+        static::defer(static function () use ($modelClass, $uniqueIds, $connection, $db): void {
+            foreach ($uniqueIds as $id) {
+                static::record($modelClass, $id, $connection, $db);
+            }
+        });
+    }
+
+    /**
      * Reset batch depth, queued invalidations, and custom flusher (useful for Octane or tests).
      *
      * @return void
@@ -121,14 +178,65 @@ class FlowFieldBatch
         static::$pending = [];
         static::$flusher = null;
 
-        foreach ($entries as $entry) {
-            if ($flusher !== null) {
+        if ($flusher !== null) {
+            foreach ($entries as $entry) {
                 $flusher($entry['class'], $entry['id'], $entry['connection'], $entry['db']);
-
-                continue;
             }
 
-            static::dispatchInvalidation($entry['class'], $entry['id'], $entry['connection'], $entry['db']);
+            return;
+        }
+
+        /** @var array<string, array{class: class-string<Model>, connection: string|null, db: ConnectionInterface|null, ids: array<int, int|string>}> $groups */
+        $groups = [];
+
+        foreach ($entries as $entry) {
+            $dbGroupKey = $entry['db'] !== null
+                ? 'obj:'.spl_object_id($entry['db'])
+                : 'conn:'.($entry['connection'] ?? '');
+            $groupKey = $dbGroupKey."\0".$entry['class']."\0".($entry['connection'] ?? '');
+
+            if (! isset($groups[$groupKey])) {
+                $groups[$groupKey] = [
+                    'class' => $entry['class'],
+                    'connection' => $entry['connection'],
+                    'db' => $entry['db'],
+                    'ids' => [],
+                ];
+            }
+
+            $groups[$groupKey]['ids'][] = $entry['id'];
+        }
+
+        foreach ($groups as $group) {
+            $modelClass = $group['class'];
+            $connection = $group['connection'];
+            $conn = $group['db'] ?? DB::connection($connection);
+            $ids = array_values(array_unique($group['ids'], SORT_REGULAR));
+
+            $conn->afterCommit(static function () use ($modelClass, $ids, $connection): void {
+                FlowFieldCache::invalidateMany($modelClass, $ids, $connection);
+
+                if (! (bool) config('flowfield.auto_warm', false)) {
+                    return;
+                }
+
+                $instance = new $modelClass;
+
+                if ($connection !== null) {
+                    $instance->setConnection($connection);
+                }
+
+                $keyColumn = $instance->getQualifiedKeyName();
+
+                foreach (array_chunk($ids, 200) as $chunk) {
+                    /** @var Collection<int, Model> $models */
+                    $models = $instance->newQuery()->whereIn($keyColumn, $chunk)->get();
+
+                    if ($models->isNotEmpty()) {
+                        FlowFieldCache::warmBatch($models);
+                    }
+                }
+            });
         }
     }
 

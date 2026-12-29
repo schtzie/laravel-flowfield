@@ -185,8 +185,19 @@ jobs:
         run: composer test
 
   integration:
-    name: Integration (MySQL, MariaDB, PostgreSQL, Redis)
+    name: Integration (PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }} — MySQL, MariaDB, PostgreSQL, Redis)
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: "8.1"
+            laravel: "10.*"
+            testbench: "^8.0"
+          - php: "8.4"
+            laravel: "13.*"
+            testbench: "^11.0"
 
     services:
       mysql:
@@ -244,10 +255,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up PHP
+      - name: Set up PHP ${{ matrix.php }}
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
         with:
-          php-version: "8.4"
+          php-version: ${{ matrix.php }}
           extensions: mbstring, pdo, pdo_mysql, pdo_pgsql, redis
           coverage: none
 
@@ -255,15 +266,26 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.composer/cache/files
-          key: composer-integration-php8.4-${{ hashFiles('composer.json') }}
+          key: composer-integration-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ hashFiles('composer.json') }}
           restore-keys: |
-            composer-integration-php8.4-
+            composer-integration-php${{ matrix.php }}-laravel${{ matrix.laravel }}-
+            composer-integration-php${{ matrix.php }}-
 
       - name: Install dependencies
         env:
           COMPOSER_NO_AUDIT: 1
           COMPOSER_NO_BLOCKING: 1
-        run: composer update --prefer-dist --no-interaction --prefer-stable --no-scripts
+          LARAVEL_VERSION: ${{ matrix.laravel }}
+          TESTBENCH_VERSION: ${{ matrix.testbench }}
+        run: |
+          composer require \
+            "laravel/framework:${LARAVEL_VERSION}" \
+            "orchestra/testbench:${TESTBENCH_VERSION}" \
+            --dev \
+            --no-interaction \
+            --no-update
+
+          composer update --prefer-dist --no-interaction --prefer-stable --with-all-dependencies --no-scripts
 
       - name: Run MySQL 8.4 + Redis integration tests
         env:

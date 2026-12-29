@@ -196,18 +196,22 @@ class OrderByStrategyOverrideTest extends TestCase
         }
         $this->assertTrue($caughtOfManyDef);
 
-        foreach (['latest_kind', 'btm_join_sum', 'btm_sum', 'hmt_join_sum', 'hmt_sum'] as $field) {
-            $explicitScope = in_array($field, ['latest_kind', 'btm_sum', 'hmt_sum'], true) ? 'join' : null;
-            $caught = false;
+        foreach (['btm_join_sum', 'btm_sum', 'hmt_join_sum', 'hmt_sum'] as $field) {
+            $explicitScope = in_array($field, ['btm_sum', 'hmt_sum'], true) ? 'join' : null;
+            $joinQuery = ObsOwner::orderByFlowField($field, 'desc', $explicitScope);
+            $this->assertStringContainsString('left join', strtolower($joinQuery->toSql()));
 
-            try {
-                ObsOwner::orderByFlowField($field, 'desc', $explicitScope);
-            } catch (InvalidArgumentException) {
-                $caught = true;
-            }
-
-            $this->assertTrue($caught, "Expected InvalidArgumentException for field '{$field}' with explicit join strategy.");
+            $subQuery = ObsOwner::orderByFlowField($field, 'desc', 'subquery');
+            $this->assertSame($subQuery->pluck('name')->all(), $joinQuery->pluck('name')->all());
         }
+
+        $caughtLatest = false;
+        try {
+            ObsOwner::orderByFlowField('latest_kind', 'desc', 'join');
+        } catch (InvalidArgumentException) {
+            $caughtLatest = true;
+        }
+        $this->assertTrue($caughtLatest, "Expected InvalidArgumentException for field 'latest_kind' with explicit join strategy.");
     }
 }
 

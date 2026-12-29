@@ -27,6 +27,11 @@ class FlowFieldDefinition
     private const DATE_OPERATORS = ['=', '>', '<', '>=', '<=', '!=', '<>'];
 
     /**
+     * Supported FlowField aggregate and lookup methods.
+     */
+    public const SUPPORTED_METHODS = ['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist', 'lookup'];
+
+    /**
      * Supported query strategies for orderByFlowField().
      */
     public const ORDER_BY_STRATEGIES = ['subquery', 'join'];
@@ -55,6 +60,18 @@ class FlowFieldDefinition
         public readonly string|array|null $ofMany = null,
         public readonly ?string $orderByStrategy = null,
     ) {
+        if (! in_array($this->method, self::SUPPORTED_METHODS, true)) {
+            throw new InvalidArgumentException(
+                "Unsupported FlowField method: {$this->method}"
+            );
+        }
+
+        if ($this->ofMany !== null && $this->method !== 'lookup') {
+            throw new InvalidArgumentException(
+                "FlowField 'ofMany' is only valid with method: 'lookup'. Got: '{$this->method}'."
+            );
+        }
+
         if ($this->ttl !== null && $this->ttl < 0) {
             throw new InvalidArgumentException(
                 "Invalid FlowField ttl '{$this->ttl}' for field '{$this->name}'. Expected a non-negative integer or null."
@@ -145,14 +162,15 @@ class FlowFieldDefinition
     /**
      * Return unique column names referenced by aggregation, ofMany ordering, or where filters.
      *
+     * @param  ?string  $relatedKeyName
      * @return array<int, string>
      */
-    public function getRelevantColumns(): array
+    public function getRelevantColumns(?string $relatedKeyName = null): array
     {
         $columns = $this->column !== '*' ? [$this->column] : [];
 
         if ($this->ofMany === 'latest' || $this->ofMany === 'oldest') {
-            $columns[] = 'created_at';
+            $columns[] = $relatedKeyName ?? 'id';
         } elseif (is_array($this->ofMany) && isset($this->ofMany[0]) && is_string($this->ofMany[0])) {
             $columns[] = $this->ofMany[0];
         }

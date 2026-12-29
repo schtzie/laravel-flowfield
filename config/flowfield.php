@@ -93,11 +93,25 @@ return [
     |--------------------------------------------------------------------------
     |
     | Controls how scopeOrderByFlowField() computes aggregate sorting on
-    | HasOneOrMany / MorphOneOrMany relations:
+    | HasOneOrMany, MorphOneOrMany, BelongsToMany, MorphToMany, MorphedByMany,
+    | HasManyThrough, and HasOneThrough relations:
     |   'subquery' - correlated scalar subquery (default, works for all types)
     |   'join'     - derived-table LEFT JOIN with GROUP BY for large aggregates
-    |                (lookup, ofMany, BelongsToMany, and Through always use subquery)
+    |                (lookup and ofMany always use subquery)
     |
     */
     'order_by_strategy' => env('FLOWFIELD_ORDER_BY_STRATEGY', 'subquery'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Model Discovery Paths
+    |--------------------------------------------------------------------------
+    |
+    | Optional namespace-prefix => directory map used by zero-argument Artisan
+    | commands (flowfield:warm, flowfield:flush, flowfield:list). Leave empty
+    | to default at runtime to ['App\\Models\\' => app_path('Models')] so
+    | config:cache stays portable across environments.
+    |
+    */
+    'model_paths' => [],
 ];

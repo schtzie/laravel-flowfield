@@ -18,11 +18,11 @@ foreach ($customers as $customer) {
 }
 ```
 
-On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates sharing the same `(relation, where)` into grouped `WHERE key IN (...) GROUP BY key` queries (falling back to `FlowFieldCalculator::calculateMany()` for `lookup`, `ofMany`, `BelongsTo`, and `MorphTo`). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class (calling `calcFlowFields()` per model rather than grouped `GROUP BY`).
+On Laravel 11+, `withFlowFields()` uses `Builder::afterQuery()` and delegates to `FlowFieldCache::warmBatch()`, which collapses compatible aggregates across all 11 Eloquent relationship types (`HasOneOrMany`, `MorphOneOrMany`, `BelongsTo`, `MorphTo` per resolved morph type, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough`) sharing the same `(relation, where)` into grouped `WHERE key IN (...) GROUP BY key` queries (falling back to `FlowFieldCalculator::calculateMany()` only for `lookup` and `ofMany`). On Laravel 10 (where `afterQuery()` does not exist), it falls back to a single guarded `retrieved` listener registered once per dispatcher and model class (calling `calcFlowFields()` per model for `withFlowFields()`, or `warmBatch([$model], ..., true)` when `withFlowFieldsIfMissing()` is used).
 
 Rules to keep in mind when calling `withFlowFields()`:
 
-- Both `warmBatch()` (Laravel 11+) and `calcFlowFields()` (Laravel 10) always recompute SQL and overwrite cache entries; they do not skip SQL when L2 is already warm. Call `withFlowFields()` to populate cold lists or force a batch refresh, and omit it when reading models whose FlowFields are already kept warm in cache (for example, via `auto_warm: true` or `flowfield:warm`).
+- Both `withFlowFields()` (`warmBatch(..., false)`) and `calcFlowFields()` always recompute SQL and overwrite cache entries. Use `withFlowFieldsIfMissing()` (which calls `warmBatch(..., true)` using PSR-16 `getMultiple()`) when you want to keep already-warm L1/L2 entries (including `0` and `false`) without executing SQL for them, or omit `withFlowFields()` entirely on warm lists.
 - On Laravel 10, the `retrieved` fallback stays armed on the dispatcher for subsequent queries on that model class until `FlowFieldCache::clearPendingRetrievedFallbacks()` (or Octane's `ResetFlowFieldState`) runs. Call `clearPendingRetrievedFallbacks()` before later queries in the same request when you do not want those queries to re-run `calcFlowFields()`.
 - Fields whose resolved TTL is `0` (via `#[FlowField(ttl: 0)]` or `config('flowfield.cache.ttl') = 0` without a positive field override) are skipped by `withFlowFields()` and `calcFlowFields()` and execute live SQL on every access.
 
@@ -51,15 +51,14 @@ Validation and fallback rules:
 | Case | Behavior |
 |---|---|
 | Invalid value or typo (for example, `'joiin'`, `''`, or non-string config) | Throws `InvalidArgumentException` from the attribute definition, scope argument, or global config |
-| Global config `'join'` on non-join fields (`lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, `HasOneThrough`) | Falls back silently to `'subquery'` so one global PostgreSQL setting works across all models |
+| Global config `'join'` on non-join fields (`lookup` and `ofMany`) | Falls back silently to `'subquery'` so one global setting works across all models (all 9 aggregate-groupable relations support `'join'`) |
 | Explicit attribute or scope `'join'` on `lookup`, `ofMany`, or unsupported aggregate methods | Throws `InvalidArgumentException` (`FlowFieldDefinition::__construct()` rejects attribute-level `'join'` on `lookup`, `ofMany`, or any method outside `['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist']`; `orderByFlowField()` rejects scope-level `'join'`) |
-| Explicit attribute or scope `'join'` on `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, or `HasOneThrough` | Throws `InvalidArgumentException` in `orderByFlowField()` (unless overridden to `'subquery'` via the scope argument) |
 
 Additional sorting details:
 
 - Supports `HasOneOrMany` (including `MorphOneOrMany` and self-referencing relations), `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (via Eloquent's `getRelationExistenceQuery()`).
 - Supports `sum`, `count`, `avg`, `average`, `min`, `max`, `exists`, `doesnt_exist` (with 0-row parents sorting as `1`), `distinct: true` on `count`/`sum`/`avg`/`average`, and `lookup` / `ofMany`.
-- With `'join'` (on `HasOneOrMany` / `MorphOneOrMany` aggregates without `ofMany`), 0-row parents sort as `0` for `sum`, `count`, and `exists`, `1` for `doesnt_exist`, and SQL `NULL` for `avg`, `average`, `min`, and `max`.
+- With `'join'` (on `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` aggregates without `ofMany`), 0-row parents sort as `0` for `sum`, `count`, and `exists`, `1` for `doesnt_exist`, and SQL `NULL` for `avg`, `average`, `min`, and `max`. Both `'subquery'` and `'join'` validate direction strictly (`'asc'` or `'desc'`, case-insensitive) and throw `InvalidArgumentException` otherwise.
 - On the `20,046,720`-row `medium` benchmark, winner selection depends on host RAM/CPU and engine: on the `8`-core / `5.9 GB` container, PostgreSQL `18.6` ran `'join'` faster on `sum` (`2.15x`) and `doesnt_exist` (`1.61x`) while `'subquery'` ran faster on `distinct_sum`; on the `2` vCPU / `1.94 GB` Linux VPS, PostgreSQL `18.7` ran `'subquery'` faster on all three, while MariaDB `13.0.2` ran `'join'` faster on `doesnt_exist` (`1.87x`) and `distinct_sum` (`1.16x`). SQLite ran `'subquery'` faster on both hosts. Using `orderByStrategy` per field lets you pick the faster strategy for each metric on your target hardware.
 - Supports `lookup` (and `ofMany`) via a correlated `LIMIT 1` / `ORDER BY ... LIMIT 1` subquery. Add a composite index on `(foreign_key, order_column, primary_key)` for large tables.
 - Preserves base constraints from the relationship query and applies the FlowField's `where` conditions.
@@ -304,7 +303,7 @@ For list endpoints, apply the same allowlist in the controller and pass `$reques
 
 - **`DECIMAL` values**: PDO may return `sum`, `avg`, `min`, and `max` as numeric strings (for example, `'1250.75'`) and `0` when empty. Cast explicitly in `toArray()` when strict JSON numeric types are required (preserving `null` for `avg`, `average`, `min`, and `max`).
 - **Boolean and count fields**: `count` returns `int`; `exists` and `doesnt_exist` return `bool`.
-- **Empty results (`null`, `0`, `false`)**: cached via an internal miss sentinel, so repeated reads do not re-query the database.
+- **Empty results (`0`, `false`, `null`)**: `0` and `false` are cached as hits in both L1 and L2 via an internal miss sentinel. Because `FlowFieldCache::put()` stores raw `null` and Laravel's `Repository::get()` treats `null` as a cache miss, `null` results (for example, empty `avg`/`min`/`max`/`lookup`) are L1 hits within the same request when `l1_cache` is enabled, but re-query SQL on L2 reads across requests.
 - **Not stored in `$attributes` or `$relations`**: do not use `$this->attributes['balance']` or `$this->whenLoaded('balance')`. Read fields via `$this->balance` or `$this->getFlowFieldValues(...)`.
 - **`ttl: 0` fields**: always query the database on every access, including after `withFlowFields()`. Avoid putting `ttl: 0` fields on large list endpoints.
 - **Octane / long-running workers**: `ResetFlowFieldState` auto-registers when `laravel/octane` is installed to clear L1 cache, pending Laravel 10 `retrieved` fallbacks, and buffered batches per operation. On Swoole coroutine mode, set `FLOWFIELD_L1_CACHE=false`; reads then hit Redis L2 instead of SQL.

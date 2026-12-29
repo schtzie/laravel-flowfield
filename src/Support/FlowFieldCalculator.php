@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
@@ -158,6 +159,12 @@ class FlowFieldCalculator
             $first = $group[0];
             $relation = Relation::noConstraints(fn () => static::resolveRelation($sample, $first->relation));
 
+            if ($relation instanceof MorphTo) {
+                static::calculateMorphToBatchGroup($models, $relation, $group, $results);
+
+                continue;
+            }
+
             $meta = static::resolveBatchRelationMeta($relation);
 
             if ($meta === null) {
@@ -176,9 +183,17 @@ class FlowFieldCalculator
                 $lk = $model->getAttribute($localKey);
                 $pk = $model->getKey();
 
-                if ((is_int($lk) || is_string($lk)) && (is_int($pk) || is_string($pk))) {
+                if (! is_int($pk) && ! is_string($pk)) {
+                    continue;
+                }
+
+                if (is_int($lk) || is_string($lk)) {
                     $parentKeys[] = $lk;
                     $localToPrimary[(string) $lk][] = (string) $pk;
+                } else {
+                    foreach ($group as $def) {
+                        $results[(string) $pk][$def->name] = static::normalizeAggregateValue($def->method, null);
+                    }
                 }
             }
 
@@ -239,6 +254,106 @@ class FlowFieldCalculator
     }
 
     /**
+     * Batch a coalescible MorphTo aggregate group with one grouped query per distinct resolved morph type.
+     *
+     * Unresolved rows (null/empty morph type, null foreign key, or unresolvable type) receive
+     * normalized empty values without executing SQL.
+     *
+     * @param  array<int, Model>  $models
+     * @param  MorphTo<*, *>  $sampleRelation
+     * @param  array<int, FlowFieldDefinition>  $group
+     * @param  array<string, array<string, mixed>>  $results
+     * @return void
+     */
+    protected static function calculateMorphToBatchGroup(
+        array $models,
+        MorphTo $sampleRelation,
+        array $group,
+        array &$results,
+    ): void {
+        $first = $group[0];
+        $morphTypeCol = $sampleRelation->getMorphType();
+        $foreignKeyCol = $sampleRelation->getForeignKeyName();
+        $partitions = [];
+
+        foreach ($models as $model) {
+            $pk = $model->getKey();
+            if (! is_int($pk) && ! is_string($pk)) {
+                continue;
+            }
+
+            $rawType = $model->getAttribute($morphTypeCol);
+            $fk = $model->getAttribute($foreignKeyCol);
+
+            if (! is_string($rawType) || $rawType === '' || (! is_int($fk) && ! is_string($fk))) {
+                foreach ($group as $def) {
+                    $results[(string) $pk][$def->name] = static::normalizeAggregateValue($def->method, null);
+                }
+
+                continue;
+            }
+
+            $targetClass = Relation::getMorphedModel($rawType) ?? $rawType;
+
+            if (! class_exists($targetClass) || ! is_subclass_of($targetClass, Model::class)) {
+                foreach ($group as $def) {
+                    $results[(string) $pk][$def->name] = static::normalizeAggregateValue($def->method, null);
+                }
+
+                continue;
+            }
+
+            $partitions[$targetClass]['sample'] ??= $model;
+            $partitions[$targetClass]['ids'][] = $fk;
+            $partitions[$targetClass]['map'][(string) $fk][] = (string) $pk;
+        }
+
+        foreach ($partitions as $targetClass => $partition) {
+            $sample = $partition['sample'];
+            $typedRelation = Relation::noConstraints(fn () => static::resolveRelation($sample, $first->relation));
+            $targetInstance = new $targetClass;
+            $targetTable = $targetInstance->getTable();
+            $ownerKey = $typedRelation instanceof MorphTo
+                ? ($typedRelation->getOwnerKeyName() ?: $targetInstance->getKeyName())
+                : $targetInstance->getKeyName();
+            $groupKey = static::qualifyColumn($ownerKey, $targetTable);
+            $query = $typedRelation->getQuery();
+            $ownerIds = array_values(array_unique($partition['ids'], SORT_REGULAR));
+
+            $grammar = $query->getQuery()->getGrammar();
+            $query->whereIn($groupKey, $ownerIds);
+            $first->applyWhere($query);
+
+            $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
+            foreach ($group as $idx => $def) {
+                $selects[] = static::buildAggregateFragment($def, $grammar)." as __ff_{$idx}";
+            }
+
+            $rows = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->groupBy($groupKey)->get();
+            $mapped = [];
+
+            foreach ($rows as $row) {
+                $fk = $row->__ff_fk;
+                if (is_int($fk) || is_string($fk)) {
+                    $mapped[(string) $fk] = $row;
+                }
+            }
+
+            foreach ($partition['map'] as $fkStr => $primaryKeys) {
+                $row = $mapped[$fkStr] ?? null;
+
+                foreach ($primaryKeys as $pkStr) {
+                    foreach ($group as $idx => $def) {
+                        $alias = "__ff_{$idx}";
+                        $raw = $row !== null ? $row->{$alias} : null;
+                        $results[$pkStr][$def->name] = static::normalizeAggregateValue($def->method, $raw);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Resolve the parent local key, grouped SQL column, and base query for a batch-groupable relation.
      *
      * Returns null for relations that must fall back to per-model calculation.
@@ -246,7 +361,7 @@ class FlowFieldCalculator
      * @param  Relation<*, *, *>  $relation
      * @return array{0: string, 1: string, 2: Builder<*>}|null
      */
-    protected static function resolveBatchRelationMeta(Relation $relation): ?array
+    public static function resolveBatchRelationMeta(Relation $relation): ?array
     {
         if ($relation instanceof HasOneOrMany) {
             $relatedTable = $relation->getRelated()->getTable();
@@ -259,6 +374,13 @@ class FlowFieldCalculator
             }
 
             return [$relation->getLocalKeyName(), $qualifiedFk, $query];
+        }
+
+        if ($relation instanceof BelongsTo && ! $relation instanceof MorphTo) {
+            $relatedTable = $relation->getRelated()->getTable();
+            $qualifiedOwnerKey = static::qualifyColumn($relation->getOwnerKeyName(), $relatedTable);
+
+            return [$relation->getForeignKeyName(), $qualifiedOwnerKey, $relation->getQuery()];
         }
 
         if ($relation instanceof BelongsToMany) {

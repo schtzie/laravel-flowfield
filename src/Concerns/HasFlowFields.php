@@ -156,15 +156,40 @@ trait HasFlowFields
      */
     public function scopeWithFlowFields(Builder $query, string ...$fields): Builder
     {
+        return $this->registerFlowFieldEagerWarm($query, $fields, false);
+    }
+
+    /**
+     * Eagerly calculate and cache only missing FlowFields for every model returned by this query.
+     *
+     * @param  Builder<static>  $query
+     * @param  string  ...$fields
+     * @return Builder<static>
+     */
+    public function scopeWithFlowFieldsIfMissing(Builder $query, string ...$fields): Builder
+    {
+        return $this->registerFlowFieldEagerWarm($query, $fields, true);
+    }
+
+    /**
+     * Attach eager batch warming via Builder::afterQuery() on Laravel 11+ or retrieved fallback on Laravel 10.
+     *
+     * @param  Builder<static>  $query
+     * @param  array<int, string>  $fields
+     * @param  bool  $onlyMissing
+     * @return Builder<static>
+     */
+    protected function registerFlowFieldEagerWarm(Builder $query, array $fields, bool $onlyMissing): Builder
+    {
         if (method_exists($query, 'afterQuery')) {
-            $query->afterQuery(function (iterable $models) use ($fields): void {
-                FlowFieldCache::warmBatch($models, empty($fields) ? null : $fields);
+            $query->afterQuery(function (iterable $models) use ($fields, $onlyMissing): void {
+                FlowFieldCache::warmBatch($models, empty($fields) ? null : $fields, $onlyMissing);
             });
 
             return $query;
         }
 
-        $this->registerRetrievedFallback($query->getModel()::class, $fields);
+        $this->registerRetrievedFallback($query->getModel()::class, $fields, $onlyMissing);
 
         return $query;
     }
@@ -175,9 +200,10 @@ trait HasFlowFields
      *
      * @param  class-string<Model>  $modelClass
      * @param  array<int, string>  $fields
+     * @param  bool  $onlyMissing
      * @return void
      */
-    protected function registerRetrievedFallback(string $modelClass, array $fields): void
+    protected function registerRetrievedFallback(string $modelClass, array $fields, bool $onlyMissing = false): void
     {
         $dispatcher = $modelClass::getEventDispatcher();
 
@@ -185,7 +211,7 @@ trait HasFlowFields
             return;
         }
 
-        $shouldRegister = FlowFieldCache::recordRetrievedFallback($dispatcher, $modelClass, $fields);
+        $shouldRegister = FlowFieldCache::recordRetrievedFallback($dispatcher, $modelClass, $fields, $onlyMissing);
 
         if ($shouldRegister) {
             $modelClass::retrieved(function (Model $model) use ($modelClass, $dispatcher): void {
@@ -195,9 +221,21 @@ trait HasFlowFields
 
                 $pending = FlowFieldCache::getPendingRetrievedFallback($dispatcher, $modelClass);
 
-                if ($pending !== null) {
-                    $model->calcFlowFields(...$pending);
+                if ($pending === null) {
+                    return;
                 }
+
+                if ($pending['onlyMissing']) {
+                    FlowFieldCache::warmBatch(
+                        [$model],
+                        empty($pending['fields']) ? null : $pending['fields'],
+                        true,
+                    );
+
+                    return;
+                }
+
+                $model->calcFlowFields(...$pending['fields']);
             });
         }
     }
@@ -228,6 +266,8 @@ trait HasFlowFields
             $this->assertValidOrderByStrategy($orderByStrategy);
         }
 
+        $direction = $this->assertValidOrderByDirection($direction);
+
         $definitions = static::getFlowFieldDefinitions();
 
         if (! isset($definitions[$field])) {
@@ -248,19 +288,24 @@ trait HasFlowFields
         $parent = new static;
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
-        if ($relation instanceof HasOneOrMany) {
-            if ($strategy === 'join') {
-                if ($this->canUseJoinOrderBy($definition)) {
-                    return $this->applyJoinOrderBy($query, $parent, $relation, $definition, $direction);
-                }
+        $isJoinSupportedRelation = $relation instanceof HasOneOrMany
+            || $relation instanceof BelongsToMany
+            || $relation instanceof HasManyThrough
+            || $relation instanceof HasOneThrough;
 
-                if ($isExplicitJoin) {
-                    throw new InvalidArgumentException(
-                        "FlowField orderByStrategy 'join' is not supported for method '{$definition->method}' or ofMany lookups on field '{$field}'."
-                    );
-                }
+        if ($strategy === 'join' && $isJoinSupportedRelation) {
+            if ($this->canUseJoinOrderBy($definition)) {
+                return $this->applyJoinOrderBy($query, $parent, $relation, $definition, $direction);
             }
 
+            if ($isExplicitJoin) {
+                throw new InvalidArgumentException(
+                    "FlowField orderByStrategy 'join' is not supported for method '{$definition->method}' or ofMany lookups on field '{$field}'."
+                );
+            }
+        }
+
+        if ($relation instanceof HasOneOrMany) {
             $related = $relation->getRelated();
             $relatedTable = $related->getTable();
             $parentTable = $parent->getTable();
@@ -284,12 +329,6 @@ trait HasFlowFields
                 $subQuery->where($morphPrefix.$relation->getMorphType(), $relation->getMorphClass());
             }
         } elseif ($relation instanceof BelongsToMany || $relation instanceof HasManyThrough || $relation instanceof HasOneThrough) {
-            if ($isExplicitJoin) {
-                throw new InvalidArgumentException(
-                    "FlowField orderByStrategy 'join' is not supported for ".$relation::class." relations ('{$field}')."
-                );
-            }
-
             $relationQuery = $relation->getQuery();
             $removedScopes = $relationQuery->removedScopes();
             $relatedQuery = $relation->getRelated()->newQuery();
@@ -301,8 +340,11 @@ trait HasFlowFields
             $subQuery = $relation->getRelationExistenceQuery($relatedQuery, $query);
             $subQuery->getQuery()->columns = null;
             $from = $subQuery->getQuery()->from;
-            $subTable = is_string($from) && stripos($from, ' as ') !== false
-                ? trim(preg_split('/\s+as\s+/i', $from)[1])
+            $aliasParts = is_string($from) && stripos($from, ' as ') !== false
+                ? preg_split('/\s+as\s+/i', $from)
+                : false;
+            $subTable = is_array($aliasParts) && isset($aliasParts[1])
+                ? trim($aliasParts[1])
                 : $relation->getRelated()->getTable();
 
             $baseQuery = $relationQuery->getQuery();
@@ -321,6 +363,25 @@ trait HasFlowFields
         $definition->applyWhere($subQuery);
 
         return $query->orderBy($subQuery, $direction);
+    }
+
+    /**
+     * Validate and normalize an orderByFlowField() sort direction ('asc' or 'desc').
+     *
+     * @param  string  $direction
+     * @return string
+     */
+    protected function assertValidOrderByDirection(string $direction): string
+    {
+        $normalized = strtolower($direction);
+
+        if (! in_array($normalized, ['asc', 'desc'], true)) {
+            throw new InvalidArgumentException(
+                "Invalid FlowField order direction '{$direction}'. Expected 'asc' or 'desc'."
+            );
+        }
+
+        return $normalized;
     }
 
     /**
@@ -358,7 +419,7 @@ trait HasFlowFields
      *
      * @param  Builder<static>  $query
      * @param  Model  $parent
-     * @param  HasOneOrMany<*, *, *>  $relation
+     * @param  Relation<*, *, *>  $relation
      * @param  FlowFieldDefinition  $definition
      * @param  string  $direction
      * @return Builder<static>
@@ -366,32 +427,33 @@ trait HasFlowFields
     protected function applyJoinOrderBy(
         Builder $query,
         Model $parent,
-        HasOneOrMany $relation,
+        Relation $relation,
         FlowFieldDefinition $definition,
         string $direction,
     ): Builder {
+        $meta = FlowFieldCalculator::resolveBatchRelationMeta($relation);
+
+        if ($meta === null) {
+            throw new InvalidArgumentException(
+                "FlowField orderByStrategy 'join' is not supported for ".$relation::class." relations ('{$definition->name}')."
+            );
+        }
+
+        [$localKey, $groupKey, $aggQuery] = $meta;
         $relatedTable = $relation->getRelated()->getTable();
         $parentTable = $parent->getTable();
-        $localKey = $relation->getLocalKeyName();
-        $qualifiedFk = FlowFieldCalculator::qualifyColumn($relation->getForeignKeyName(), $relatedTable);
-
-        $aggQuery = $relation->getQuery();
         $grammar = $aggQuery->getQuery()->getGrammar();
-
-        if ($relation instanceof MorphOneOrMany) {
-            $qualifiedMorph = FlowFieldCalculator::qualifyColumn($relation->getMorphType(), $relatedTable);
-            $aggQuery->where($qualifiedMorph, $relation->getMorphClass());
-        }
 
         $definition->applyWhere($aggQuery);
 
         $expr = FlowFieldCalculator::buildAggregateFragment($definition, $grammar, $relatedTable, true);
         $aggSub = $aggQuery->toBase()
-            ->selectRaw($grammar->wrap($qualifiedFk)." as __ff_fk, {$expr} as __ff_val")
-            ->groupBy($qualifiedFk);
+            ->select([])
+            ->selectRaw($grammar->wrap($groupKey)." as __ff_fk, {$expr} as __ff_val")
+            ->groupBy($groupKey);
 
         $joinAlias = '__ff_agg';
-        $dir = strtolower($direction) === 'desc' ? 'desc' : 'asc';
+        $dir = $this->assertValidOrderByDirection($direction);
 
         if ($query->getQuery()->columns === null) {
             $query->select("{$parentTable}.*");

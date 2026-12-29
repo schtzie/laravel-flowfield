@@ -519,7 +519,9 @@ class HasFlowFieldsTest extends TestCase
 
     public function test_order_by_flow_field_rejects_unsupported_method(): void
     {
-        $model = new class extends TestCustomer
+        $this->expectException(InvalidArgumentException::class);
+
+        new class extends TestCustomer
         {
             #[FlowField(method: 'median', relation: 'entries', column: 'amount')]
             protected function medianAmount(): Attribute
@@ -527,9 +529,22 @@ class HasFlowFieldsTest extends TestCase
                 return Attribute::make(get: fn () => null);
             }
         };
+    }
 
-        $this->expectException(InvalidArgumentException::class);
-        $model::orderByFlowField('median_amount')->get();
+    public function test_order_by_flow_field_rejects_invalid_direction_on_both_strategies(): void
+    {
+        foreach (['subquery', 'join'] as $strategy) {
+            config(['flowfield.order_by_strategy' => $strategy]);
+
+            $caught = false;
+            try {
+                TestCustomer::orderByFlowField('balance', 'DESC ');
+            } catch (InvalidArgumentException) {
+                $caught = true;
+            }
+
+            $this->assertTrue($caught, "Expected InvalidArgumentException for invalid direction on '{$strategy}' strategy.");
+        }
     }
 
     public function test_retrieved_fallback_registers_once_per_dispatcher_and_re_registers_on_new_dispatcher(): void

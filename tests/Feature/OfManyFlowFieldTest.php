@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
 use Schtzie\FlowField\Tests\Fixtures\TestComment;
@@ -413,7 +414,9 @@ class OfManyFlowFieldTest extends TestCase
 
     public function test_of_many_with_non_lookup_method_throws_invalid_argument_exception(): void
     {
-        $definition = new FlowFieldDefinition(
+        $this->expectException(InvalidArgumentException::class);
+
+        new FlowFieldDefinition(
             name: 'invalid_method',
             method: 'sum',
             relation: 'entries',
@@ -423,9 +426,23 @@ class OfManyFlowFieldTest extends TestCase
             cacheKey: null,
             ofMany: 'latest',
         );
+    }
 
-        $this->expectException(InvalidArgumentException::class);
-        FlowFieldCalculator::calculate($this->customer, $definition);
+    public function test_of_many_latest_and_oldest_do_not_invalidate_on_created_at_update(): void
+    {
+        $entry = TestEntry::create([
+            'customer_id' => $this->customer->id,
+            'amount' => 100,
+            'type' => 'invoice',
+        ]);
+
+        $this->assertSame('invoice', $this->customer->latest_entry_type_inline);
+        $latestKey = FlowFieldCache::buildKey($this->customer, 'latest_entry_type_inline');
+        $this->assertSame('invoice', Cache::store('array')->get($latestKey));
+
+        $entry->update(['created_at' => now()->subDay()]);
+
+        $this->assertSame('invoice', Cache::store('array')->get($latestKey));
     }
 
     public function test_of_many_with_non_has_one_or_many_relation_throws_invalid_argument_exception(): void

@@ -23,6 +23,7 @@ return [
     'l1_cache' => env('FLOWFIELD_L1_CACHE', true),
     'l1_max_entries' => 500,
     'order_by_strategy' => env('FLOWFIELD_ORDER_BY_STRATEGY', 'subquery'),
+    'model_paths' => [],
 ];
 ```
 
@@ -35,7 +36,35 @@ return [
 - **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, `flushL1()`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`, clamped to at least `1`; uses FIFO eviction of the oldest inserted key when full).
-- **`order_by_strategy`**: Default query strategy for `orderByFlowField()` (`'subquery'` default, or `'join'` for a derived-table `LEFT JOIN ... GROUP BY` on `HasOneOrMany` / `MorphOneOrMany` aggregates). Can be overridden per field via `#[FlowField(orderByStrategy: ...)]` or per query via the 3rd argument to `orderByFlowField($field, $direction, $orderByStrategy)` (precedence: scope argument > attribute > config). Invalid values throw `InvalidArgumentException`. When `'join'` comes from global config, `lookup`, `ofMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, and `Through` relations fall back silently to `'subquery'`; when `'join'` is set explicitly on the attribute or scope argument for those fields, `InvalidArgumentException` is thrown.
+- **`order_by_strategy`**: Default query strategy for `orderByFlowField()` (`'subquery'` default, or `'join'` for a derived-table `LEFT JOIN ... GROUP BY` on aggregate methods across `HasOneOrMany`, `MorphOneOrMany`, `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough`). Can be overridden per field via `#[FlowField(orderByStrategy: ...)]` or per query via the 3rd argument to `orderByFlowField($field, $direction, $orderByStrategy)`. Invalid values and directions throw `InvalidArgumentException`. When `'join'` comes from global config, `lookup` and `ofMany` fall back silently to `'subquery'`; explicit `'join'` on `lookup` or `ofMany` throws `InvalidArgumentException`.
+- **`model_paths`**: Optional `namespace => directory` map used by zero-argument Artisan commands (`flowfield:warm`, `flowfield:flush`, `flowfield:list`). Defaults to `[]`, which resolves at runtime to `['App\\Models\\' => app_path('Models')]`. See [Model Discovery Paths](#model-discovery-paths) below for modular layouts and `config:cache` notes.
+
+### Model Discovery Paths
+
+Zero-argument Artisan commands (`flowfield:warm`, `flowfield:flush`, `flowfield:list`) scan directories listed in `config('flowfield.model_paths')` via `BaseFlowFieldCommand::discoverModels()`.
+
+Leaving `'model_paths' => []` (the default) tells `discoverModels()` to fall back at runtime to `['App\\Models\\' => app_path('Models')]`. The config value ships empty so `php artisan config:cache` does not bake a build-machine path into the cached config file.
+
+For modular or DDD applications with models outside `app/Models`, map each PSR-4 namespace prefix to its directory:
+
+```php
+// config/flowfield.php
+'model_paths' => [
+    'App\\Models\\' => app_path('Models'),
+    'App\\Domain\\Billing\\Models\\' => app_path('Domain/Billing/Models'),
+    'Modules\\Inventory\\Models\\' => base_path('modules/Inventory/Models'),
+],
+```
+
+When `model_paths` is non-empty, `App\Models\` is not appended automatically. Include `'App\\Models\\' => app_path('Models')` explicitly if you still have FlowField models there.
+
+Discovery behavior:
+
+- Non-string keys, non-string or empty directory values, and nonexistent directories are skipped.
+- Each directory path is canonicalized via `realpath()` before scanning recursively with `File::allFiles()`.
+- Trailing backslashes on namespace prefixes are normalized, and discovered class names are deduplicated.
+- Files are never loaded with `require` or `include`. Discovery derives class names from relative paths and checks them with `class_exists()`, relying on Composer autoloading, then filters to concrete `Model` subclasses that use `HasFlowFields`.
+- If you run `php artisan config:cache` in production with `app_path()` or `base_path()` inside `model_paths`, PHP evaluates those helpers when the cache is built and stores absolute paths. Keep them aligned with the deployment path, or rebuild `config:cache` during deploy.
 
 ### Recommended Performance Configuration
 
@@ -135,7 +164,7 @@ return [
 Runtime guidance:
 
 - **Shared L2 cache required**: configure Redis or Memcached for `flowfield.cache.store`. Do not use `array` on Octane because each worker owns an isolated memory array.
-- **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache` and `$usesTagsCache` are cleared alongside L1 values.
+- **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache`, `$usesTagsCache`, `$usesFlowFieldsCache`, `$usesInvalidatesFlowFieldsCache`, `$l1Cache`, and pending Laravel 10 retrieved fallbacks are cleared (`HasFlowFields::$flowFieldRegistry` stays warm).
 - **Swoole coroutine mode**: concurrent coroutines inside one worker share PHP static arrays (`$l1Cache` and `FlowFieldBatch`). Set `FLOWFIELD_L1_CACHE=false` and avoid `FlowFieldBatch::defer()` across coroutine yields.
 - **FrankenPHP worker mode, RoadRunner, and Swoole non-coroutine (`SWOOLE_PROCESS`)**: safe with automatic `ResetFlowFieldState` registration and a shared L2 cache store.
 

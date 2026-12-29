@@ -5,6 +5,7 @@ namespace Schtzie\FlowField;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\ServiceProvider;
 use Schtzie\FlowField\Console\Commands\FlowFieldFlushCommand;
+use Schtzie\FlowField\Console\Commands\FlowFieldListCommand;
 use Schtzie\FlowField\Console\Commands\FlowFieldWarmCommand;
 use Schtzie\FlowField\Listeners\ResetFlowFieldState;
 
@@ -39,6 +40,7 @@ class FlowFieldServiceProvider extends ServiceProvider
             $this->commands([
                 FlowFieldWarmCommand::class,
                 FlowFieldFlushCommand::class,
+                FlowFieldListCommand::class,
             ]);
         }
 

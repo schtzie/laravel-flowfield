@@ -17,7 +17,9 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
     protected $signature = 'flowfield:warm
                             {model? : The model class to warm (e.g. App\\Models\\Customer)}
                             {--id= : Warm a specific record by ID}
-                            {--field= : Warm a specific field only}';
+                            {--field= : Warm a specific field only}
+                            {--missing : Skip fields already present in cache}
+                            {--chunk=200 : Number of records to process per batch}';
 
     protected $description = 'Warm FlowField cache for all or specific models';
 
@@ -30,22 +32,59 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
     {
         $rawField = $this->option('field');
         $field = is_string($rawField) ? $rawField : null;
+        $onlyMissing = (bool) $this->option('missing');
+        $rawChunk = $this->option('chunk');
+        $chunk = $this->parsePositiveInt($rawChunk);
+
+        if ($chunk === null) {
+            $this->error('Option --chunk must be a positive integer.');
+
+            return self::FAILURE;
+        }
 
         return $this->runForModels(
-            fn (string $model, ?string $id): int => $this->warmModel($model, $id, $field),
+            fn (string $model, ?string $id): int => $this->warmModel($model, $id, $field, $onlyMissing, $chunk),
         );
     }
 
     /**
-     * Validate options and warm cache entries for one record ID or chunk through the table in batches of 200.
+     * Parse a CLI option as a positive integer (>= 1), returning null otherwise.
+     *
+     * @param  mixed  $value
+     * @return ?int
+     */
+    protected function parsePositiveInt(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value >= 1 ? $value : null;
+        }
+
+        if (is_string($value) && preg_match('/^[0-9]+$/', $value) === 1) {
+            $parsed = (int) $value;
+
+            return $parsed >= 1 ? $parsed : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Validate options and warm cache entries for one record ID or chunk through the table.
      *
      * @param  string  $modelClass
      * @param  ?string  $id
      * @param  ?string  $field
+     * @param  bool  $onlyMissing
+     * @param  int  $chunk
      * @return int
      */
-    protected function warmModel(string $modelClass, ?string $id, ?string $field): int
-    {
+    protected function warmModel(
+        string $modelClass,
+        ?string $id,
+        ?string $field,
+        bool $onlyMissing = false,
+        int $chunk = 200,
+    ): int {
         if (! $this->validateModelClass($modelClass)) {
             return self::FAILURE;
         }
@@ -85,7 +124,12 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
                 return self::FAILURE;
             }
 
-            FlowFieldCache::warm($model, $fields);
+            if ($onlyMissing) {
+                FlowFieldCache::warmBatch([$model], $fields, true);
+            } else {
+                FlowFieldCache::warm($model, $fields);
+            }
+
             $this->info("Warmed FlowFields for {$modelClass} #{$id}.");
 
             return self::SUCCESS;
@@ -97,8 +141,8 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
         $bar = $this->output->createProgressBar($total);
         $bar->start();
 
-        $query->chunkById(200, function (Collection $records) use ($bar, $fields): void {
-            FlowFieldCache::warmBatch($records, $fields);
+        $query->chunkById($chunk, function (Collection $records) use ($bar, $fields, $onlyMissing): void {
+            FlowFieldCache::warmBatch($records, $fields, $onlyMissing);
             $bar->advance($records->count());
         });
 

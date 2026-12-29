@@ -6,11 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `flowfield:list {model?} {--json}` Artisan command inspecting declared FlowFields, resolved TTLs, effective `orderByStrategy`, cache keys, `where` clauses, and `[v2.0 deprecation]` warnings for `lookup` + `'*'`, `distinct: true` on non-distinct methods, and `sum`/`avg`/`average` + `'*'`.
+- Optional `flowfield.model_paths` config (`[]` by default, resolving at runtime to `['App\\Models\\' => app_path('Models')]` for `config:cache` portability) with `realpath()` canonicalization and FQCN deduplication in `BaseFlowFieldCommand::discoverModels()`.
+- `flowfield:warm` flags `{--missing}` (skip already-cached entries via `warmBatch(..., true)`) and `{--chunk=200}` (validated positive integer batch size).
+- Cache-aware batch reads and warming: `FlowFieldCache::readManyFromCache()` using PSR-16 `getMultiple()` (untagged cross-model batching; per-entity `taggedStore()->getMultiple()` when `usesTags()` is true), `FlowFieldCache::warmBatch(..., bool $onlyMissing = false)`, and `scopeWithFlowFieldsIfMissing()` (honored by Laravel 10 `retrieved` fallback `WeakMap`).
+- `FlowFieldBatch::recordMany()` helper mirroring `FlowFieldCache::invalidateMany()` deduplication and null-skipping.
+- `FlowFieldCache::usesInvalidatesFlowFields()` memoization cleared by `resetMemoizedState()` (preserved by `flushL1()`).
+- Grouped `BelongsTo` and `MorphTo` batching inside `FlowFieldCalculator::calculateBatch()` (`O(1)` for `BelongsTo`; `O(distinct resolved morph types)` for `MorphTo`, skipping unresolved rows with 0 SQL).
+- Opt-in `order_by_strategy: 'join'` support for `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` (reusing public `FlowFieldCalculator::resolveBatchRelationMeta()` with `->select([])` strict-mode safety), plus self-referencing `HasMany` `'join'` test coverage.
+- Lean 2-leg CI integration matrix in `.github/workflows/tests.yml`: PHP `8.1` / Laravel `10.*` and PHP `8.4` / Laravel `13.*` against MySQL `8.4`, MariaDB `12.3`, PostgreSQL `18`, and Redis `7-alpine`.
+
+### Changed
+
+- `FlowFieldDefinition::__construct()` now validates `method` against `SUPPORTED_METHODS` and rejects `ofMany !== null && $method !== 'lookup'` eagerly on model boot (SemVer-safe subset).
+- `FlowFieldDefinition::getRelevantColumns(?string $relatedKeyName = null)` tracks `$relatedKeyName ?? 'id'` instead of `'created_at'` for `ofMany: 'latest'|'oldest'`, matching `FlowFieldCalculator::resolveOfManyColumns()`.
+- `FlowFieldBatch::flushPending()` groups default `afterCommit()` callbacks by `(db, class, connection)`, invalidates via `invalidateMany()`, and batches `auto_warm` loads via `whereIn()` (`array_chunk(..., 200)`) + `FlowFieldCache::warmBatch()` on the target connection.
+- `InvalidatesFlowFields::loadParentForPropagation()` now removes `SoftDeletingScope` (pointer-only, never used for `auto_warm`) and honors `$connectionName`, so multi-hop propagation continues past soft-deleted intermediate parents without warming deleted models.
+- `HasFlowFields::scopeOrderByFlowField()` and `applyJoinOrderBy()` now validate `$direction` strictly (`'asc'` or `'desc'`, case-insensitive) and guard table alias parsing.
+- `FlowFieldCalculator::resolveBatchRelationMeta()` is now `public static`, and `calculateBatch()` fills normalized empty values for null/orphaned parent keys.
+
+### Upgrade Notes
+
+- `applyJoinOrderBy()` now throws `InvalidArgumentException` for directions other than `'asc'` or `'desc'` (case-insensitive) instead of silently coercing invalid strings to `'asc'`.
+- Multi-hop invalidation now continues through soft-deleted intermediate parents via pointer-only `SoftDeletingScope` removal without warming the soft-deleted parent record itself.
+- Explicit `'join'` on `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` is now supported instead of throwing `InvalidArgumentException`.
+- Subclasses overriding `FlowFieldDefinition::getRelevantColumns()` should accept the optional `?string $relatedKeyName = null` parameter.
+- Deferred to `v2.0` (warnings only in `flowfield:list` during `v1.3.0`): rejecting `lookup` with `column: '*'`, rejecting `distinct: true` on non-distinct methods or `sum`/`avg`/`average` with `column: '*'`, and sentinel-wrapping cached `null` values.
+
 ## [1.2.1] - 2026-12-28
 
 `v1.2.1: PHPStan level max, multi-DB/Redis integration CI, and README banners`
 
-Changes merged on `main` since `v1.2.0` (`57e02dc...00ba8a1`; `7` commits including PR #2 and PR #3).
+Changes merged on `main` since `v1.2.0` (`57e02dc...e44d7af`; `8` commits including PR #2 and PR #3).
 
 ### Added
 
@@ -18,7 +47,7 @@ Changes merged on `main` since `v1.2.0` (`57e02dc...00ba8a1`; `7` commits includ
 - External-service integration test suite (`tests/Integration/ExternalServicesTest.php`, `647` lines, `4 tests, 52 assertions` per engine), run via `composer test:integration` and excluded from `phpunit.xml` so `composer test` stays service-free; skips cleanly when `FLOWFIELD_IT_DB_DRIVER` is unset (PR #2, PR #3).
 - Covers aggregates, filters, `distinct`, `ofMany`, strict-mode `GROUP BY` `calculateBatch()` without `pivot_*` leakage, `orderByFlowField()` `subquery` and `join` parity, `HasManyThrough` fallback, live Redis tagged invalidation (`l1_cache: false`, `cache.ttl => 0`), transaction rollback, multi-hop relay `auto_warm`, and custom `MorphPivot` attach/detach.
 - GitHub Actions `integration` job (`Integration (MySQL, MariaDB, PostgreSQL, Redis)`) with health checks and existing SHA-pinned actions: MySQL `8.4` (`3308:3306`), MariaDB `12.3` (`3306:3306`), PostgreSQL `18` (`5432:5432`), and Redis `7` (`6379:6379`) (PR #2, PR #3).
-- Light and dark README banners (`docs/images/banner-readme-light.{png,svg}` at `42,616 B`, `docs/images/banner-readme-dark.{png,svg}` at `41,963 B`, `1500x500`, wired via `<picture>` with `width="100%"` to preserve the `3:1` aspect ratio on GitHub) and a full-bleed `1280x640` GitHub social preview asset (`docs/images/banner-social-preview.{png,svg}` at `37,492 B`).
+- Light and dark README banners (`docs/images/banner-readme-light.{png,svg}` at `42,616 B` PNG / `3,695 B` SVG, `docs/images/banner-readme-dark.{png,svg}` at `41,963 B` PNG / `3,695 B` SVG, `1500x500`, wired via `<picture>` with `width="100%"` to preserve the `3:1` aspect ratio on GitHub) and a full-bleed `1280x640` GitHub social preview asset (`docs/images/banner-social-preview.{png,svg}` at `37,492 B` PNG / `3,612 B` SVG).
 
 ### Changed
 

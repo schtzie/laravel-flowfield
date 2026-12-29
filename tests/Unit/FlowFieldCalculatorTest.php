@@ -271,7 +271,9 @@ class FlowFieldCalculatorTest extends TestCase
 
     public function test_invalid_method_throws_exception(): void
     {
-        $definition = new FlowFieldDefinition(
+        $this->expectException(\InvalidArgumentException::class);
+
+        new FlowFieldDefinition(
             name: 'invalid',
             method: 'invalid_method',
             relation: 'entries',
@@ -280,9 +282,6 @@ class FlowFieldCalculatorTest extends TestCase
             ttl: null,
             cacheKey: null,
         );
-
-        $this->expectException(\InvalidArgumentException::class);
-        FlowFieldCalculator::calculate($this->customer, $definition);
     }
 
     public function test_build_aggregate_fragment_rejects_invalid_column_identifier(): void

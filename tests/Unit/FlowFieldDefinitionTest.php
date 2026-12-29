@@ -194,11 +194,44 @@ class FlowFieldDefinitionTest extends TestCase
     public function test_get_relevant_columns_includes_of_many_ordering_column(): void
     {
         $latest = new FlowFieldDefinition('latest', 'lookup', 'entries', 'type', [], null, null, false, 'latest');
+        $oldest = new FlowFieldDefinition('oldest', 'lookup', 'entries', 'type', [], null, null, false, 'oldest');
         $custom = new FlowFieldDefinition('custom', 'lookup', 'entries', 'type', [], null, null, false, ['amount', 'max']);
 
-        $this->assertContains('created_at', $latest->getRelevantColumns());
+        $this->assertNotContains('created_at', $latest->getRelevantColumns());
+        $this->assertContains('id', $latest->getRelevantColumns());
+        $this->assertContains('entry_uuid', $oldest->getRelevantColumns('entry_uuid'));
         $this->assertContains('amount', $custom->getRelevantColumns());
         $this->assertContains('type', $custom->getRelevantColumns());
+    }
+
+    public function test_constructor_rejects_invalid_method_and_of_many_on_non_lookup(): void
+    {
+        $caughtMethod = false;
+        try {
+            new FlowFieldDefinition('bad', 'median', 'entries', 'amount', [], null, null);
+        } catch (InvalidArgumentException) {
+            $caughtMethod = true;
+        }
+        $this->assertTrue($caughtMethod);
+
+        $caughtOfMany = false;
+        try {
+            new FlowFieldDefinition('bad', 'count', 'entries', '*', [], null, null, false, 'latest');
+        } catch (InvalidArgumentException) {
+            $caughtOfMany = true;
+        }
+        $this->assertTrue($caughtOfMany);
+    }
+
+    public function test_constructor_allows_v2_deferred_definitions_for_semver_safety(): void
+    {
+        $lookupWildcard = new FlowFieldDefinition('lw', 'lookup', 'entries', '*', [], null, null, false, 'latest');
+        $distinctMin = new FlowFieldDefinition('dm', 'min', 'entries', 'amount', [], null, null, true);
+        $sumWildcard = new FlowFieldDefinition('sw', 'sum', 'entries', '*', [], null, null);
+
+        $this->assertSame('*', $lookupWildcard->column);
+        $this->assertTrue($distinctMin->distinct);
+        $this->assertSame('*', $sumWildcard->column);
     }
 
     public function test_where_with_integer_list_uses_where_in(): void
