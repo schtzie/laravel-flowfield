@@ -51,7 +51,7 @@ Validation and fallback rules:
 | Case | Behavior |
 |---|---|
 | Invalid value or typo (for example, `'joiin'`, `''`, or non-string config) | Throws `InvalidArgumentException` from the attribute definition, scope argument, or global config |
-| Global config `'join'` on non-join fields (`lookup` and `ofMany`) | Falls back silently to `'subquery'` so one global setting works across all models (all 9 aggregate-groupable relations support `'join'`) |
+| Global config `'join'` on non-join fields (`lookup` and `ofMany`) | Falls back silently to `'subquery'` so one global setting works across all models (all 9 relations supported by `orderByFlowField()` accept `'join'`; `BelongsTo` and `MorphTo` batch in `calculateBatch()` but throw in `orderByFlowField()`) |
 | Explicit attribute or scope `'join'` on `lookup`, `ofMany`, or unsupported aggregate methods | Throws `InvalidArgumentException` (`FlowFieldDefinition::__construct()` rejects attribute-level `'join'` on `lookup`, `ofMany`, or any method outside `['sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist']`; `orderByFlowField()` rejects scope-level `'join'`) |
 
 Additional sorting details:

@@ -40,12 +40,12 @@ flowchart LR
         Attr["#[FlowField] method"]
         Def["FlowFieldDefinition registry"]
         Read["$model->field / getFlowFieldValues()"]
-        WithScope["scopeWithFlowFields()"]
+        WithScope["scopeWithFlowFields() / scopeWithFlowFieldsIfMissing()"]
         OrderScope["scopeOrderByFlowField() (orderByStrategy)"]
     end
 
     subgraph Core["Core Support"]
-        Cache["FlowFieldCache (L1 array, keys, tags, fail_open)"]
+        Cache["FlowFieldCache (L1 array, epoch keys, fail_open)"]
         Calc["FlowFieldCalculator (calculate, batch, ofMany, SQL helpers)"]
         Batch["FlowFieldBatch (defer, record, recordMany)"]
     end
@@ -69,12 +69,12 @@ flowchart LR
     Def --> WithScope
     Def --> OrderScope
     Read -->|"remember()"| Cache
-    WithScope -->|"warmBatch() / withFlowFieldsIfMissing() (L11+) / retrieved (L10)"| Cache
+    WithScope -->|"warmBatch() / onlyMissing (L11+ & L10 retrieved)"| Cache
     OrderScope -->|"SQL fragments & validation"| Calc
     OrderScope -->|"subquery / join"| DB
     Cache -->|"miss, ttl: 0, or fail_open"| Calc
     Calc --> DB
-    Cache <-->|"get / put / forever / forget / tags"| Store
+    Cache <-->|"get / getMultiple / put / forever / forget"| Store
     Events -->|"column-diff & morphMap"| Batch
     Events -->|"DB::afterCommit()"| Cache
     Batch -->|"afterCommit() on defer exit"| Cache
@@ -179,7 +179,9 @@ flowchart TD
     Inv -->|"Yes"| InvAll --> NeedLoad
     Inv -->|"No"| InvSel --> NeedLoad
     NeedLoad -->|"No"| Stop
-    NeedLoad -->|"Yes, auto_warm"| LoadFull --> NextHop
+    NeedLoad -->|"Yes, auto_warm"| LoadFull{"Model::find() found?"}
+    LoadFull -->|"Yes"| WarmParent["warm(parent, affectedFields)"] --> NextHop
+    LoadFull -->|"No (soft-deleted)"| LoadPtr
     NeedLoad -->|"Yes, propagate only"| LoadPtr --> NextHop
     NextHop -->|"No"| Stop
     NextHop -->|"Yes"| Recurse --> Visited
@@ -195,7 +197,7 @@ flowchart TD
 | Filtering and distinct | AND-combined equality, `null`, `not_null`, `whereIn`, comparison operators, `between`, `not_between`, `not_in`, `date` (`ilike` intentionally omitted), and `distinct: true` on `count`/`sum`/`avg`/`average` |
 | Relationship coverage | All 11 Eloquent relationship types on single reads and grouped `calculateBatch()` (`BelongsTo` by owner key, `MorphTo` per resolved morph type); `orderByFlowField()` on 9 types (`subquery` on all 9; opt-in `join` on all 9 aggregate types; `BelongsTo` and `MorphTo` throw) |
 | Safe invalidation | `DB::afterCommit()` deferral, column-diff filtering, `Relation::morphMap()` resolution, multi-hop propagation (`max_invalidation_depth`, continuing through soft-deleted intermediates via pointer-only lookup without warming them), cycle guard, `FlowFieldBatch::defer()` / `recordMany()` with batched `auto_warm`, and pivot invalidation patterns |
-| Runtime and operations | Bounded L1 cache, PSR-16 `getMultiple()` batch reads (`warmBatch(onlyMissing: true)` / `withFlowFieldsIfMissing()`), `ttl: 0` bypass, connection-scoped keys with root and entity tags, `fail_open` fallback, native Laravel Octane `ResetFlowFieldState` listener, configurable `model_paths`, and `flowfield:warm` / `flowfield:flush` / `flowfield:list` commands |
+| Runtime and operations | Bounded L1 cache, PSR-16 `getMultiple()` batch reads (`warmBatch(onlyMissing: true)` / `withFlowFieldsIfMissing()`), `ttl: 0` bypass, connection-scoped O(1) epoch-based keys (works on every store without `Cache::tags()`), `fail_open` fallback, native Laravel Octane `ResetFlowFieldState` listener, configurable `model_paths`, and `flowfield:warm` / `flowfield:flush` / `flowfield:list` commands |
 
 ## Requirements
 
@@ -237,7 +239,7 @@ composer analyse
 composer lint:check
 ```
 
-Verified locally on PHP `8.6.1` / PHPUnit `12.5.51`: `351 tests, 1,386 assertions` passing, `composer analyse` (PHPStan `level: max`, `14/14` files) passing with no errors, and `composer lint:check` (Laravel Pint) passing cleanly. Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
+Verified locally on `5c70c67` with PHP `8.4.29` / PHPUnit `12.5.51`: `357 tests, 1,440 assertions` passing, `composer analyse` (PHPStan `level: max`, `14/14` files) returning `[OK] No errors`, `composer lint:check` (Laravel Pint) returning `PASS` (`54 files`), and live integration (`composer test:integration` on PHP `8.4.29`) passing on MariaDB `12.3` + Redis `7-alpine` (`4 tests, 68 assertions`), PostgreSQL `18` + Redis `7-alpine` (`4 tests, 68 assertions`), and MySQL `26.10.0` (`mysql:latest`) + Redis `7-alpine` (`4 tests, 68 assertions`). Cross-database benchmark verification passed `73 / 0` assertions on SQLite `3.54.1`, MariaDB `12.3.4`, and PostgreSQL `18.6` (distinct from the earlier `66 / 66` standalone smoke run).
 
 External-service integration tests live in `tests/Integration/ExternalServicesTest.php` and run via `composer test:integration` (excluded from `phpunit.xml` so `composer test` stays service-free; skips cleanly when `FLOWFIELD_IT_DB_DRIVER` is unset). See [CONTRIBUTING.md](CONTRIBUTING.md#integration-tests) for usage and safety notes.
 

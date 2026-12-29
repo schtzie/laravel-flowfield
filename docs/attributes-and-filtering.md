@@ -342,7 +342,7 @@ $customer->balance;      // served from cache, invalidated on write
 ```
 
 - `calcFlowFields()`, `FlowFieldCache::warm()`, `FlowFieldCache::warmBatch()`, `withFlowFields()` (Laravel 11+), `auto_warm`, and `flowfield:warm` skip fields whose resolved TTL is `0` before executing SQL (when `--field` targets a `ttl: 0` field, `flowfield:warm` prints a skipped notice).
-- Event-driven `invalidateAll()` still attempts to clear L2 entries even when `config('flowfield.cache.ttl') = 0`, so stale keys from earlier positive TTLs or fields with positive attribute overrides are removed on write. With `fail_open: false`, a cache store outage during a write event can still throw an exception.
+- Event-driven `invalidateAll()` still rotates the entity epoch even when `config('flowfield.cache.ttl') = 0`, so stale keys from earlier positive TTLs or fields with positive attribute overrides are invalidated on write. With `fail_open: false`, a cache store outage during a write event can still throw an exception.
 - Positive `ttl` values apply only to the L2 cache store (`$store->put($key, $value, $ttl)`). The in-request L1 array cache does not expire entries by timer; it clears on invalidation, FIFO eviction (`l1_max_entries`), `flushL1()`, or Octane's `ResetFlowFieldState`.
 
 ## Bulk Access (`getFlowFieldValues`)

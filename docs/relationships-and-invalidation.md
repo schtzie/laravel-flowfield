@@ -492,7 +492,7 @@ FlowFieldCache::invalidate(Post::class, $post->id);
 FlowFieldCache::invalidateMany(Tag::class, $affectedTagIds);
 ```
 
-As an alternative, attach a custom `Pivot` or `MorphPivot` model with `->using(...)` and add `InvalidatesFlowFields` to that pivot model. When `->using(...)` is configured, Laravel invokes `$pivot->save()` and `$pivot->delete()` per row during `attach()`, `detach()`, `updateExistingPivot()`, `sync()`, and `toggle()`, firing `created`, `updated` (when dirty), and `deleted` automatically. Wrap bulk `sync()` or `toggle()` operations in `FlowFieldBatch::defer()` to deduplicate tag flushes. Without `->using(...)`, pivot calls bypass model events and require the explicit invalidation patterns above.
+As an alternative, attach a custom `Pivot` or `MorphPivot` model with `->using(...)` and add `InvalidatesFlowFields` to that pivot model. When `->using(...)` is configured, Laravel invokes `$pivot->save()` and `$pivot->delete()` per row during `attach()`, `detach()`, `updateExistingPivot()`, `sync()`, and `toggle()`, firing `created`, `updated` (when dirty), and `deleted` automatically. Wrap bulk `sync()` or `toggle()` operations in `FlowFieldBatch::defer()` to deduplicate invalidations. Without `->using(...)`, pivot calls bypass model events and require the explicit invalidation patterns above.
 
 ```php
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
