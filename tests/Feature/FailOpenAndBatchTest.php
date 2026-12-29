@@ -7,7 +7,6 @@ use Illuminate\Cache\Repository;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use LogicException;
 use RuntimeException;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
@@ -40,6 +39,11 @@ class FailOpenAndBatchTest extends TestCase
             $store = new class extends ArrayStore
             {
                 public function get($key): mixed
+                {
+                    throw new RuntimeException('Cache read unavailable');
+                }
+
+                public function many(array $keys): array
                 {
                     throw new RuntimeException('Cache read unavailable');
                 }
@@ -124,7 +128,7 @@ class FailOpenAndBatchTest extends TestCase
         FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
     }
 
-    public function test_flush_still_throws_logic_exception_on_untagged_store_when_fail_open_enabled(): void
+    public function test_flush_works_on_untagged_store_and_fail_open_handles_write_errors(): void
     {
         config([
             'flowfield.cache.store' => 'array',
@@ -133,7 +137,21 @@ class FailOpenAndBatchTest extends TestCase
         ]);
         FlowFieldCache::resetMemoizedState();
 
-        $this->expectException(LogicException::class);
+        Cache::store('array')->put('app:keep_untagged', 'alive', 3600);
+        $customer = TestCustomer::create(['name' => 'UntaggedFlush']);
+        FlowFieldCache::put($customer, 'balance', 42);
+        FlowFieldCache::flush();
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertSame('alive', Cache::store('array')->get('app:keep_untagged'));
+
+        config([
+            'flowfield.cache.store' => 'failing',
+            'flowfield.fail_open' => true,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(fn (string $message): bool => str_contains($message, 'flush'));
         FlowFieldCache::flush();
     }
 
@@ -153,8 +171,8 @@ class FailOpenAndBatchTest extends TestCase
         FlowFieldCache::invalidateMany(TestCustomer::class, [$c1->id, (string) $c1->id, $c2->id]);
         FlowFieldCache::invalidateMany(\stdClass::class, [1, 2]);
 
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$c1->id}:balance"));
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$c2->id}:balance"));
+        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+        $this->assertNull(FlowFieldCache::get($c2, 'balance'));
     }
 
     public function test_batch_defer_deduplicates_invalidations_and_supports_nesting(): void
@@ -229,7 +247,7 @@ class FailOpenAndBatchTest extends TestCase
         ]));
 
         $this->assertEquals(100, (float) $customer->balance);
-        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+        $cacheKey = FlowFieldCache::buildKey($customer, 'balance');
 
         try {
             DB::transaction(function () use ($customer): void {

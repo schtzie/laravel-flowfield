@@ -33,16 +33,22 @@ class OctaneStateResetTest extends TestCase
 
         $reflection = new ReflectionClass(FlowFieldCache::class);
         $l1Prop = $reflection->getProperty('l1Cache');
+        $l1RootEpochsProp = $reflection->getProperty('l1RootEpochs');
+        $l1EntityEpochsProp = $reflection->getProperty('l1EntityEpochs');
         $traitProp = $reflection->getProperty('usesFlowFieldsCache');
         $invTraitProp = $reflection->getProperty('usesInvalidatesFlowFieldsCache');
 
         $this->assertNotEmpty($l1Prop->getValue());
+        $this->assertNotEmpty($l1RootEpochsProp->getValue());
+        $this->assertNotEmpty($l1EntityEpochsProp->getValue());
         $this->assertArrayHasKey(TestCustomer::class, $traitProp->getValue());
         $this->assertArrayHasKey(TestEntry::class, $invTraitProp->getValue());
 
         FlowFieldCache::flushL1();
 
         $this->assertSame([], $l1Prop->getValue());
+        $this->assertSame([], $l1RootEpochsProp->getValue());
+        $this->assertSame([], $l1EntityEpochsProp->getValue());
         $this->assertArrayHasKey(TestCustomer::class, $traitProp->getValue());
         $this->assertArrayHasKey(TestEntry::class, $invTraitProp->getValue());
 
@@ -92,7 +98,7 @@ class OctaneStateResetTest extends TestCase
             $this->assertNull($batchRef->getProperty('flusher')->getValue());
 
             // Pending fallback is cleared so a plain find() does not recompute FlowFields.
-            $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+            $cacheKey = FlowFieldCache::buildKey($customer, 'balance');
             Cache::store('array')->forget($cacheKey);
             TestCustomer::find($customer->id);
             $this->assertNull(Cache::store('array')->get($cacheKey));

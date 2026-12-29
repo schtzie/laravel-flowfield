@@ -332,7 +332,7 @@ class ExternalServicesTest extends Orchestra
         $this->assertNull(FlowFieldCache::get($c1, 'line_count'));
         $this->assertEquals(0, (float) FlowFieldCache::get($c2, 'balance'));
 
-        // Root-tag flush preserves unrelated app Redis key.
+        // Root-epoch flush preserves unrelated app Redis key.
         FlowFieldCache::flush();
         $this->assertNull(FlowFieldCache::get($c2, 'balance'));
         $this->assertSame('alive', Cache::store('it_redis')->get('app:ci_keep'));
@@ -349,7 +349,7 @@ class ExternalServicesTest extends Orchestra
         $this->assertEquals(250, (float) $c1->balance);
         $this->assertNull(FlowFieldCache::get($c1, 'balance'));
 
-        // warmBatch(onlyMissing: true) on tagged Redis preserves 0 and false hits with l1_cache = false.
+        // warmBatch(onlyMissing: true) on Redis preserves 0 and false hits with l1_cache = false.
         config(['flowfield.cache.ttl' => null, 'flowfield.l1_cache' => false]);
         FlowFieldCache::flush();
         FlowFieldCache::warmBatch([$c2], ['balance', 'has_lines']);

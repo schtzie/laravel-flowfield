@@ -2,7 +2,7 @@
 
 namespace Schtzie\FlowField\Tests\Feature;
 
-use Illuminate\Support\Facades\Cache;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\TestCase;
@@ -21,8 +21,7 @@ class WarmCommandTest extends TestCase
             '--id' => $customer->id,
         ])->assertSuccessful();
 
-        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($customer, 'balance'));
     }
 
     public function test_warm_command_for_specific_field(): void
@@ -38,11 +37,8 @@ class WarmCommandTest extends TestCase
             '--field' => 'balance',
         ])->assertSuccessful();
 
-        $balanceKey = "flowfield:testing:test_customers:{$customer->id}:balance";
-        $countKey = "flowfield:testing:test_customers:{$customer->id}:entry_count";
-
-        $this->assertNotNull(Cache::store('array')->get($balanceKey));
-        $this->assertNull(Cache::store('array')->get($countKey));
+        $this->assertNotNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNull(FlowFieldCache::get($customer, 'entry_count'));
     }
 
     public function test_warm_command_for_all_records_of_model(): void
@@ -59,8 +55,8 @@ class WarmCommandTest extends TestCase
             'model' => TestCustomer::class,
         ])->assertSuccessful();
 
-        $this->assertNotNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer1->id}:balance"));
-        $this->assertNotNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer2->id}:balance"));
+        $this->assertNotNull(FlowFieldCache::get($customer1, 'balance'));
+        $this->assertNotNull(FlowFieldCache::get($customer2, 'balance'));
     }
 
     public function test_warm_command_fails_for_invalid_model(): void
@@ -98,7 +94,7 @@ class WarmCommandTest extends TestCase
 
     public function test_warm_command_accepts_id_zero(): void
     {
-        TestCustomer::create(['id' => 0, 'name' => 'Zero']);
+        $customer = TestCustomer::create(['id' => 0, 'name' => 'Zero']);
         TestEntry::withoutEvents(fn () => TestEntry::create([
             'customer_id' => 0, 'amount' => 42, 'type' => 'invoice',
         ]));
@@ -108,7 +104,7 @@ class WarmCommandTest extends TestCase
             '--id' => '0',
         ])->assertSuccessful();
 
-        $this->assertEquals(42, (float) Cache::store('array')->get('flowfield:testing:test_customers:0:balance'));
+        $this->assertEquals(42, (float) FlowFieldCache::get($customer, 'balance'));
     }
 
     public function test_warm_command_skips_no_cache_field(): void
@@ -121,7 +117,7 @@ class WarmCommandTest extends TestCase
             '--field' => 'live_balance',
         ])->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:live_balance"));
+        $this->assertNull(FlowFieldCache::get($customer, 'live_balance'));
     }
 
     public function test_warm_command_skips_field_when_global_ttl_is_zero(): void
@@ -137,7 +133,7 @@ class WarmCommandTest extends TestCase
             ->expectsOutput("Skipped no-cache FlowField 'balance' (ttl: 0) on ".TestCustomer::class.'.')
             ->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
     }
 
     public function test_warm_command_with_missing_models_directory_succeeds(): void
@@ -185,7 +181,7 @@ class WarmCommandTest extends TestCase
             $this->artisan('flowfield:warm')
                 ->assertSuccessful();
 
-            $this->assertEquals(90, (float) Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+            $this->assertEquals(90, (float) FlowFieldCache::get($customer, 'balance'));
         } finally {
             $this->app->useAppPath($originalAppPath);
             @unlink($modelFile);

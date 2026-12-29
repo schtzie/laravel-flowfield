@@ -5,7 +5,6 @@ namespace Schtzie\FlowField\Tests\Feature;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
@@ -100,11 +99,8 @@ class MultiHopInvalidationTest extends TestCase
 
         MultiHopLine::create(['order_id' => $order->id, 'amount' => 300]);
 
-        $orderKey = "flowfield:testing:mh_orders:{$order->id}:total_amount";
-        $orgKey = "flowfield:testing:mh_orgs:{$org->id}:total_revenue";
-
-        $this->assertEquals(300, (float) Cache::store('array')->get($orderKey));
-        $this->assertEquals(300, (float) Cache::store('array')->get($orgKey));
+        $this->assertEquals(300, (float) FlowFieldCache::get($order, 'total_amount'));
+        $this->assertEquals(300, (float) FlowFieldCache::get($org, 'total_revenue'));
     }
 
     public function test_cycle_guard_terminates_without_infinite_recursion(): void
@@ -125,8 +121,6 @@ class MultiHopInvalidationTest extends TestCase
         MultiHopLine::create(['order_id' => $order->id, 'amount' => 100]);
         $this->assertEquals(100, (float) $org->fresh()->total_revenue);
 
-        $orgKey = "flowfield:testing:mh_orgs:{$org->id}:total_revenue";
-
         try {
             DB::transaction(function () use ($order): void {
                 MultiHopLine::create(['order_id' => $order->id, 'amount' => 500]);
@@ -137,7 +131,7 @@ class MultiHopInvalidationTest extends TestCase
             // Expected rollback
         }
 
-        $this->assertEquals(100, (float) Cache::store('array')->get($orgKey));
+        $this->assertEquals(100, (float) FlowFieldCache::get($org, 'total_revenue'));
     }
 
     public function test_multi_hop_propagation_works_inside_batch_defer(): void
@@ -165,8 +159,6 @@ class MultiHopInvalidationTest extends TestCase
         $c = CyclicNode::create(['name' => 'C', 'parent_id' => $b->id]);
         $d = CyclicNode::create(['name' => 'D', 'parent_id' => $c->id]);
 
-        $key = fn (CyclicNode $n): string => "flowfield:testing:mh_orgs:{$n->id}:child_count";
-
         $prime = function () use ($a, $b, $c, $d): void {
             FlowFieldCache::resetMemoizedState();
             $a->fresh()->child_count;
@@ -180,20 +172,20 @@ class MultiHopInvalidationTest extends TestCase
         $prime();
         CyclicNode::create(['name' => 'E1', 'parent_id' => $d->id]);
 
-        $this->assertNull(Cache::store('array')->get($key($d)));
-        $this->assertNull(Cache::store('array')->get($key($c)));
-        $this->assertSame(1, Cache::store('array')->get($key($b)));
-        $this->assertSame(1, Cache::store('array')->get($key($a)));
+        $this->assertNull(FlowFieldCache::get($d, 'child_count'));
+        $this->assertNull(FlowFieldCache::get($c, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($b, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($a, 'child_count'));
 
         // depth = 2: D (hop 0), C (hop 1), and B (hop 2) invalidated; A stays cached.
         config(['flowfield.max_invalidation_depth' => 2]);
         $prime();
         CyclicNode::create(['name' => 'E2', 'parent_id' => $d->id]);
 
-        $this->assertNull(Cache::store('array')->get($key($d)));
-        $this->assertNull(Cache::store('array')->get($key($c)));
-        $this->assertNull(Cache::store('array')->get($key($b)));
-        $this->assertSame(1, Cache::store('array')->get($key($a)));
+        $this->assertNull(FlowFieldCache::get($d, 'child_count'));
+        $this->assertNull(FlowFieldCache::get($c, 'child_count'));
+        $this->assertNull(FlowFieldCache::get($b, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($a, 'child_count'));
     }
 
     public function test_max_invalidation_depth_is_enforced_inside_batch_defer(): void
@@ -202,8 +194,6 @@ class MultiHopInvalidationTest extends TestCase
         $b = CyclicNode::create(['name' => 'B', 'parent_id' => $a->id]);
         $c = CyclicNode::create(['name' => 'C', 'parent_id' => $b->id]);
         $d = CyclicNode::create(['name' => 'D', 'parent_id' => $c->id]);
-
-        $key = fn (CyclicNode $n): string => "flowfield:testing:mh_orgs:{$n->id}:child_count";
 
         $prime = function () use ($a, $b, $c, $d): void {
             FlowFieldCache::resetMemoizedState();
@@ -218,20 +208,20 @@ class MultiHopInvalidationTest extends TestCase
         $prime();
         FlowFieldBatch::defer(fn () => CyclicNode::create(['name' => 'E0', 'parent_id' => $d->id]));
 
-        $this->assertNull(Cache::store('array')->get($key($d)));
-        $this->assertSame(1, Cache::store('array')->get($key($c)));
-        $this->assertSame(1, Cache::store('array')->get($key($b)));
-        $this->assertSame(1, Cache::store('array')->get($key($a)));
+        $this->assertNull(FlowFieldCache::get($d, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($c, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($b, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($a, 'child_count'));
 
         // depth = 1 inside defer: D and C invalidated; B and A stay cached.
         config(['flowfield.max_invalidation_depth' => 1]);
         $prime();
         FlowFieldBatch::defer(fn () => CyclicNode::create(['name' => 'E1', 'parent_id' => $d->id]));
 
-        $this->assertNull(Cache::store('array')->get($key($d)));
-        $this->assertNull(Cache::store('array')->get($key($c)));
-        $this->assertSame(1, Cache::store('array')->get($key($b)));
-        $this->assertSame(1, Cache::store('array')->get($key($a)));
+        $this->assertNull(FlowFieldCache::get($d, 'child_count'));
+        $this->assertNull(FlowFieldCache::get($c, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($b, 'child_count'));
+        $this->assertSame(1, FlowFieldCache::get($a, 'child_count'));
     }
 
     public function test_negative_max_invalidation_depth_clamps_to_zero(): void
@@ -262,8 +252,6 @@ class MultiHopInvalidationTest extends TestCase
             $parentId = $node->id;
         }
 
-        $key = fn (CyclicNode $n): string => "flowfield:testing:mh_orgs:{$n->id}:child_count";
-
         $prime = function () use ($nodes): void {
             FlowFieldCache::resetMemoizedState();
             foreach ($nodes as $node) {
@@ -277,18 +265,18 @@ class MultiHopInvalidationTest extends TestCase
         CyclicNode::create(['name' => 'Leaf5', 'parent_id' => $nodes[6]->id]);
 
         for ($i = 1; $i <= 6; $i++) {
-            $this->assertNull(Cache::store('array')->get($key($nodes[$i])), "N{$i} should be invalidated at depth=5");
+            $this->assertNull(FlowFieldCache::get($nodes[$i], 'child_count'), "N{$i} should be invalidated at depth=5");
         }
-        $this->assertSame(1, Cache::store('array')->get($key($nodes[0])));
+        $this->assertSame(1, FlowFieldCache::get($nodes[0], 'child_count'));
 
         // Same boundary inside FlowFieldBatch::defer().
         $prime();
         FlowFieldBatch::defer(fn () => CyclicNode::create(['name' => 'Leaf5Batch', 'parent_id' => $nodes[6]->id]));
 
         for ($i = 1; $i <= 6; $i++) {
-            $this->assertNull(Cache::store('array')->get($key($nodes[$i])), "N{$i} should be invalidated in batch at depth=5");
+            $this->assertNull(FlowFieldCache::get($nodes[$i], 'child_count'), "N{$i} should be invalidated in batch at depth=5");
         }
-        $this->assertSame(1, Cache::store('array')->get($key($nodes[0])));
+        $this->assertSame(1, FlowFieldCache::get($nodes[0], 'child_count'));
 
         // max_invalidation_depth = 6: reaches the deepest root N0 (hop 6).
         config(['flowfield.max_invalidation_depth' => 6]);
@@ -296,7 +284,7 @@ class MultiHopInvalidationTest extends TestCase
         CyclicNode::create(['name' => 'Leaf6', 'parent_id' => $nodes[6]->id]);
 
         for ($i = 0; $i <= 6; $i++) {
-            $this->assertNull(Cache::store('array')->get($key($nodes[$i])), "N{$i} should be invalidated at depth=6");
+            $this->assertNull(FlowFieldCache::get($nodes[$i], 'child_count'), "N{$i} should be invalidated at depth=6");
         }
     }
 }

@@ -28,11 +28,11 @@ return [
 ```
 
 - **`cache.store`**: Cache store name (`null` uses Laravel's default store).
-- **`cache.prefix`**: Prefix prepended to all FlowField cache keys and tags.
-- **`cache.ttl`**: Default TTL in seconds (`null` stores forever until invalidated; `0` disables caching globally for fields that inherit `null`; negative or non-integer values throw `InvalidArgumentException`). Individual fields can override via `#[FlowField(ttl: ...)]`, so an explicit positive `ttl` still caches even when global `cache.ttl` is `0`. Even when `cache.ttl` is `0`, event-driven `invalidateAll()` still attempts L2 cleanup on writes so stale keys or positive field overrides are removed (under `fail_open: false`, a store outage on write still throws). Positive TTLs expire entries in the L2 store only; the in-request L1 array cache has no timer-based expiry and clears on invalidation, FIFO eviction, `flushL1()`, or Octane's `ResetFlowFieldState`.
+- **`cache.prefix`**: Prefix prepended to all FlowField cache and epoch keys.
+- **`cache.ttl`**: Default TTL in seconds (`null` stores forever until invalidated; `0` disables caching globally for fields that inherit `null`; negative or non-integer values throw `InvalidArgumentException`). Individual fields can override via `#[FlowField(ttl: ...)]`, so an explicit positive `ttl` still caches even when global `cache.ttl` is `0`. Even when `cache.ttl` is `0`, event-driven `invalidateAll()` still rotates the entity epoch so stale keys or positive field overrides are removed (under `fail_open: false`, a store outage on write still throws). Positive TTLs expire entries in the L2 store only; the in-request L1 array cache has no timer-based expiry and clears on invalidation, FIFO eviction, `flushL1()`, or Octane's `ResetFlowFieldState`. Note: invalidated/flushed old-epoch keys remain in the store until their TTL expires or eviction; use a finite `cache.ttl` when memory growth under frequent invalidations matters.
 - **`auto_warm`**: When `true`, re-warms invalidated FlowFields on the parent model after transaction commit. On non-pointer updates outside `FlowFieldBatch::defer()`, only affected fields are re-warmed; on `created`, `deleted`, `restored`, pointer reassignment, multi-hop propagation, or batched flushes, all cacheable fields (`ttl !== 0`) are re-warmed.
-- **`tag_based`**: Uses cache tags (root tag + per-entity tag) when the configured store implements `TaggableStore` and reports tag support. Automatically falls back to key-by-key invalidation when unsupported or if resolving the store throws.
-- **`fail_open`**: When `true`, cache driver exceptions during `get`, `put`, `remember`, `invalidate`, `invalidateAll`, or `flush` are logged via `Log::warning()` and reads fall back to live SQL queries. Pair this with a finite `cache.ttl` so any missed invalidation during an outage expires automatically once the store recovers. `LogicException` from calling `FlowFieldCache::flush()` when `tag_based` is `false` or the store does not support tags is never suppressed.
+- **`tag_based`**: Deprecated / legacy no-op kept for backwards compatibility with existing published configs. FlowField now uses O(1) epoch-based cache keys on every store without calling `Cache::tags()` or Redis `ZSCAN`.
+- **`fail_open`**: When `true`, cache driver exceptions during `get`, `put`, `remember`, `invalidate`, `invalidateAll`, or `flush` are logged via `Log::warning()` and reads fall back to live SQL queries. Pair this with a finite `cache.ttl` so any missed invalidation during an outage expires automatically once the store recovers.
 - **`max_invalidation_depth`**: Maximum parent hops followed during multi-hop invalidation (default `5`; set `0` to disable propagation past the direct parent).
 - **`l1_cache`**: Enables a bounded in-request PHP array cache so repeated reads of the same field avoid hitting the backing cache store. Automatically evicted on `invalidate`, `invalidateAll`, `flush`, `flushL1()`, and `FlowFieldCache::resetMemoizedState()`.
 - **`l1_max_entries`**: Maximum number of entries held in the L1 in-request cache (default `500`, clamped to at least `1`; uses FIFO eviction of the oldest inserted key when full).
@@ -74,7 +74,7 @@ The defaults in `config/flowfield.php` favor safety across unknown stacks. For p
 |---|---|---|
 | `cache.store` | `'redis'` or `'memcached'` | On the local container (macOS virtiofs), warm L2 Redis reads (`45.80 ms` to `70.06 ms`) ran `3.4x` to `5.0x` faster than `file` cache (`223.36 ms` to `236.81 ms`), and `flowfield:flush` (`1,000` items) ran `12.0x` to `20.6x` faster. On native Linux disk (VPS), warm `file` reads (`10.62 ms` to `11.48 ms`) beat loopback Redis (`20.20 ms` to `25.64 ms`) and `flowfield:flush` was roughly equal (`193.42 ms` to `217.10 ms` vs `229.90 ms` to `238.97 ms`), while Redis still beat `file` on `flowfield:warm` (`1.26x` to `1.41x` faster on VPS; `1.4x` to `1.6x` on local). Use Redis or Memcached whenever you need shared multi-worker/Octane state or tag-based invalidation; never use `'array'` on Octane. |
 | `l1_cache` | `true` (FPM, FrankenPHP, RoadRunner, Swoole non-coroutine) / `false` (Swoole coroutine) | Repeated in-request reads hit L1 in `3.78 ms` to `5.25 ms` vs `45.80 ms` to `70.06 ms` on Redis L2 locally (`11.4x` to `13.4x` faster), and in `2.58 ms` to `2.67 ms` vs `20.20 ms` to `25.64 ms` on the VPS (`7.7x` to `9.6x` faster). Turn `l1_cache` off in Swoole coroutine mode because concurrent coroutines share PHP process memory. |
-| `tag_based` | `true` (Redis / Memcached) | Enables tagged single-field forgets, entity-tag `invalidateAll()`, and root-tag `FlowFieldCache::flush()` without touching unrelated app keys. Single-field `invalidate()` already works on untagged stores via `forget()`, and untagged stores fall back to key-by-key invalidation automatically. |
+| `tag_based` | Deprecated no-op | Kept for config backwards compatibility. Epoch-based cache keys provide O(1) `invalidateAll()` and `FlowFieldCache::flush()` on all stores without cache tags or Redis `ZSCAN`. |
 | `order_by_strategy` | Per-field `orderByStrategy` override; `'subquery'` default; benchmark `'join'` on target hardware | On the `8`-core / `5.9 GB` container with PostgreSQL `18.6` (`20.05M` rows), `'join'` beat `'subquery'` by `2.15x` on `sum` (`1,555.08 ms` vs `3,348.19 ms`) and `1.61x` on `doesnt_exist` (`987.94 ms` vs `1,588.02 ms`), while `'subquery'` was faster on `distinct_sum`. On the `2` vCPU / `1.94 GB` Linux VPS, PostgreSQL `18.7` favored `'subquery'` on all three metrics, while MariaDB `13.0.2` favored `'join'` on `doesnt_exist` (`1.87x`) and `distinct_sum` (`1.16x`). SQLite favored `'subquery'` on both hosts. |
 | `auto_warm` | `false` default; `true` only for read-heavy hot parents | Re-warming on every commit adds SQL work to write paths. When you enable `auto_warm` or run bulk updates, wrap writes in `FlowFieldBatch::defer()` to cut Redis tag flushes from `500` to `3`. On the local container, mass writes dropped `-18.7%` to `-22.3%` (`1,983.88 ms` to `1,612.33 ms` SQLite, `846.03 ms` to `657.10 ms` MariaDB, `1,124.50 ms` to `874.86 ms` PostgreSQL). On the Linux VPS, they dropped `-25.8%` to `-30.6%` (`210.25 ms` to `149.02 ms` SQLite, `362.66 ms` to `251.65 ms` MariaDB, `342.69 ms` to `254.42 ms` PostgreSQL). |
 | `fail_open` | `false` default; `true` only with finite `cache.ttl` | Keeps reads serving live SQL during a cache outage. Pair with a finite `cache.ttl` so missed invalidations expire automatically once the store recovers. |
@@ -98,15 +98,19 @@ Three query-level practices pair with this configuration:
 
 ## How Cache Keys Work
 
-FlowField cache keys include the connection name (defaulting to `config('database.default', 'default')` when a model leaves `$connection` unset) and percent-encode `%` (`%25`) and `:` (`%3A`) inside segments to prevent collisions across connections, IDs, or custom keys:
+FlowField cache keys embed random root and per-entity epoch tokens, include the connection name (defaulting to `config('database.default', 'default')` when a model leaves `$connection` unset), and percent-encode `%` (`%25`) and `:` (`%3A`) inside segments to prevent collisions across connections, IDs, or custom keys:
 
 ```text
-{prefix}:{connection}:{table}:{id}:{field_name}
+{prefix}:{rootEpoch}:{connection}:{table}:{id}:{entityEpoch}:{field_name}
+
+Epoch keys (stored forever directly on the store, never via Cache::tags()):
+  {prefix}:__epoch__:root
+  {prefix}:__epoch__:{connection}:{table}:{id}
 
 Examples:
-  flowfield:mysql:customers:42:balance
-  flowfield:mysql:customers:42:entry_count
-  flowfield:mysql:posts:7:comment_count
+  flowfield:e4f8a9c1b2d307152:mysql:customers:42:ea7b3c9d0e1f24680:balance
+  flowfield:e4f8a9c1b2d307152:mysql:customers:42:ea7b3c9d0e1f24680:entry_count
+  flowfield:e4f8a9c1b2d307152:mysql:posts:7:e91c2b3a4d5e6f708:comment_count
 ```
 
 The `cacheKey` parameter overrides `{field_name}`:
@@ -114,10 +118,10 @@ The `cacheKey` parameter overrides `{field_name}`:
 ```php
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', cacheKey: 'bal')]
 protected function balance(): Attribute { ... }
-// Key: flowfield:mysql:customers:42:bal
+// Key: flowfield:{rootEpoch}:mysql:customers:42:{entityEpoch}:bal
 ```
 
-When `tag_based` is enabled on a taggable store, writes attach two tags: the root tag `{prefix}:all` and the entity tag `{prefix}:{connection}:{table}:{id}`.
+Epoch tokens use a leading `'e'` followed by 16 random hex characters (`'e'.bin2hex(random_bytes(8))`) so evicted epoch keys never reset to an earlier token and `RedisStore` never coerces tokens as numeric strings. Old-epoch keys remain in the store until their TTL expires or eviction (set a finite `cache.ttl` to bound memory when `ttl` would otherwise be `null`). `FlowFieldCache::buildTag()` remains available and returns `{prefix}:{connection}:{table}:{id}`.
 
 ## Laravel Octane (FrankenPHP, Swoole, RoadRunner)
 
@@ -164,7 +168,7 @@ return [
 Runtime guidance:
 
 - **Shared L2 cache required**: configure Redis or Memcached for `flowfield.cache.store`. Do not use `array` on Octane because each worker owns an isolated memory array.
-- **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache`, `$usesTagsCache`, `$usesFlowFieldsCache`, `$usesInvalidatesFlowFieldsCache`, `$l1Cache`, and pending Laravel 10 retrieved fallbacks are cleared (`HasFlowFields::$flowFieldRegistry` stays warm).
+- **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache`, `$usesFlowFieldsCache`, `$usesInvalidatesFlowFieldsCache`, `$l1Cache`, `$l1RootEpochs`, `$l1EntityEpochs`, and pending Laravel 10 retrieved fallbacks are cleared (`HasFlowFields::$flowFieldRegistry` stays warm).
 - **Swoole coroutine mode**: concurrent coroutines inside one worker share PHP static arrays (`$l1Cache` and `FlowFieldBatch`). Set `FLOWFIELD_L1_CACHE=false` and avoid `FlowFieldBatch::defer()` across coroutine yields.
 - **FrankenPHP worker mode, RoadRunner, and Swoole non-coroutine (`SWOOLE_PROCESS`)**: safe with automatic `ResetFlowFieldState` registration and a shared L2 cache store.
 

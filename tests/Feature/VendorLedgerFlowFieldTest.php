@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Support\Facades\Cache;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestPurchaseLine;
 use Schtzie\FlowField\Tests\Fixtures\TestVendor;
 use Schtzie\FlowField\Tests\TestCase;
@@ -232,18 +233,15 @@ class VendorLedgerFlowFieldTest extends TestCase
         $this->supplier->calcFlowFields('outstanding_amount');
         $otherSupplier->calcFlowFields('outstanding_amount');
 
-        $cacheKey1 = "flowfield:testing:test_vendors:{$this->supplier->id}:outstanding_amount";
-        $cacheKey2 = "flowfield:testing:test_vendors:{$otherSupplier->id}:outstanding_amount";
-
-        $this->assertNotNull(Cache::store('array')->get($cacheKey1));
-        $this->assertNotNull(Cache::store('array')->get($cacheKey2));
+        $this->assertNotNull(FlowFieldCache::get($this->supplier, 'outstanding_amount'));
+        $this->assertNotNull(FlowFieldCache::get($otherSupplier, 'outstanding_amount'));
 
         // Move the line to the other vendor
         $line->update(['vendor_id' => $otherSupplier->id]);
 
         // Both caches must be invalidated
-        $this->assertNull(Cache::store('array')->get($cacheKey1), 'Original vendor cache must be cleared');
-        $this->assertNull(Cache::store('array')->get($cacheKey2), 'New vendor cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($this->supplier, 'outstanding_amount'), 'Original vendor cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($otherSupplier, 'outstanding_amount'), 'New vendor cache must be cleared');
 
         // Values must now be correct for both
         $freshSupplier1 = TestVendor::find($this->supplier->id);
@@ -264,13 +262,12 @@ class VendorLedgerFlowFieldTest extends TestCase
         ]));
 
         $this->supplier->calcFlowFields('outstanding_amount');
-        $cacheKey = "flowfield:testing:test_vendors:{$this->supplier->id}:outstanding_amount";
-        $cachedBefore = Cache::store('array')->get($cacheKey);
+        $cachedBefore = FlowFieldCache::get($this->supplier, 'outstanding_amount');
 
         // Touch timestamps only — no relevant column changed
         $line->updated_at = now()->addHour();
         $line->save();
 
-        $this->assertEquals($cachedBefore, Cache::store('array')->get($cacheKey));
+        $this->assertEquals($cachedBefore, FlowFieldCache::get($this->supplier, 'outstanding_amount'));
     }
 }

@@ -2,14 +2,11 @@
 
 namespace Schtzie\FlowField\Support;
 
-use Illuminate\Cache\TaggableStore;
-use Illuminate\Cache\TaggedCache;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
-use LogicException;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 use Throwable;
@@ -17,16 +14,13 @@ use UnitEnum;
 use WeakMap;
 
 /**
- * Manages cache reads, writes, tag resolution, connection-scoped key generation,
- * warming, and invalidation for FlowField values.
+ * Manages cache reads, writes, epoch-based key generation, connection-scoped key
+ * encoding, warming, and invalidation for FlowField values across all cache stores.
  */
 class FlowFieldCache
 {
     /** @var array<class-string<Model>, array{table: string, connection: string|null}> */
     protected static array $modelMetaCache = [];
-
-    /** @var array<string, bool> */
-    protected static array $usesTagsCache = [];
 
     /** @var array<class-string|string, bool> */
     protected static array $usesFlowFieldsCache = [];
@@ -36,6 +30,12 @@ class FlowFieldCache
 
     /** @var array<string, mixed> */
     protected static array $l1Cache = [];
+
+    /** @var array<string, string> */
+    protected static array $l1RootEpochs = [];
+
+    /** @var array<string, string> */
+    protected static array $l1EntityEpochs = [];
 
     /**
      * Tracks pending Laravel 10 withFlowFields() fallback registrations per event dispatcher
@@ -71,7 +71,7 @@ class FlowFieldCache
     /**
      * Check whether a model instance or class string is a concrete Eloquent Model using InvalidatesFlowFields.
      *
-     * @param  Model|string  $model
+     * @param  Model|class-string  $model
      * @return bool
      */
     public static function usesInvalidatesFlowFields(Model|string $model): bool
@@ -90,7 +90,7 @@ class FlowFieldCache
     }
 
     /**
-     * Clear memoized model metadata, trait checks, tag-support flags, and the L1 in-request cache
+     * Clear memoized model metadata, trait checks, cached epoch tokens, and the L1 in-request cache
      * (useful for runtime config switches, multi-tenant switching, or tests).
      *
      * @return void
@@ -98,21 +98,23 @@ class FlowFieldCache
     public static function resetMemoizedState(): void
     {
         static::$modelMetaCache = [];
-        static::$usesTagsCache = [];
         static::$usesFlowFieldsCache = [];
         static::$usesInvalidatesFlowFieldsCache = [];
-        static::$l1Cache = [];
+        static::flushL1();
         static::clearPendingRetrievedFallbacks();
     }
 
     /**
-     * Clear only the in-request L1 cache while keeping immutable trait and model metadata warm.
+     * Clear only the in-request L1 cache and cached epoch tokens while keeping immutable
+     * trait and model metadata warm.
      *
      * @return void
      */
     public static function flushL1(): void
     {
         static::$l1Cache = [];
+        static::$l1RootEpochs = [];
+        static::$l1EntityEpochs = [];
     }
 
     /**
@@ -183,8 +185,9 @@ class FlowFieldCache
     /**
      * Read a cached FlowField value for a model without triggering recalculation.
      *
-     * Checks the L1 in-request cache before the configured cache store.
-     * When flowfield.fail_open is enabled, cache errors are logged and null is returned.
+     * Checks L1 epoch and value caches before the backing cache store.
+     * Never writes epoch keys on a miss. When flowfield.fail_open is enabled,
+     * cache errors are logged and null is returned.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -192,14 +195,33 @@ class FlowFieldCache
      */
     public static function get(Model $model, string $field): mixed
     {
-        $key = static::buildKey($model, $field);
+        $id = static::requireModelKey($model);
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
+            $model::class,
+            $id,
+            $model->getConnectionName() ?? static::defaultConnectionName(),
+            $model->getTable(),
+        );
+        $fallbackKey = "{$prefix}:{$conn}:{$tbl}:{$encodedId}:".static::encodeSegment($field);
+        $rootEpochKey = static::rootEpochKeyFor($prefix);
+        $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
+        $key = null;
 
         try {
-            $value = static::readFromCache($model, $key);
+            $epochs = static::readManyEpochs($rootEpochKey, [$entityEpochKey]);
+            $rootEpoch = $epochs['root'];
+            $entityEpoch = $epochs['entities'][$entityEpochKey] ?? null;
+
+            if ($rootEpoch === null || $entityEpoch === null) {
+                return null;
+            }
+
+            $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
+            $value = static::readFromCache($key);
 
             return $value === self::CACHE_MISS ? null : $value;
         } catch (Throwable $e) {
-            return static::handleCacheFailure('get', $e, $key, null);
+            return static::handleCacheFailure('get', $e, $key ?? $fallbackKey, null);
         }
     }
 
@@ -227,7 +249,8 @@ class FlowFieldCache
     }
 
     /**
-     * Store a FlowField value in cache and L1, skipping writes when the resolved TTL is 0.
+     * Store a FlowField value in cache and L1 under the current root and entity epochs,
+     * skipping reads and writes completely when the resolved TTL is 0.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -243,29 +266,39 @@ class FlowFieldCache
             return;
         }
 
-        $key = static::buildKey($model, $field);
+        $id = static::requireModelKey($model);
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
+            $model::class,
+            $id,
+            $model->getConnectionName() ?? static::defaultConnectionName(),
+            $model->getTable(),
+        );
+        $fallbackKey = "{$prefix}:{$conn}:{$tbl}:{$encodedId}:".static::encodeSegment($field);
+        $rootEpochKey = static::rootEpochKeyFor($prefix);
+        $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
+        $key = null;
 
         try {
-            $store = static::taggedStore($model);
+            $rootEpoch = static::ensureEpoch($rootEpochKey, true);
+            $entityEpoch = static::ensureEpoch($entityEpochKey, false);
+            $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
 
-            if ($resolvedTtl === null) {
-                $store->forever($key, $value);
-            } else {
-                $store->put($key, $value, $resolvedTtl);
-            }
-
+            static::writeToStore($key, $value, $resolvedTtl);
             static::setL1($key, $value);
         } catch (Throwable $e) {
-            unset(static::$l1Cache[$key]);
-            static::handleCacheFailure('put', $e, $key);
+            if ($key !== null) {
+                unset(static::$l1Cache[$key]);
+            }
+            static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
         }
     }
 
     /**
      * Return a cached FlowField value or compute and store it on miss; bypasses cache when TTL is 0.
      *
-     * Uses a sentinel value so cached null, false, and 0 results count as cache hits.
-     * When flowfield.fail_open is enabled, cache read errors log a warning and fall back to live SQL.
+     * Uses a sentinel value so cached null, false, and 0 results count as cache hits in L1
+     * (and 0 / false in L2). When flowfield.fail_open is enabled, cache read errors log a warning
+     * and fall back to live SQL without writing back to the failing store.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -274,27 +307,66 @@ class FlowFieldCache
      */
     public static function remember(Model $model, string $field, FlowFieldDefinition $definition): mixed
     {
-        if (static::resolveTtl($definition->ttl) === 0) {
+        $resolvedTtl = static::resolveTtl($definition->ttl);
+
+        if ($resolvedTtl === 0) {
             return FlowFieldCalculator::calculate($model, $definition);
         }
 
-        $key = static::buildKey($model, $field);
+        $id = static::requireModelKey($model);
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
+            $model::class,
+            $id,
+            $model->getConnectionName() ?? static::defaultConnectionName(),
+            $model->getTable(),
+        );
+        $fallbackKey = "{$prefix}:{$conn}:{$tbl}:{$encodedId}:".static::encodeSegment($field);
+        $rootEpochKey = static::rootEpochKeyFor($prefix);
+        $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
+        $key = null;
+        $rootEpoch = null;
+        $entityEpoch = null;
 
         try {
-            $value = static::readFromCache($model, $key);
+            $epochs = static::readManyEpochs($rootEpochKey, [$entityEpochKey]);
+            $rootEpoch = $epochs['root'];
+            $entityEpoch = $epochs['entities'][$entityEpochKey] ?? null;
+
+            if ($rootEpoch !== null && $entityEpoch !== null) {
+                $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
+                $value = static::readFromCache($key);
+
+                if ($value !== self::CACHE_MISS) {
+                    return $value;
+                }
+            }
         } catch (Throwable $e) {
-            static::handleCacheFailure('remember', $e, $key);
+            static::handleCacheFailure('remember', $e, $key ?? $fallbackKey);
 
             return FlowFieldCalculator::calculate($model, $definition);
-        }
-
-        if ($value !== self::CACHE_MISS) {
-            return $value;
         }
 
         $value = FlowFieldCalculator::calculate($model, $definition);
 
-        static::put($model, $field, $value, $definition->ttl);
+        try {
+            if ($rootEpoch === null) {
+                $rootEpoch = static::persistNewEpoch($rootEpochKey, true);
+            }
+
+            if ($entityEpoch === null) {
+                $entityEpoch = static::persistNewEpoch($entityEpochKey, false);
+            }
+
+            $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
+
+            static::writeToStore($key, $value, $resolvedTtl);
+            static::setL1($key, $value);
+        } catch (Throwable $e) {
+            if ($key !== null) {
+                unset(static::$l1Cache[$key]);
+            }
+            static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
+        }
 
         return $value;
     }
@@ -302,17 +374,16 @@ class FlowFieldCache
     /**
      * Check L1 and the backing store for $key, returning CACHE_MISS on miss and populating L1 on hit.
      *
-     * @param  Model  $model
      * @param  string  $key
      * @return mixed
      */
-    protected static function readFromCache(Model $model, string $key): mixed
+    protected static function readFromCache(string $key): mixed
     {
         if ((bool) config('flowfield.l1_cache', true) && array_key_exists($key, static::$l1Cache)) {
             return static::$l1Cache[$key];
         }
 
-        $value = static::taggedStore($model)->get($key, self::CACHE_MISS);
+        $value = static::store()->get($key, self::CACHE_MISS);
 
         if ($value !== self::CACHE_MISS) {
             static::setL1($key, $value);
@@ -322,9 +393,31 @@ class FlowFieldCache
     }
 
     /**
-     * Invalidate one FlowField key (respecting tags when enabled) or all fields when $field is null.
+     * Write a value directly to the configured cache store using forever() when TTL is null.
      *
-     * When flowfield.fail_open is enabled, cache driver errors are logged and suppressed.
+     * @param  string  $key
+     * @param  mixed  $value
+     * @param  ?int  $resolvedTtl
+     * @return void
+     */
+    protected static function writeToStore(string $key, mixed $value, ?int $resolvedTtl): void
+    {
+        $store = static::store();
+
+        if ($resolvedTtl === null) {
+            $store->forever($key, $value);
+
+            return;
+        }
+
+        $store->put($key, $value, $resolvedTtl);
+    }
+
+    /**
+     * Invalidate one FlowField key under its current epoch or rotate the entity epoch when $field is null.
+     *
+     * Preserves sibling fields and sibling records. When flowfield.fail_open is enabled,
+     * cache driver errors are logged and suppressed.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -339,19 +432,28 @@ class FlowFieldCache
                 return;
             }
 
-            $key = static::buildKeyFromParts($modelClass, $id, $field, $connection);
-            unset(static::$l1Cache[$key]);
+            [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection);
+            $encodedField = static::encodeSegment($field);
+            static::forgetL1Field($prefix, $conn, $tbl, $encodedId, $encodedField);
+
+            $fallbackKey = "{$prefix}:{$conn}:{$tbl}:{$encodedId}:{$encodedField}";
+            $rootEpochKey = static::rootEpochKeyFor($prefix);
+            $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
+            $key = null;
 
             try {
-                if (static::usesTags()) {
-                    static::taggedStoreFor($modelClass, $id, $connection)->forget($key);
+                $epochs = static::readManyEpochs($rootEpochKey, [$entityEpochKey]);
+                $rootEpoch = $epochs['root'];
+                $entityEpoch = $epochs['entities'][$entityEpochKey] ?? null;
 
+                if ($rootEpoch === null || $entityEpoch === null) {
                     return;
                 }
 
+                $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
                 static::store()->forget($key);
             } catch (Throwable $e) {
-                static::handleCacheFailure('invalidate', $e, $key);
+                static::handleCacheFailure('invalidate', $e, $key ?? $fallbackKey);
             }
 
             return;
@@ -361,9 +463,11 @@ class FlowFieldCache
     }
 
     /**
-     * Invalidate every cached FlowField belonging to the given model class and record ID.
+     * Invalidate every cached FlowField belonging to the given model class and record ID
+     * in O(1) by rotating the entity epoch token.
      *
-     * When flowfield.fail_open is enabled, cache driver errors are logged and suppressed.
+     * Preserves sibling records and unrelated application cache keys. When flowfield.fail_open
+     * is enabled, cache driver errors are logged and suppressed.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -376,32 +480,17 @@ class FlowFieldCache
             return;
         }
 
-        $tag = static::buildTag($modelClass, $id, $connection);
-        static::forgetL1Prefix($tag.':');
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection);
+        $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
 
-        if (static::usesTags()) {
-            try {
-                /** @var TaggedCache $tagged */
-                $tagged = static::store()->tags([$tag]);
-                $tagged->flush();
-            } catch (Throwable $e) {
-                static::handleCacheFailure('invalidateAll', $e, $tag);
-            }
+        static::forgetL1Entity($prefix, $conn, $tbl, $encodedId);
+        unset(static::$l1EntityEpochs[$entityEpochKey]);
 
-            return;
-        }
-
-        /** @var array<string, FlowFieldDefinition> $definitions */
-        $definitions = (new $modelClass)->getFlowFieldDefinitions();
-
-        foreach ($definitions as $definition) {
-            $key = static::buildKeyFromParts($modelClass, $id, $definition->getCacheKeyName(), $connection);
-
-            try {
-                static::store()->forget($key);
-            } catch (Throwable $e) {
-                static::handleCacheFailure('invalidateAll', $e, $key);
-            }
+        try {
+            static::persistNewEpoch($entityEpochKey, false);
+        } catch (Throwable $e) {
+            unset(static::$l1EntityEpochs[$entityEpochKey]);
+            static::handleCacheFailure('invalidateAll', $e, $entityEpochKey);
         }
     }
 
@@ -470,8 +559,8 @@ class FlowFieldCache
     }
 
     /**
-     * Check L1 and the backing store for multiple keys using PSR-16 getMultiple(),
-     * scoping tagged reads per model entity and never storing CACHE_MISS in L1/L2.
+     * Check L1 and the backing store for multiple epoch-qualified keys using a single
+     * PSR-16 getMultiple() call, never storing CACHE_MISS in L1/L2.
      *
      * @param  array<string, Model>  $keyModels
      * @param  bool  $readFailed
@@ -490,80 +579,49 @@ class FlowFieldCache
                 continue;
             }
 
-            $remaining[$key] = $model;
+            $remaining[] = $key;
         }
 
         if (empty($remaining)) {
             return $results;
         }
 
-        $storeGroups = [];
-
-        if (static::usesTags()) {
-            foreach ($remaining as $key => $model) {
-                $tag = static::buildTag(
-                    $model::class,
-                    static::requireModelKey($model),
-                    $model->getConnectionName() ?? static::defaultConnectionName(),
-                    $model->getTable(),
-                );
-                $storeGroups[$tag]['model'] = $model;
-                $storeGroups[$tag]['keys'][] = $key;
+        if ($readFailed) {
+            foreach ($remaining as $key) {
+                $results[$key] = self::CACHE_MISS;
             }
-        } else {
-            $firstModel = reset($remaining);
-            $storeGroups['__untagged__'] = [
-                'model' => $firstModel,
-                'keys' => array_keys($remaining),
-            ];
+
+            return $results;
         }
 
-        foreach ($storeGroups as $group) {
-            /** @var array<int, string> $keys */
-            $keys = $group['keys'];
+        try {
+            $fetched = static::store()->getMultiple($remaining, self::CACHE_MISS);
+            $seen = [];
 
-            if ($readFailed) {
-                foreach ($keys as $key) {
-                    $results[$key] = self::CACHE_MISS;
+            foreach ($fetched as $fetchedKey => $value) {
+                if (! is_string($fetchedKey)) {
+                    continue;
                 }
 
-                continue;
+                $seen[$fetchedKey] = true;
+                $results[$fetchedKey] = $value;
+
+                if ($value !== self::CACHE_MISS) {
+                    static::setL1($fetchedKey, $value);
+                }
             }
 
-            try {
-                $targetStore = static::usesTags()
-                    ? static::taggedStore($group['model'])
-                    : static::store();
-
-                $fetched = $targetStore->getMultiple($keys, self::CACHE_MISS);
-
-                $seen = [];
-
-                foreach ($fetched as $fetchedKey => $value) {
-                    if (! is_string($fetchedKey)) {
-                        continue;
-                    }
-
-                    $seen[$fetchedKey] = true;
-                    $results[$fetchedKey] = $value;
-
-                    if ($value !== self::CACHE_MISS) {
-                        static::setL1($fetchedKey, $value);
-                    }
-                }
-
-                foreach ($keys as $key) {
-                    if (! isset($seen[$key])) {
-                        $results[$key] = self::CACHE_MISS;
-                    }
-                }
-            } catch (Throwable $e) {
-                static::handleCacheFailure('readMany', $e, 'batch');
-                $readFailed = true;
-
-                foreach ($keys as $key) {
+            foreach ($remaining as $key) {
+                if (! isset($seen[$key])) {
                     $results[$key] = self::CACHE_MISS;
                 }
+            }
+        } catch (Throwable $e) {
+            static::handleCacheFailure('readMany', $e, 'batch');
+            $readFailed = true;
+
+            foreach ($remaining as $key) {
+                $results[$key] = self::CACHE_MISS;
             }
         }
 
@@ -573,8 +631,9 @@ class FlowFieldCache
     /**
      * Compute and cache FlowFields for a collection of same-class models in batched GROUP BY queries.
      *
-     * When $onlyMissing is true, L1 and L2 are checked first via readManyFromCache() so already-warm
-     * fields (including 0 and false) skip SQL recalculation and cache writes.
+     * When $onlyMissing is true, root and entity epochs are fetched in one getMultiple() call and
+     * item keys in a second getMultiple() call so already-warm fields (including 0 and false, and
+     * null in L1) skip SQL recalculation and cache writes.
      *
      * @param  iterable<int, Model>  $models
      * @param  ?array<int, string>  $fields
@@ -603,29 +662,15 @@ class FlowFieldCache
             return;
         }
 
-        if (! $onlyMissing) {
-            $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
+        $prefix = static::encodeSegment(static::cachePrefix());
+        $rootEpochKey = static::rootEpochKeyFor($prefix);
 
-            foreach ($list as $model) {
-                $pk = $model->getKey();
-                if (! is_int($pk) && ! is_string($pk)) {
-                    continue;
-                }
-                $modelKey = (string) $pk;
-                $values = $batchValues[$modelKey] ?? [];
-
-                foreach ($definitions as $name => $definition) {
-                    if (array_key_exists($name, $values)) {
-                        static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
-                    }
-                }
-            }
-
-            return;
-        }
-
-        $keyModels = [];
-        $modelFieldKeys = [];
+        /** @var array<int, array{0: string, 1: string, 2: string, 3: string}> $entityPartsByIdx */
+        $entityPartsByIdx = [];
+        /** @var array<int, string> $entityEpochKeysByIdx */
+        $entityEpochKeysByIdx = [];
+        /** @var array<int, string> $uniqueEntityEpochKeys */
+        $uniqueEntityEpochKeys = [];
 
         foreach ($list as $idx => $model) {
             $pk = $model->getKey();
@@ -633,19 +678,121 @@ class FlowFieldCache
                 continue;
             }
 
-            foreach ($definitions as $name => $definition) {
-                $key = static::buildKey($model, $definition->getCacheKeyName());
-                $keyModels[$key] = $model;
-                $modelFieldKeys[$idx][$name] = $key;
-            }
+            $parts = static::encodeEntityParts(
+                $model::class,
+                $pk,
+                $model->getConnectionName() ?? static::defaultConnectionName(),
+                $model->getTable(),
+            );
+            $entityEpochKey = static::entityEpochKeyFor($parts[0], $parts[1], $parts[2], $parts[3]);
+            $entityPartsByIdx[$idx] = $parts;
+            $entityEpochKeysByIdx[$idx] = $entityEpochKey;
+            $uniqueEntityEpochKeys[$entityEpochKey] = $entityEpochKey;
         }
 
-        if (empty($keyModels)) {
+        if (empty($entityPartsByIdx)) {
+            return;
+        }
+
+        if (! $onlyMissing) {
+            $batchValues = FlowFieldCalculator::calculateBatch($list, $definitions);
+            $batchRootEpoch = null;
+            /** @var array<string, string> $batchEntityEpochs */
+            $batchEntityEpochs = [];
+
+            foreach ($entityPartsByIdx as $idx => $parts) {
+                $pk = $list[$idx]->getKey();
+                if (! is_int($pk) && ! is_string($pk)) {
+                    continue;
+                }
+
+                $values = $batchValues[(string) $pk] ?? [];
+                $entityEpochKey = $entityEpochKeysByIdx[$idx];
+
+                foreach ($definitions as $name => $definition) {
+                    if (! array_key_exists($name, $values)) {
+                        continue;
+                    }
+
+                    $fieldKey = $definition->getCacheKeyName();
+                    $resolvedTtl = static::resolveTtl($definition->ttl);
+                    $fallbackKey = "{$parts[0]}:{$parts[1]}:{$parts[2]}:{$parts[3]}:".static::encodeSegment($fieldKey);
+                    $key = null;
+
+                    try {
+                        $batchRootEpoch ??= static::ensureEpoch($rootEpochKey, true);
+                        $batchEntityEpochs[$entityEpochKey] ??= static::ensureEpoch($entityEpochKey, false);
+                        $key = static::formatKey(
+                            $batchRootEpoch,
+                            $batchEntityEpochs[$entityEpochKey],
+                            $parts[0],
+                            $parts[1],
+                            $parts[2],
+                            $parts[3],
+                            $fieldKey,
+                        );
+
+                        static::writeToStore($key, $values[$name], $resolvedTtl);
+                        static::setL1($key, $values[$name]);
+                    } catch (Throwable $e) {
+                        if ($key !== null) {
+                            unset(static::$l1Cache[$key]);
+                        }
+                        static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
+                    }
+                }
+            }
+
             return;
         }
 
         $readFailed = false;
-        $cachedValues = static::readManyFromCache($keyModels, $readFailed);
+        $rootEpoch = null;
+        /** @var array<string, string|null> $entityEpochs */
+        $entityEpochs = [];
+
+        try {
+            $epochs = static::readManyEpochs($rootEpochKey, array_values($uniqueEntityEpochKeys));
+            $rootEpoch = $epochs['root'];
+            $entityEpochs = $epochs['entities'];
+        } catch (Throwable $e) {
+            static::handleCacheFailure('readMany', $e, 'batch');
+            $readFailed = true;
+        }
+
+        /** @var array<string, Model> $keyModels */
+        $keyModels = [];
+        /** @var array<int, array<string, string|null>> $modelFieldKeys */
+        $modelFieldKeys = [];
+
+        foreach ($entityPartsByIdx as $idx => $parts) {
+            $entityEpochKey = $entityEpochKeysByIdx[$idx];
+            $entityEpoch = $entityEpochs[$entityEpochKey] ?? null;
+
+            foreach ($definitions as $name => $definition) {
+                if ($readFailed || $rootEpoch === null || $entityEpoch === null) {
+                    $modelFieldKeys[$idx][$name] = null;
+
+                    continue;
+                }
+
+                $key = static::formatKey(
+                    $rootEpoch,
+                    $entityEpoch,
+                    $parts[0],
+                    $parts[1],
+                    $parts[2],
+                    $parts[3],
+                    $definition->getCacheKeyName(),
+                );
+                $keyModels[$key] = $list[$idx];
+                $modelFieldKeys[$idx][$name] = $key;
+            }
+        }
+
+        $cachedValues = empty($keyModels)
+            ? []
+            : static::readManyFromCache($keyModels, $readFailed);
 
         $signatureGroups = [];
 
@@ -653,7 +800,7 @@ class FlowFieldCache
             $missingNames = [];
 
             foreach ($fieldKeys as $name => $key) {
-                if (($cachedValues[$key] ?? self::CACHE_MISS) === self::CACHE_MISS) {
+                if ($key === null || ! array_key_exists($key, $cachedValues) || $cachedValues[$key] === self::CACHE_MISS) {
                     $missingNames[] = $name;
                 }
             }
@@ -665,14 +812,20 @@ class FlowFieldCache
             $signature = implode("\0", $missingNames);
             $signatureGroups[$signature]['names'] = $missingNames;
             $signatureGroups[$signature]['models'][] = $list[$idx];
+            $signatureGroups[$signature]['indices'][] = $idx;
         }
 
         if (empty($signatureGroups)) {
             return;
         }
 
+        $batchRootEpoch = $rootEpoch;
+        /** @var array<string, string|null> $batchEntityEpochs */
+        $batchEntityEpochs = $entityEpochs;
+
         foreach ($signatureGroups as $group) {
             $groupModels = $group['models'];
+            $groupIndices = $group['indices'];
             $groupDefinitions = [];
 
             foreach ($group['names'] as $name) {
@@ -681,22 +834,58 @@ class FlowFieldCache
 
             $batchValues = FlowFieldCalculator::calculateBatch($groupModels, $groupDefinitions);
 
-            // Avoid N x F failing writes/warnings when the backing store already failed readManyFromCache().
+            // Avoid N x F failing writes/warnings when the backing store already failed readManyEpochs()/readManyFromCache().
             if ($readFailed) {
                 continue;
             }
 
-            foreach ($groupModels as $model) {
+            foreach ($groupIndices as $pos => $idx) {
+                $model = $groupModels[$pos];
                 $pk = $model->getKey();
                 if (! is_int($pk) && ! is_string($pk)) {
                     continue;
                 }
 
                 $values = $batchValues[(string) $pk] ?? [];
+                $parts = $entityPartsByIdx[$idx];
+                $entityEpochKey = $entityEpochKeysByIdx[$idx];
 
                 foreach ($groupDefinitions as $name => $definition) {
-                    if (array_key_exists($name, $values)) {
-                        static::put($model, $definition->getCacheKeyName(), $values[$name], $definition->ttl);
+                    if (! array_key_exists($name, $values)) {
+                        continue;
+                    }
+
+                    $fieldKey = $definition->getCacheKeyName();
+                    $resolvedTtl = static::resolveTtl($definition->ttl);
+                    $fallbackKey = "{$parts[0]}:{$parts[1]}:{$parts[2]}:{$parts[3]}:".static::encodeSegment($fieldKey);
+                    $key = null;
+
+                    try {
+                        $batchRootEpoch ??= static::persistNewEpoch($rootEpochKey, true);
+                        $entityEpoch = $batchEntityEpochs[$entityEpochKey] ?? null;
+
+                        if ($entityEpoch === null) {
+                            $entityEpoch = static::persistNewEpoch($entityEpochKey, false);
+                            $batchEntityEpochs[$entityEpochKey] = $entityEpoch;
+                        }
+
+                        $key = static::formatKey(
+                            $batchRootEpoch,
+                            $entityEpoch,
+                            $parts[0],
+                            $parts[1],
+                            $parts[2],
+                            $parts[3],
+                            $fieldKey,
+                        );
+
+                        static::writeToStore($key, $values[$name], $resolvedTtl);
+                        static::setL1($key, $values[$name]);
+                    } catch (Throwable $e) {
+                        if ($key !== null) {
+                            unset(static::$l1Cache[$key]);
+                        }
+                        static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
                     }
                 }
             }
@@ -730,34 +919,28 @@ class FlowFieldCache
     }
 
     /**
-     * Flush all FlowField entries via the root tag on tag-capable stores;
-     * throws LogicException on untagged stores to avoid wiping unrelated app cache.
+     * Flush all FlowField entries in O(1) by rotating the root epoch token.
+     *
+     * Works on every cache store (including file, database, array, Memcached, and Redis)
+     * without using cache tags or touching unrelated application keys.
      *
      * @return void
      */
     public static function flush(): void
     {
-        if (! static::usesTags()) {
-            throw new LogicException(
-                'FlowFieldCache::flush() requires a tag-capable cache store with tag_based enabled. '
-                .'Use flowfield:flush to invalidate model records individually on untagged stores.'
-            );
-        }
-
-        $tag = static::encodeSegment(static::cachePrefix()).':all';
-        static::$l1Cache = [];
+        $rootEpochKey = static::rootEpochKeyFor(static::encodeSegment(static::cachePrefix()));
+        static::flushL1();
 
         try {
-            /** @var TaggedCache $tagged */
-            $tagged = static::store()->tags([$tag]);
-            $tagged->flush();
+            static::persistNewEpoch($rootEpochKey, true);
         } catch (Throwable $e) {
-            static::handleCacheFailure('flush', $e, $tag);
+            unset(static::$l1RootEpochs[$rootEpochKey]);
+            static::handleCacheFailure('flush', $e, $rootEpochKey);
         }
     }
 
     /**
-     * Build the cache key for a persisted model instance using its connection and table.
+     * Build the epoch-qualified cache key for a persisted model instance using its connection and table.
      *
      * @param  Model  $model
      * @param  string  $field
@@ -775,7 +958,8 @@ class FlowFieldCache
     }
 
     /**
-     * Build a cache key from explicit parts as {prefix}:{connection}:{table}:{id}:{field}.
+     * Build an epoch-qualified cache key from explicit parts as
+     * {prefix}:{rootEpoch}:{connection}:{table}:{id}:{entityEpoch}:{field}.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -791,11 +975,15 @@ class FlowFieldCache
         ?string $connection = null,
         ?string $table = null,
     ): string {
-        return static::buildTag($modelClass, $id, $connection, $table).':'.static::encodeSegment($field);
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection, $table);
+        $rootEpoch = static::ensureEpoch(static::rootEpochKeyFor($prefix), true);
+        $entityEpoch = static::ensureEpoch(static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId), false);
+
+        return static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
     }
 
     /**
-     * Build the per-entity cache tag as {prefix}:{connection}:{table}:{id}.
+     * Build the stable per-entity identifier prefix as {prefix}:{connection}:{table}:{id}.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -809,18 +997,234 @@ class FlowFieldCache
         ?string $connection = null,
         ?string $table = null,
     ): string {
+        [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection, $table);
+
+        return "{$prefix}:{$conn}:{$tbl}:{$encodedId}";
+    }
+
+    /**
+     * Resolve and percent-encode the entity key segments [prefix, connection, table, id].
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @param  ?string  $table
+     * @return array{0: string, 1: string, 2: string, 3: string}
+     */
+    protected static function encodeEntityParts(
+        string $modelClass,
+        int|string $id,
+        ?string $connection = null,
+        ?string $table = null,
+    ): array {
         if ($connection === null || $table === null) {
             $meta = static::resolveModelMeta($modelClass);
             $connection ??= $meta['connection'];
             $table ??= $meta['table'];
         }
 
-        $prefix = static::encodeSegment(static::cachePrefix());
-        $conn = static::encodeSegment($connection ?? static::defaultConnectionName());
-        $tbl = static::encodeSegment($table);
-        $encodedId = static::encodeSegment($id);
+        return [
+            static::encodeSegment(static::cachePrefix()),
+            static::encodeSegment($connection ?? static::defaultConnectionName()),
+            static::encodeSegment($table),
+            static::encodeSegment($id),
+        ];
+    }
 
-        return "{$prefix}:{$conn}:{$tbl}:{$encodedId}";
+    /**
+     * Format an epoch-qualified cache key from pre-encoded entity segments and field name.
+     *
+     * @param  string  $rootEpoch
+     * @param  string  $entityEpoch
+     * @param  string  $prefix
+     * @param  string  $conn
+     * @param  string  $tbl
+     * @param  string  $encodedId
+     * @param  string  $field
+     * @return string
+     */
+    protected static function formatKey(
+        string $rootEpoch,
+        string $entityEpoch,
+        string $prefix,
+        string $conn,
+        string $tbl,
+        string $encodedId,
+        string $field,
+    ): string {
+        return "{$prefix}:{$rootEpoch}:{$conn}:{$tbl}:{$encodedId}:{$entityEpoch}:".static::encodeSegment($field);
+    }
+
+    /**
+     * Build the cache key storing the root epoch token for an encoded prefix.
+     *
+     * @param  string  $encodedPrefix
+     * @return string
+     */
+    protected static function rootEpochKeyFor(string $encodedPrefix): string
+    {
+        return "{$encodedPrefix}:__epoch__:root";
+    }
+
+    /**
+     * Build the cache key storing the entity epoch token for pre-encoded entity segments.
+     *
+     * @param  string  $prefix
+     * @param  string  $conn
+     * @param  string  $tbl
+     * @param  string  $encodedId
+     * @return string
+     */
+    protected static function entityEpochKeyFor(string $prefix, string $conn, string $tbl, string $encodedId): string
+    {
+        return "{$prefix}:__epoch__:{$conn}:{$tbl}:{$encodedId}";
+    }
+
+    /**
+     * Generate a cryptographically random non-numeric epoch token.
+     *
+     * The leading 'e' prevents PHP is_numeric() / RedisStore numeric coercion
+     * when random hex digits happen to resemble integers or scientific notation.
+     *
+     * @return string
+     */
+    protected static function generateEpochToken(): string
+    {
+        return 'e'.bin2hex(random_bytes(8));
+    }
+
+    /**
+     * Return a valid non-empty epoch token string, or null if absent/invalid.
+     *
+     * @param  mixed  $value
+     * @return ?string
+     */
+    protected static function normalizeEpochToken(mixed $value): ?string
+    {
+        if (! is_string($value) || $value === '' || $value === self::CACHE_MISS) {
+            return null;
+        }
+
+        return $value;
+    }
+
+    /**
+     * Read the root epoch and multiple entity epochs in a single batched getMultiple() call.
+     *
+     * Honors L1 epoch caches when flowfield.l1_cache is enabled. Never writes missing epochs.
+     *
+     * @param  string  $rootEpochKey
+     * @param  array<int, string>  $entityEpochKeys
+     * @return array{root: ?string, entities: array<string, ?string>}
+     */
+    protected static function readManyEpochs(string $rootEpochKey, array $entityEpochKeys): array
+    {
+        $useL1 = (bool) config('flowfield.l1_cache', true);
+        $rootEpoch = null;
+        /** @var array<string, ?string> $entities */
+        $entities = [];
+        /** @var array<int, string> $missing */
+        $missing = [];
+
+        if ($useL1 && isset(static::$l1RootEpochs[$rootEpochKey])) {
+            $rootEpoch = static::$l1RootEpochs[$rootEpochKey];
+        } else {
+            $missing[] = $rootEpochKey;
+        }
+
+        foreach ($entityEpochKeys as $entityKey) {
+            if ($useL1 && isset(static::$l1EntityEpochs[$entityKey])) {
+                $entities[$entityKey] = static::$l1EntityEpochs[$entityKey];
+            } else {
+                $entities[$entityKey] = null;
+                $missing[] = $entityKey;
+            }
+        }
+
+        if (empty($missing)) {
+            return ['root' => $rootEpoch, 'entities' => $entities];
+        }
+
+        $fetched = static::store()->getMultiple($missing, self::CACHE_MISS);
+
+        foreach ($fetched as $fetchedKey => $value) {
+            if (! is_string($fetchedKey)) {
+                continue;
+            }
+
+            $token = static::normalizeEpochToken($value);
+
+            if ($token === null) {
+                continue;
+            }
+
+            if ($fetchedKey === $rootEpochKey) {
+                $rootEpoch = $token;
+                static::setL1RootEpoch($rootEpochKey, $token);
+            } else {
+                $entities[$fetchedKey] = $token;
+                static::setL1EntityEpoch($fetchedKey, $token);
+            }
+        }
+
+        return ['root' => $rootEpoch, 'entities' => $entities];
+    }
+
+    /**
+     * Fetch an epoch token from L1/L2, or generate and persist a fresh random token if absent.
+     *
+     * @param  string  $epochKey
+     * @param  bool  $isRoot
+     * @return string
+     */
+    protected static function ensureEpoch(string $epochKey, bool $isRoot): string
+    {
+        $useL1 = (bool) config('flowfield.l1_cache', true);
+
+        if ($useL1) {
+            $cached = $isRoot
+                ? (static::$l1RootEpochs[$epochKey] ?? null)
+                : (static::$l1EntityEpochs[$epochKey] ?? null);
+
+            if ($cached !== null) {
+                return $cached;
+            }
+        }
+
+        $token = static::normalizeEpochToken(static::store()->get($epochKey, self::CACHE_MISS));
+
+        if ($token !== null) {
+            if ($isRoot) {
+                static::setL1RootEpoch($epochKey, $token);
+            } else {
+                static::setL1EntityEpoch($epochKey, $token);
+            }
+
+            return $token;
+        }
+
+        return static::persistNewEpoch($epochKey, $isRoot);
+    }
+
+    /**
+     * Generate a fresh random epoch token, store it forever in L2, and cache it in L1.
+     *
+     * @param  string  $epochKey
+     * @param  bool  $isRoot
+     * @return string
+     */
+    protected static function persistNewEpoch(string $epochKey, bool $isRoot): string
+    {
+        $token = static::generateEpochToken();
+        static::store()->forever($epochKey, $token);
+
+        if ($isRoot) {
+            static::setL1RootEpoch($epochKey, $token);
+        } else {
+            static::setL1EntityEpoch($epochKey, $token);
+        }
+
+        return $token;
     }
 
     /**
@@ -879,47 +1283,7 @@ class FlowFieldCache
     }
 
     /**
-     * Return a cache repository scoped to the root and entity tags when tagging is active.
-     *
-     * @param  Model  $model
-     * @return Repository
-     */
-    protected static function taggedStore(Model $model): Repository
-    {
-        if (static::usesTags()) {
-            return static::taggedStoreFor(
-                $model::class,
-                static::requireModelKey($model),
-                $model->getConnectionName() ?? static::defaultConnectionName(),
-                $model->getTable(),
-            );
-        }
-
-        return static::store();
-    }
-
-    /**
-     * Return a tagged cache repository scoped to the root tag and entity tag.
-     *
-     * @param  class-string<Model>  $modelClass
-     * @param  int|string  $id
-     * @param  ?string  $connection
-     * @param  ?string  $table
-     * @return Repository
-     */
-    protected static function taggedStoreFor(string $modelClass, int|string $id, ?string $connection = null, ?string $table = null): Repository
-    {
-        $rootTag = static::encodeSegment(static::cachePrefix()).':all';
-        $tag = static::buildTag($modelClass, $id, $connection, $table);
-
-        /** @var Repository $tagged */
-        $tagged = static::store()->tags([$rootTag, $tag]);
-
-        return $tagged;
-    }
-
-    /**
-     * Return the configured untagged cache repository.
+     * Return the configured cache repository.
      *
      * @return Repository
      */
@@ -965,37 +1329,13 @@ class FlowFieldCache
     }
 
     /**
-     * Check whether tag-based caching is enabled and supported by the configured store.
-     *
-     * Results are memoized per store name and flag state; driver resolution failures fall back to false.
+     * @deprecated Cache tags were replaced by epoch-based cache keys; always returns false.
      *
      * @return bool
      */
     protected static function usesTags(): bool
     {
-        $storeName = static::configuredStoreName();
-        $storeKey = $storeName instanceof UnitEnum ? $storeName->name : ($storeName ?? '__default__');
-        $tagBased = (bool) config('flowfield.tag_based', true);
-        $cacheKey = $storeKey.':'.($tagBased ? '1' : '0');
-
-        if (isset(static::$usesTagsCache[$cacheKey])) {
-            return static::$usesTagsCache[$cacheKey];
-        }
-
-        if (! $tagBased) {
-            return static::$usesTagsCache[$cacheKey] = false;
-        }
-
-        try {
-            $store = Cache::store($storeName);
-            $driver = $store->getStore();
-
-            return static::$usesTagsCache[$cacheKey] = method_exists($store, 'supportsTags')
-                ? ($store->supportsTags() && $driver instanceof TaggableStore)
-                : $driver instanceof TaggableStore;
-        } catch (\Exception) {
-            return static::$usesTagsCache[$cacheKey] = false;
-        }
+        return false;
     }
 
     /**
@@ -1024,6 +1364,18 @@ class FlowFieldCache
     }
 
     /**
+     * Return the bounded L1 cache capacity, clamped to at least 1.
+     *
+     * @return int
+     */
+    protected static function l1MaxEntries(): int
+    {
+        $rawMax = config('flowfield.l1_max_entries', 500);
+
+        return max(1, is_numeric($rawMax) ? (int) $rawMax : 500);
+    }
+
+    /**
      * Store a value in the bounded L1 cache, evicting the oldest entry in O(1) when full.
      *
      * @param  string  $key
@@ -1036,8 +1388,7 @@ class FlowFieldCache
             return;
         }
 
-        $rawMax = config('flowfield.l1_max_entries', 500);
-        $maxEntries = max(1, is_numeric($rawMax) ? (int) $rawMax : 500);
+        $maxEntries = static::l1MaxEntries();
 
         if (! array_key_exists($key, static::$l1Cache) && count(static::$l1Cache) >= $maxEntries) {
             $oldestKey = array_key_first(static::$l1Cache);
@@ -1051,15 +1402,111 @@ class FlowFieldCache
     }
 
     /**
-     * Remove all L1 cache entries sharing the given entity tag prefix.
+     * Store a root epoch token in L1 when flowfield.l1_cache is enabled.
      *
-     * @param  string  $prefix
+     * @param  string  $epochKey
+     * @param  string  $token
      * @return void
      */
-    protected static function forgetL1Prefix(string $prefix): void
+    protected static function setL1RootEpoch(string $epochKey, string $token): void
     {
+        if (! (bool) config('flowfield.l1_cache', true)) {
+            return;
+        }
+
+        static::$l1RootEpochs[$epochKey] = $token;
+    }
+
+    /**
+     * Store an entity epoch token in the bounded L1 entity epoch map.
+     *
+     * @param  string  $epochKey
+     * @param  string  $token
+     * @return void
+     */
+    protected static function setL1EntityEpoch(string $epochKey, string $token): void
+    {
+        if (! (bool) config('flowfield.l1_cache', true)) {
+            return;
+        }
+
+        $maxEntries = static::l1MaxEntries();
+
+        if (! array_key_exists($epochKey, static::$l1EntityEpochs) && count(static::$l1EntityEpochs) >= $maxEntries) {
+            $oldestKey = array_key_first(static::$l1EntityEpochs);
+
+            if ($oldestKey !== null) {
+                unset(static::$l1EntityEpochs[$oldestKey]);
+            }
+        }
+
+        static::$l1EntityEpochs[$epochKey] = $token;
+    }
+
+    /**
+     * Remove all L1 cache entries belonging to the given pre-encoded entity segments.
+     *
+     * @param  string  $prefix
+     * @param  string  $conn
+     * @param  string  $tbl
+     * @param  string  $encodedId
+     * @return void
+     */
+    protected static function forgetL1Entity(string $prefix, string $conn, string $tbl, string $encodedId): void
+    {
+        $head = $prefix.':';
+
         foreach (array_keys(static::$l1Cache) as $cachedKey) {
-            if (str_starts_with($cachedKey, $prefix)) {
+            if (! str_starts_with($cachedKey, $head)) {
+                continue;
+            }
+
+            $parts = explode(':', $cachedKey);
+
+            if (count($parts) === 7
+                && $parts[0] === $prefix
+                && $parts[2] === $conn
+                && $parts[3] === $tbl
+                && $parts[4] === $encodedId
+            ) {
+                unset(static::$l1Cache[$cachedKey]);
+            }
+        }
+    }
+
+    /**
+     * Remove all L1 cache entries matching a single field of the given pre-encoded entity segments.
+     *
+     * @param  string  $prefix
+     * @param  string  $conn
+     * @param  string  $tbl
+     * @param  string  $encodedId
+     * @param  string  $encodedField
+     * @return void
+     */
+    protected static function forgetL1Field(
+        string $prefix,
+        string $conn,
+        string $tbl,
+        string $encodedId,
+        string $encodedField,
+    ): void {
+        $head = $prefix.':';
+
+        foreach (array_keys(static::$l1Cache) as $cachedKey) {
+            if (! str_starts_with($cachedKey, $head)) {
+                continue;
+            }
+
+            $parts = explode(':', $cachedKey);
+
+            if (count($parts) === 7
+                && $parts[0] === $prefix
+                && $parts[2] === $conn
+                && $parts[3] === $tbl
+                && $parts[4] === $encodedId
+                && $parts[6] === $encodedField
+            ) {
                 unset(static::$l1Cache[$cachedKey]);
             }
         }

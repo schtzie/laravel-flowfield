@@ -13,7 +13,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
-use LogicException;
 use RuntimeException;
 use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Concerns\HasFlowFields;
@@ -75,7 +74,6 @@ class ConfigurationBehaviorTest extends TestCase
     public function test_cache_store_null_uses_default_and_named_store_isolates_entries(): void
     {
         $customer = TestCustomer::create(['name' => 'StoreTest']);
-        $key = "flowfield:testing:test_customers:{$customer->id}:balance";
 
         config([
             'cache.default' => 'array',
@@ -86,15 +84,17 @@ class ConfigurationBehaviorTest extends TestCase
         FlowFieldCache::resetMemoizedState();
 
         FlowFieldCache::put($customer, 'balance', 100);
-        $this->assertSame(100, Cache::store('array')->get($key));
-        $this->assertNull(Cache::store('ff_isolated')->get($key));
+        $defaultKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertSame(100, Cache::store('array')->get($defaultKey));
+        $this->assertNull(Cache::store('ff_isolated')->get($defaultKey));
 
         config(['flowfield.cache.store' => 'ff_isolated']);
         FlowFieldCache::resetMemoizedState();
 
         FlowFieldCache::put($customer, 'balance', 250);
-        $this->assertSame(250, Cache::store('ff_isolated')->get($key));
-        $this->assertSame(100, Cache::store('array')->get($key));
+        $isolatedKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertSame(250, Cache::store('ff_isolated')->get($isolatedKey));
+        $this->assertSame(100, Cache::store('array')->get($defaultKey));
     }
 
     public function test_cache_prefix_scopes_keys_and_tags(): void
@@ -108,11 +108,13 @@ class ConfigurationBehaviorTest extends TestCase
         $customer = TestCustomer::create(['name' => 'PrefixTest']);
         FlowFieldCache::put($customer, 'balance', 321);
 
-        $expectedKey = "erp_ff:testing:test_customers:{$customer->id}:balance";
-        $this->assertSame($expectedKey, FlowFieldCache::buildKey($customer, 'balance'));
+        $this->assertMatchesRegularExpression(
+            "/^erp_ff:e[0-9a-f]{16}:testing:test_customers:{$customer->id}:e[0-9a-f]{16}:balance$/",
+            FlowFieldCache::buildKey($customer, 'balance'),
+        );
         $this->assertSame("erp_ff:testing:test_customers:{$customer->id}", FlowFieldCache::buildTag(TestCustomer::class, $customer->id, 'testing'));
         $this->assertSame(321, FlowFieldCache::get($customer, 'balance'));
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        $this->assertNull(Cache::store('array')->get('flowfield:__epoch__:root'));
     }
 
     public function test_cache_ttl_null_stores_forever_and_positive_ttl_expires_l2_only(): void
@@ -125,7 +127,8 @@ class ConfigurationBehaviorTest extends TestCase
 
         config(['flowfield.cache.ttl' => null]);
         $customer->calcFlowFields('balance');
-        $this->assertSame(1, $spy->foreverCalls);
+        // root epoch + entity epoch + balance value are all persisted via forever().
+        $this->assertSame(3, $spy->foreverCalls);
         $this->assertSame(0, $spy->putCalls);
 
         FlowFieldCache::flushL1();
@@ -228,7 +231,7 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertCount(0, $queries);
     }
 
-    public function test_tag_based_true_isolates_flush_and_false_throws_on_flush(): void
+    public function test_tag_based_flag_does_not_block_epoch_flush(): void
     {
         $customer = TestCustomer::create(['name' => 'TagConfig']);
 
@@ -247,11 +250,13 @@ class ConfigurationBehaviorTest extends TestCase
         FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
         $this->assertNull(FlowFieldCache::get($customer, 'balance'));
 
-        $this->expectException(LogicException::class);
+        FlowFieldCache::put($customer, 'balance', 66);
         FlowFieldCache::flush();
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertSame('alive', Cache::store('array')->get('app:keep'));
     }
 
-    public function test_fail_open_false_propagates_and_true_falls_back_to_sql_without_suppressing_untagged_flush(): void
+    public function test_fail_open_false_propagates_and_true_falls_back_to_sql_and_swallows_flush_error(): void
     {
         $this->registerFailingStore('ff_failing_cfg');
         $customer = TestCustomer::create(['name' => 'FailOpenCfg']);
@@ -272,11 +277,10 @@ class ConfigurationBehaviorTest extends TestCase
             'flowfield.tag_based' => false,
         ]);
         FlowFieldCache::resetMemoizedState();
-        Log::shouldReceive('warning')->once();
+        Log::shouldReceive('warning')->twice();
 
         $this->assertEquals(95, $customer->balance);
 
-        $this->expectException(LogicException::class);
         FlowFieldCache::flush();
     }
 
@@ -344,7 +348,8 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
-        $this->assertSame(1, $spy->getCalls);
+        // Cold read checks root + entity epoch once (ArrayStore::many calls get() per key); subsequent reads hit L1.
+        $this->assertSame(2, $spy->getCalls);
 
         FlowFieldCache::flushL1();
         $spy->resetCounters();
@@ -353,7 +358,8 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
-        $this->assertSame(3, $spy->getCalls);
+        // Each read checks root epoch + entity epoch + value in L2 when L1 is off (ArrayStore::many counts 2 gets + 1 item get).
+        $this->assertSame(9, $spy->getCalls);
     }
 
     public function test_l1_max_entries_evicts_oldest_fifo_and_clamps_zero_to_one(): void
@@ -378,7 +384,8 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertSame(0, $spy->getCalls);
 
         $this->assertSame(1, FlowFieldCache::get($c1, 'balance'));
-        $this->assertSame(1, $spy->getCalls);
+        // Evicted c1 fetches its entity epoch + item value from L2 (root epoch stays warm).
+        $this->assertSame(2, $spy->getCalls);
 
         // Zero clamps to 1 entry: putting c2 evicts c1.
         FlowFieldCache::flushL1();
@@ -391,7 +398,7 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertSame(0, $spy->getCalls);
 
         $this->assertSame(10, FlowFieldCache::get($c1, 'balance'));
-        $this->assertSame(1, $spy->getCalls);
+        $this->assertSame(2, $spy->getCalls);
     }
 
     public function test_order_by_strategy_config_supports_subquery_join_fallback_and_validation(): void
@@ -756,7 +763,8 @@ class ConfigurationBehaviorTest extends TestCase
 
         $this->assertSame([350.0, 50.0], $l2Totals);
         $this->assertCount(2, $l2Queries);
-        $this->assertSame(3, $spy->getCalls);
+        // 3 customers x (root epoch + entity epoch + item value) in ArrayStore.
+        $this->assertSame(9, $spy->getCalls);
 
         // 3) l1_max_entries = 1: FIFO evicts earlier customers during warmBatch(), triggering L2 reads without extra SQL.
         FlowFieldCache::flushL1();
@@ -850,7 +858,10 @@ class ConfigurationBehaviorTest extends TestCase
 
         $this->assertEquals(200, $warmRevenue);
         $this->assertCount(0, $queries);
-        $this->assertSame("nest_ff:testing:cfg_nest_customers:{$c1->id}:total_revenue", FlowFieldCache::buildKey($c1, 'total_revenue'));
+        $this->assertMatchesRegularExpression(
+            "/^nest_ff:e[0-9a-f]{16}:testing:cfg_nest_customers:{$c1->id}:e[0-9a-f]{16}:total_revenue$/",
+            FlowFieldCache::buildKey($c1, 'total_revenue'),
+        );
 
         FlowFieldCache::flush();
         $this->assertNull(FlowFieldCache::get($c1, 'total_revenue'));

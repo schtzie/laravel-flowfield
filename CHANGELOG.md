@@ -20,6 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Replaced `Cache::tags()` / `RedisTagSet` (`ZSCAN`) with epoch-based cache keys (`{prefix}:{rootEpoch}:{connection}:{table}:{id}:{entityEpoch}:{field}`) across all Laravel versions (10–13) and cache stores, fixing Laravel 10 + `phpredis >= 6.1.0` tag flush failures. Epoch tokens use `'e'.bin2hex(random_bytes(8))` stored with `forever()` at `{prefix}:__epoch__:root` and `{prefix}:__epoch__:{connection}:{table}:{id}` so eviction cannot reset tokens and resurrect stale values. `readManyFromCache()` / `warmBatch(..., onlyMissing: true)` batch epoch reads in a single `getMultiple()` call, and `l1_cache = false` reads current epochs directly from L2.
+- `FlowFieldCache::flush()` and `invalidateAll()` now work in O(1) on every store (including `array`, `file`, and `database`) without throwing `LogicException` or touching unrelated keys. `config('flowfield.tag_based')` is kept as a deprecated no-op for config backwards compatibility, `FlowFieldCache::usesTags()` is deprecated and returns `false`, and the `Repository::tags()` ignore was removed from `phpstan.neon.dist`.
 - `FlowFieldDefinition::__construct()` now validates `method` against `SUPPORTED_METHODS` and rejects `ofMany !== null && $method !== 'lookup'` eagerly on model boot (SemVer-safe subset).
 - `FlowFieldDefinition::getRelevantColumns(?string $relatedKeyName = null)` tracks `$relatedKeyName ?? 'id'` instead of `'created_at'` for `ofMany: 'latest'|'oldest'`, matching `FlowFieldCalculator::resolveOfManyColumns()`.
 - `FlowFieldBatch::flushPending()` groups default `afterCommit()` callbacks by `(db, class, connection)`, invalidates via `invalidateMany()`, and batches `auto_warm` loads via `whereIn()` (`array_chunk(..., 200)`) + `FlowFieldCache::warmBatch()` on the target connection.
@@ -29,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Upgrade Notes
 
+- Cache keys now include root and entity epoch segments (`{prefix}:{rootEpoch}:{connection}:{table}:{id}:{entityEpoch}:{field}`). `FlowFieldCache::flush()` no longer throws `LogicException` on untagged stores (it now rotates the root epoch and is governed by `fail_open` like other cache writes). Trade-off: old-epoch keys remain in the store until TTL expiration or eviction; set a finite `cache.ttl` when memory growth under frequent invalidations matters with `ttl: null`.
 - `applyJoinOrderBy()` now throws `InvalidArgumentException` for directions other than `'asc'` or `'desc'` (case-insensitive) instead of silently coercing invalid strings to `'asc'`.
 - Multi-hop invalidation now continues through soft-deleted intermediate parents via pointer-only `SoftDeletingScope` removal without warming the soft-deleted parent record itself.
 - Explicit `'join'` on `BelongsToMany`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` is now supported instead of throwing `InvalidArgumentException`.

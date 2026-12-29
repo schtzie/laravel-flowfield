@@ -116,7 +116,7 @@ class V13ImprovementsTest extends TestCase
                 '--chunk' => '1',
             ])->assertSuccessful();
 
-            $this->assertEquals(60, (float) Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+            $this->assertEquals(60, (float) Cache::store('array')->get(FlowFieldCache::buildKey($customer, 'balance')));
         } finally {
             @unlink($file);
             @rmdir($tmpDir);

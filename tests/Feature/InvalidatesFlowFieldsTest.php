@@ -10,6 +10,7 @@ use RuntimeException;
 use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\Fixtures\TestPost;
@@ -36,12 +37,11 @@ class InvalidatesFlowFieldsTest extends TestCase
 
     public function test_creating_entry_invalidates_cache(): void
     {
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
 
         TestEntry::create(['customer_id' => $this->customer->id, 'amount' => 50, 'type' => 'invoice']);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_updating_entry_invalidates_cache(): void
@@ -51,12 +51,11 @@ class InvalidatesFlowFieldsTest extends TestCase
         });
 
         $this->customer->calcFlowFields('balance');
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
 
         $entry->update(['amount' => 75]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_deleting_entry_invalidates_cache(): void
@@ -66,12 +65,11 @@ class InvalidatesFlowFieldsTest extends TestCase
         });
 
         $this->customer->calcFlowFields('balance');
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
 
         $entry->forceDelete();
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_updating_irrelevant_column_skips_invalidation(): void
@@ -81,15 +79,14 @@ class InvalidatesFlowFieldsTest extends TestCase
         });
 
         $this->customer->calcFlowFields('balance');
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $cachedValue = Cache::store('array')->get($cacheKey);
+        $cachedValue = FlowFieldCache::get($this->customer, 'balance');
 
         // Update the timestamps only (no relevant columns)
         $entry->updated_at = now()->addHour();
         $entry->save();
 
         // Cache should still be there since no relevant columns changed
-        $this->assertEquals($cachedValue, Cache::store('array')->get($cacheKey));
+        $this->assertEquals($cachedValue, FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_changing_foreign_key_invalidates_both_parents(): void
@@ -104,18 +101,15 @@ class InvalidatesFlowFieldsTest extends TestCase
         $this->customer->calcFlowFields('balance');
         $customer2->calcFlowFields('balance');
 
-        $cacheKey1 = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $cacheKey2 = "flowfield:testing:test_customers:{$customer2->id}:balance";
-
-        $this->assertNotNull(Cache::store('array')->get($cacheKey1));
-        $this->assertNotNull(Cache::store('array')->get($cacheKey2));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
+        $this->assertNotNull(FlowFieldCache::get($customer2, 'balance'));
 
         // Move entry from customer 1 to customer 2
         $entry->update(['customer_id' => $customer2->id]);
 
         // Both parents should be invalidated
-        $this->assertNull(Cache::store('array')->get($cacheKey1));
-        $this->assertNull(Cache::store('array')->get($cacheKey2));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
+        $this->assertNull(FlowFieldCache::get($customer2, 'balance'));
     }
 
     public function test_auto_warm_recalculates_after_invalidation(): void
@@ -124,9 +118,8 @@ class InvalidatesFlowFieldsTest extends TestCase
 
         TestEntry::create(['customer_id' => $this->customer->id, 'amount' => 200, 'type' => 'invoice']);
 
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
         // With auto_warm, the cache should be re-populated
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_restoring_soft_deleted_entry_invalidates_cache(): void
@@ -138,19 +131,17 @@ class InvalidatesFlowFieldsTest extends TestCase
         $entry->delete(); // Soft delete
         $this->customer->calcFlowFields('balance');
 
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
 
         $entry->restore();
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_transaction_rollback_with_auto_warm_does_not_cache_phantom_value(): void
     {
         config(['flowfield.auto_warm' => true]);
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertEquals(100, (float) Cache::store('array')->get($cacheKey));
+        $this->assertEquals(100, (float) FlowFieldCache::get($this->customer, 'balance'));
 
         try {
             DB::transaction(function () {
@@ -161,21 +152,20 @@ class InvalidatesFlowFieldsTest extends TestCase
             // Expected rollback
         }
 
-        $this->assertEquals(100, (float) Cache::store('array')->get($cacheKey));
+        $this->assertEquals(100, (float) FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_transaction_commit_with_auto_warm_caches_committed_value(): void
     {
         config(['flowfield.auto_warm' => true]);
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
 
-        DB::transaction(function () use ($cacheKey) {
+        DB::transaction(function () {
             TestEntry::create(['customer_id' => $this->customer->id, 'amount' => 500, 'type' => 'invoice']);
             // Not yet committed — cache should still hold old value
-            $this->assertEquals(100, (float) Cache::store('array')->get($cacheKey));
+            $this->assertEquals(100, (float) FlowFieldCache::get($this->customer, 'balance'));
         });
 
-        $this->assertEquals(600, (float) Cache::store('array')->get($cacheKey));
+        $this->assertEquals(600, (float) FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_count_on_specific_column_invalidates_when_column_changes(): void

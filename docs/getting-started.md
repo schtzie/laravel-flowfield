@@ -110,7 +110,7 @@ $customer->calcFlowFields();
 
 ### Flush Cache (`flushFlowFields`)
 
-Invalidates cached values for one or all fields on a record (respecting tags when `tag_based` is enabled):
+Invalidates cached values for one or all fields on a record:
 
 ```php
 $customer->flushFlowFields('balance');
@@ -142,9 +142,9 @@ $definitions['balance']->orderByStrategy; // null (or 'subquery' / 'join')
 `FlowFieldCache` exposes static helpers including `get()`, `put()`, `remember()`, `invalidate()`, `invalidateAll()`, `invalidateMany()`, `warm()`, `warmBatch()`, `flush()`, `flushL1()`, `buildKey()`, `buildKeyFromParts()`, `buildTag()`, `usesFlowFields()`, `usesInvalidatesFlowFields()`, and `resetMemoizedState()`.
 
 - `FlowFieldCache::warm()` throws `InvalidArgumentException` on unpersisted `HasFlowFields` models (`getKey() === null`) and uses single-model `calculateMany()` without `GROUP BY`.
-- `FlowFieldCache::flush()` only flushes the FlowField root tag when `tag_based` is `true` and the store supports tags. When `tag_based` is `false` or the store does not support tags, it throws `LogicException` rather than wiping the application's shared cache store.
-- `FlowFieldCache::flushL1()` clears only the in-request L1 array cache while keeping immutable trait and model metadata caches warm.
-- `FlowFieldCache::resetMemoizedState()` clears memoized table/connection metadata, trait checks, tag-support flags, L1 values, and pending Laravel 10 `retrieved` fallbacks for runtime config switches, multi-tenant connection changes, or tests.
+- `FlowFieldCache::flush()` rotates the root epoch token in O(1) across all cache stores (including `array`, `file`, `database`, Memcached, and Redis) without calling `Cache::tags()` or wiping unrelated application keys. It no longer throws `LogicException` on untagged stores.
+- `FlowFieldCache::flushL1()` clears only the in-request L1 value and epoch caches while keeping immutable trait and model metadata caches warm.
+- `FlowFieldCache::resetMemoizedState()` clears memoized table/connection metadata, trait checks, L1 values, cached epoch tokens, and pending Laravel 10 `retrieved` fallbacks for runtime config switches, multi-tenant connection changes, or tests.
 
 ```php
 use Schtzie\FlowField\Support\FlowFieldCache;
@@ -167,10 +167,10 @@ FlowFieldCache::warmBatch($customers, ['balance', 'entry_count'], onlyMissing: t
 // Clear only in-request L1 values (keeps trait/metadata caches warm)
 FlowFieldCache::flushL1();
 
-// Flush all FlowField keys via root tag (requires tag_based: true on a taggable store)
+// Flush all FlowField entries in O(1) by rotating the root epoch (works on all stores)
 FlowFieldCache::flush();
 
-// Clear all memoized static state (trait flags, model metadata, tags, L1, L10 fallbacks)
+// Clear all memoized static state (trait flags, model metadata, L1, epochs, L10 fallbacks)
 FlowFieldCache::resetMemoizedState();
 ```
 

@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestItem;
 use Schtzie\FlowField\Tests\Fixtures\TestStockMovement;
 use Schtzie\FlowField\Tests\TestCase;
@@ -195,15 +196,14 @@ class InventoryFlowFieldTest extends TestCase
     {
         // Prime inventory cache at 0
         $this->widget->inventory_quantity;
-        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->widget, 'inventory_quantity'));
 
         // Triggering event invalidates cache
         TestStockMovement::create([
             'item_id' => $this->widget->id, 'movement_type' => 'purchase', 'quantity' => 50, 'posted_at' => now(),
         ]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->widget, 'inventory_quantity'));
     }
 
     public function test_updating_quantity_invalidates_inventory_cache(): void
@@ -213,12 +213,11 @@ class InventoryFlowFieldTest extends TestCase
         ]));
 
         $this->widget->calcFlowFields('inventory_quantity');
-        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->widget, 'inventory_quantity'));
 
         $movement->update(['quantity' => 80]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->widget, 'inventory_quantity'));
         // Fresh read reflects the updated quantity
         $this->assertEquals(80, (float) $this->widget->inventory_quantity);
     }
@@ -231,14 +230,13 @@ class InventoryFlowFieldTest extends TestCase
 
         // Cache with both movements present
         $this->widget->calcFlowFields('inventory_quantity');
-        $cacheKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
-        $this->assertEquals(60, (float) Cache::store('array')->get($cacheKey));
+        $this->assertEquals(60, (float) FlowFieldCache::get($this->widget, 'inventory_quantity'));
 
         // Reverse / soft-delete the movement
         $movement->delete();
 
         // Cache must be invalidated
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->widget, 'inventory_quantity'));
         // Fresh read reflects only remaining movements (none here → 0)
         $this->assertEquals(0, (float) $this->widget->inventory_quantity);
     }
@@ -280,11 +278,8 @@ class InventoryFlowFieldTest extends TestCase
         // Bulk warm via scope (SIFT equivalent: pre-calculate all at once)
         TestItem::withFlowFields('inventory_quantity')->get();
 
-        $widgetKey = "flowfield:testing:test_items:{$this->widget->id}:inventory_quantity";
-        $gadgetKey = "flowfield:testing:test_items:{$gadget->id}:inventory_quantity";
-
-        $this->assertEquals(40, (float) Cache::store('array')->get($widgetKey));
-        $this->assertEquals(15, (float) Cache::store('array')->get($gadgetKey));
+        $this->assertEquals(40, (float) FlowFieldCache::get($this->widget, 'inventory_quantity'));
+        $this->assertEquals(15, (float) FlowFieldCache::get($gadget, 'inventory_quantity'));
     }
 
     // -------------------------------------------------------------------------

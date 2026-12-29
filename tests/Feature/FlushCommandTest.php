@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Support\Facades\Cache;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\TestCase;
@@ -18,7 +19,7 @@ class FlushCommandTest extends TestCase
 
         $customer->calcFlowFields();
 
-        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+        $cacheKey = FlowFieldCache::buildKey($customer, 'balance');
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $this->artisan('flowfield:flush', [
@@ -26,7 +27,8 @@ class FlushCommandTest extends TestCase
             '--id' => $customer->id,
         ])->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNull(Cache::store('array')->get(FlowFieldCache::buildKey($customer, 'balance')));
     }
 
     public function test_flush_command_for_all_records_of_model(): void
@@ -46,8 +48,8 @@ class FlushCommandTest extends TestCase
             'model' => TestCustomer::class,
         ])->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer1->id}:balance"));
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer2->id}:balance"));
+        $this->assertNull(FlowFieldCache::get($customer1, 'balance'));
+        $this->assertNull(FlowFieldCache::get($customer2, 'balance'));
     }
 
     public function test_flush_command_accepts_id_zero(): void
@@ -58,7 +60,7 @@ class FlushCommandTest extends TestCase
         ]));
 
         $customer->calcFlowFields('balance');
-        $cacheKey = 'flowfield:testing:test_customers:0:balance';
+        $cacheKey = FlowFieldCache::buildKey($customer, 'balance');
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
 
         $this->artisan('flowfield:flush', [
@@ -66,7 +68,8 @@ class FlushCommandTest extends TestCase
             '--id' => '0',
         ])->assertSuccessful();
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNull(Cache::store('array')->get(FlowFieldCache::buildKey($customer, 'balance')));
     }
 
     public function test_flush_command_fails_for_invalid_model(): void
@@ -143,7 +146,7 @@ class FlushCommandTest extends TestCase
                 ->expectsOutput('All FlowField caches flushed.')
                 ->assertSuccessful();
 
-            $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+            $this->assertNull(FlowFieldCache::get($customer, 'balance'));
         } finally {
             $this->app->useAppPath($originalAppPath);
             @unlink($missingFile);

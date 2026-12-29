@@ -2,11 +2,11 @@
 
 namespace Schtzie\FlowField\Tests\Unit;
 
+use Illuminate\Cache\ArrayStore;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
-use LogicException;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
@@ -21,7 +21,11 @@ class FlowFieldCacheTest extends TestCase
 
         $key = FlowFieldCache::buildKey($customer, 'balance');
 
-        $this->assertEquals("flowfield:testing:test_customers:{$customer->id}:balance", $key);
+        $this->assertMatchesRegularExpression(
+            "/^flowfield:e[0-9a-f]{16}:testing:test_customers:{$customer->id}:e[0-9a-f]{16}:balance$/",
+            $key,
+        );
+        $this->assertSame($key, FlowFieldCache::buildKey($customer, 'balance'));
     }
 
     public function test_put_and_get(): void
@@ -143,13 +147,22 @@ class FlowFieldCacheTest extends TestCase
         $this->assertEquals('keep-me', Cache::store('array')->get('app:session:abc'));
     }
 
-    public function test_untagged_flush_throws_logic_exception(): void
+    public function test_flush_works_on_untagged_config_and_isolates_non_flowfield_keys(): void
     {
         config(['flowfield.tag_based' => false]);
         FlowFieldCache::resetMemoizedState();
 
-        $this->expectException(LogicException::class);
+        Cache::store('array')->put('app:session:abc', 'keep-me', 3600);
+
+        $customer = TestCustomer::create(['name' => 'Epoch Flush']);
+        FlowFieldCache::put($customer, 'balance', 100);
+        $oldKey = FlowFieldCache::buildKey($customer, 'balance');
+
         FlowFieldCache::flush();
+
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        $this->assertNotSame($oldKey, FlowFieldCache::buildKey($customer, 'balance'));
+        $this->assertEquals('keep-me', Cache::store('array')->get('app:session:abc'));
     }
 
     public function test_cache_key_isolates_connections_and_encodes_colons(): void
@@ -162,7 +175,10 @@ class FlowFieldCacheTest extends TestCase
         $this->assertNotEquals($keyConnA, $keyConnB);
         $this->assertNotEquals($keyConnA, $keySplit);
         $this->assertNotEquals($keyConnA, $keyPercent);
-        $this->assertEquals('flowfield:conn_a:test_customers:a%3Ab:sum%3A1', $keyConnA);
+        $this->assertMatchesRegularExpression(
+            '/^flowfield:e[0-9a-f]{16}:conn_a:test_customers:a%3Ab:e[0-9a-f]{16}:sum%3A1$/',
+            $keyConnA,
+        );
     }
 
     public function test_null_primary_key_throws_invalid_argument_exception(): void
@@ -173,18 +189,20 @@ class FlowFieldCacheTest extends TestCase
         FlowFieldCache::buildKey($unsaved, 'balance');
     }
 
-    public function test_uses_tags_cache_respects_config_changes(): void
+    public function test_tag_based_flag_is_noop_and_epoch_keys_always_store_directly(): void
     {
         config(['flowfield.tag_based' => false]);
         FlowFieldCache::resetMemoizedState();
 
         $customer = TestCustomer::create(['name' => 'Switch']);
         FlowFieldCache::put($customer, 'balance', 10);
-        $this->assertEquals(10, Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        $balanceKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertEquals(10, Cache::store('array')->get($balanceKey));
 
         config(['flowfield.tag_based' => true]);
         FlowFieldCache::put($customer, 'entry_count', 2);
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:entry_count"));
+        $countKey = FlowFieldCache::buildKey($customer, 'entry_count');
+        $this->assertEquals(2, Cache::store('array')->get($countKey));
         $this->assertEquals(2, FlowFieldCache::get($customer, 'entry_count'));
     }
 
@@ -323,7 +341,8 @@ class FlowFieldCacheTest extends TestCase
 
         FlowFieldCache::put($customer, 'balance', 999);
         $this->assertNull(FlowFieldCache::get($customer, 'balance'));
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$customer->id}:balance"));
+        $this->assertNull(Cache::store('array')->get('flowfield:__epoch__:root'));
+        $this->assertNull(Cache::store('array')->get("flowfield:__epoch__:testing:test_customers:{$customer->id}"));
 
         $definition = TestCustomer::getFlowFieldDefinitions()['balance'];
 
@@ -406,5 +425,218 @@ class FlowFieldCacheTest extends TestCase
         config(['flowfield.cache.ttl' => 'invalid']);
         $this->expectException(InvalidArgumentException::class);
         FlowFieldCache::resolveTtl(null);
+    }
+
+    public function test_epoch_invalidation_preserves_siblings_and_app_keys_with_l1_off(): void
+    {
+        config(['flowfield.l1_cache' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        Cache::store('array')->put('app:ci_keep', 'alive', 3600);
+        $c1 = TestCustomer::create(['name' => 'Alpha']);
+        $c2 = TestCustomer::create(['name' => 'Beta']);
+
+        FlowFieldCache::put($c1, 'balance', 100);
+        FlowFieldCache::put($c1, 'entry_count', 3);
+        FlowFieldCache::put($c2, 'balance', 200);
+
+        $c1BalanceKey = FlowFieldCache::buildKey($c1, 'balance');
+        $c1CountKey = FlowFieldCache::buildKey($c1, 'entry_count');
+        $c2BalanceKey = FlowFieldCache::buildKey($c2, 'balance');
+
+        // Single-field invalidate forgets the exact epoch-qualified key and preserves siblings.
+        FlowFieldCache::invalidate(TestCustomer::class, $c1->id, 'balance');
+        $this->assertNull(Cache::store('array')->get($c1BalanceKey));
+        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+        $this->assertSame(3, FlowFieldCache::get($c1, 'entry_count'));
+        $this->assertSame(200, FlowFieldCache::get($c2, 'balance'));
+
+        // Entity invalidateAll rotates only c1's entity epoch and preserves c2.
+        FlowFieldCache::invalidateAll(TestCustomer::class, $c1->id);
+        $this->assertNull(FlowFieldCache::get($c1, 'entry_count'));
+        $this->assertNotSame($c1CountKey, FlowFieldCache::buildKey($c1, 'entry_count'));
+        $this->assertSame($c2BalanceKey, FlowFieldCache::buildKey($c2, 'balance'));
+        $this->assertSame(200, FlowFieldCache::get($c2, 'balance'));
+
+        // Global flush rotates root epoch and preserves unrelated application keys.
+        FlowFieldCache::flush();
+        $this->assertNull(FlowFieldCache::get($c2, 'balance'));
+        $this->assertNotSame($c2BalanceKey, FlowFieldCache::buildKey($c2, 'balance'));
+        $this->assertSame('alive', Cache::store('array')->get('app:ci_keep'));
+    }
+
+    public function test_evicted_epoch_generates_new_unique_token_without_resurrecting_stale_data(): void
+    {
+        config(['flowfield.l1_cache' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        $customer = TestCustomer::create(['name' => 'Eviction']);
+        FlowFieldCache::put($customer, 'balance', 999);
+        $oldKey = FlowFieldCache::buildKey($customer, 'balance');
+
+        // Simulate eviction of the entity epoch while the old field entry remains in Redis/store.
+        $entityEpochKey = "flowfield:__epoch__:testing:test_customers:{$customer->id}";
+        Cache::store('array')->forget($entityEpochKey);
+        $this->assertSame(999, Cache::store('array')->get($oldKey));
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+
+        // Writing a new value allocates a fresh random entity epoch and never reuses the old key.
+        FlowFieldCache::put($customer, 'balance', 123);
+        $newKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertNotSame($oldKey, $newKey);
+        $this->assertSame(123, FlowFieldCache::get($customer, 'balance'));
+
+        // Simulate eviction of the root epoch while old entity and item keys remain in the store.
+        Cache::store('array')->forget('flowfield:__epoch__:root');
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+
+        FlowFieldCache::put($customer, 'balance', 456);
+        $afterRootEvictionKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertNotSame($newKey, $afterRootEvictionKey);
+        $this->assertSame(456, FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_l1_off_observes_external_epoch_rotations_immediately(): void
+    {
+        config(['flowfield.l1_cache' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        $customer = TestCustomer::create(['name' => 'MultiWorker']);
+        FlowFieldCache::put($customer, 'balance', 50);
+        $this->assertSame(50, FlowFieldCache::get($customer, 'balance'));
+
+        // Simulate another worker rotating the entity epoch directly in L2.
+        Cache::store('array')->forever("flowfield:__epoch__:testing:test_customers:{$customer->id}", 'e0000000000000001');
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+
+        FlowFieldCache::put($customer, 'balance', 75);
+        $this->assertSame(75, FlowFieldCache::get($customer, 'balance'));
+
+        // Simulate another worker rotating the root epoch directly in L2.
+        Cache::store('array')->forever('flowfield:__epoch__:root', 'e0000000000000002');
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+    }
+
+    public function test_warm_batch_only_missing_batches_epoch_reads_and_preserves_falsy_and_l1_null_hits(): void
+    {
+        $manyCalls = [];
+        Cache::extend('epoch_batch_spy', function () use (&$manyCalls) {
+            $store = new class($manyCalls) extends ArrayStore
+            {
+                /** @var array<int, array<int, string>> */
+                public array $calls;
+
+                /** @param array<int, array<int, string>> $calls */
+                public function __construct(array &$calls)
+                {
+                    parent::__construct();
+                    $this->calls = &$calls;
+                }
+
+                public function many(array $keys): array
+                {
+                    $this->calls[] = $keys;
+
+                    return parent::many($keys);
+                }
+            };
+
+            return Cache::repository($store);
+        });
+
+        config([
+            'cache.stores.epoch_batch_spy' => ['driver' => 'epoch_batch_spy'],
+            'flowfield.cache.store' => 'epoch_batch_spy',
+            'flowfield.l1_cache' => false,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        $c1 = TestCustomer::create(['name' => 'B1']);
+        $c2 = TestCustomer::create(['name' => 'B2']);
+        $c3 = TestCustomer::create(['name' => 'B3']);
+
+        FlowFieldCache::warmBatch([$c1, $c2, $c3], ['balance', 'has_entries']);
+        $this->assertSame(0, (int) FlowFieldCache::get($c1, 'balance'));
+        $this->assertFalse(FlowFieldCache::get($c1, 'has_entries'));
+
+        $manyCalls = [];
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        FlowFieldCache::warmBatch([$c1, $c2, $c3], ['balance', 'has_entries'], true);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(0, $queries);
+        // Exactly 2 batched getMultiple() calls: 1 for [rootEpoch + 3 entityEpochs], 1 for all 6 item keys.
+        $this->assertCount(2, $manyCalls);
+        $this->assertCount(4, $manyCalls[0]);
+        $this->assertCount(6, $manyCalls[1]);
+
+        // L1 null hits are preserved by readManyFromCache() without recomputing SQL.
+        config(['flowfield.l1_cache' => true]);
+        FlowFieldCache::flushL1();
+        FlowFieldCache::put($c1, 'balance', null);
+        FlowFieldCache::put($c1, 'has_entries', false);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        FlowFieldCache::warmBatch([$c1], ['balance', 'has_entries'], true);
+        $l1Queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        $this->assertCount(0, $l1Queries);
+        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+        $this->assertFalse(FlowFieldCache::get($c1, 'has_entries'));
+    }
+
+    public function test_never_calls_tags_on_taggable_store(): void
+    {
+        Cache::extend('epoch_no_tags', function () {
+            $store = new class extends ArrayStore
+            {
+                public function tags($names)
+                {
+                    throw new \RuntimeException('Cache::tags() must never be called with epoch-based keys.');
+                }
+            };
+
+            return Cache::repository($store);
+        });
+
+        config([
+            'cache.stores.epoch_no_tags' => ['driver' => 'epoch_no_tags'],
+            'flowfield.cache.store' => 'epoch_no_tags',
+            'flowfield.tag_based' => true,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        $c1 = TestCustomer::create(['name' => 'NoTags1']);
+        $c2 = TestCustomer::create(['name' => 'NoTags2']);
+
+        FlowFieldCache::put($c1, 'balance', 10);
+        FlowFieldCache::warmBatch([$c1, $c2], ['balance'], true);
+        FlowFieldCache::invalidate(TestCustomer::class, $c1->id, 'balance');
+        FlowFieldCache::invalidateAll(TestCustomer::class, $c1->id);
+        FlowFieldCache::flush();
+
+        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
+        $this->assertNull(FlowFieldCache::get($c2, 'balance'));
+    }
+
+    public function test_never_writes_epoch_keys_on_cold_get_or_invalidate_or_zero_ttl(): void
+    {
+        config(['flowfield.cache.ttl' => 0, 'flowfield.l1_cache' => false]);
+        FlowFieldCache::resetMemoizedState();
+
+        $customer = TestCustomer::create(['name' => 'NoEpochWrite']);
+        FlowFieldCache::put($customer, 'balance', 100);
+        $this->assertNull(Cache::store('array')->get('flowfield:__epoch__:root'));
+        $this->assertNull(Cache::store('array')->get("flowfield:__epoch__:testing:test_customers:{$customer->id}"));
+
+        config(['flowfield.cache.ttl' => 300]);
+        $this->assertNull(FlowFieldCache::get($customer, 'balance'));
+        FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
+        $this->assertNull(Cache::store('array')->get('flowfield:__epoch__:root'));
+        $this->assertNull(Cache::store('array')->get("flowfield:__epoch__:testing:test_customers:{$customer->id}"));
     }
 }

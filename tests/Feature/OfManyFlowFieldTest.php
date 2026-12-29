@@ -248,15 +248,14 @@ class OfManyFlowFieldTest extends TestCase
         ]));
 
         $this->customer->largest_entry_amount; // prime cache
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:largest_entry_amount";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'largest_entry_amount'));
 
         // New entry via events — triggers invalidation
         TestEntry::create([
             'customer_id' => $this->customer->id, 'amount' => 5000, 'type' => 'invoice',
         ]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'largest_entry_amount'));
 
         $fresh = TestCustomer::find($this->customer->id);
         $this->assertEquals(5000, (float) $fresh->largest_entry_amount);
@@ -269,12 +268,11 @@ class OfManyFlowFieldTest extends TestCase
         ]));
 
         $this->customer->largest_entry_amount; // prime cache
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:largest_entry_amount";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'largest_entry_amount'));
 
         $entry->update(['amount' => 9999]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'largest_entry_amount'));
 
         $fresh = TestCustomer::find($this->customer->id);
         $this->assertEquals(9999, (float) $fresh->largest_entry_amount);

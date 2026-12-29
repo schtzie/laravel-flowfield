@@ -6,17 +6,19 @@ return [
     | Cache Settings
     |--------------------------------------------------------------------------
     |
-    | Controls where FlowField values are stored, how keys and tags are
+    | Controls where FlowField values are stored, how epoch-based keys are
     | prefixed, and how long values persist. Set ttl to null to keep entries
     | until invalidated by model events; individual fields can override ttl
     | via #[FlowField(ttl: ...)] and use 0 to bypass cache completely.
+    | Note: old-epoch keys remain until TTL expires or eviction (set a finite
+    | ttl to bound storage growth under frequent invalidations/flushes).
     |
     */
     'cache' => [
         // Cache store name (null uses Laravel's default cache store).
         'store' => env('FLOWFIELD_CACHE_STORE'),
 
-        // Prefix applied to all FlowField cache keys and tags.
+        // Prefix applied to all FlowField cache and epoch keys.
         'prefix' => 'flowfield',
 
         // Default TTL in seconds (null caches forever until invalidated).
@@ -37,12 +39,12 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Tag-Based Invalidation
+    | Tag-Based Invalidation (Deprecated / Legacy)
     |--------------------------------------------------------------------------
     |
-    | Uses root and per-entity cache tags when the configured store supports
-    | tagging (for example Redis or Memcached). Automatically falls back to
-    | key-by-key invalidation on untagged drivers.
+    | Kept for backwards compatibility with existing published configs.
+    | FlowField now uses O(1) epoch-based cache keys on all cache stores
+    | without calling Cache::tags() or Redis ZSCAN, so this flag is a no-op.
     |
     */
     'tag_based' => true,
@@ -56,7 +58,6 @@ return [
     | invalidateAll, or flush are logged via Log::warning() and reads fall back
     | to live SQL queries. Pair with a finite cache.ttl so any invalidation
     | missed during an outage expires automatically once the store recovers.
-    | LogicException on untagged FlowFieldCache::flush() is never suppressed.
     |
     */
     'fail_open' => env('FLOWFIELD_FAIL_OPEN', false),

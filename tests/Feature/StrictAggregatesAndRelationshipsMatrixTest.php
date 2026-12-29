@@ -658,11 +658,13 @@ class StrictAggregatesAndRelationshipsMatrixTest extends TestCase
         $groupRecord->delete();
         $memberModel::create(['group_id' => $group->id, 'score' => 25]);
 
-        $this->assertNull(Cache::store('array')->get($groupKey));
+        $this->assertNull(FlowFieldCache::get($groupRecord, 'group_score_sum'));
         $this->assertNotEmpty($ownerKey);
         $this->assertNotEmpty($groupKey);
         // Ancestor SmOwner was invalidated and re-warmed (50 -> 0) while soft-deleted SmGroup stayed null.
-        $this->assertSame(0, Cache::store('array')->get($ownerKey));
+        $this->assertSame(0, FlowFieldCache::get($ownerRecord, 'count_all'));
+        $this->assertNotSame($groupKey, FlowFieldCache::buildKey($groupRecord, 'group_score_sum'));
+        $this->assertNotSame($ownerKey, FlowFieldCache::buildKey($ownerRecord, 'count_all'));
         config(['flowfield.auto_warm' => false]);
     }
 

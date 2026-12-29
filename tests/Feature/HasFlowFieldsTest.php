@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 use ReflectionMethod;
 use Schtzie\FlowField\Attributes\FlowField;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\TestCase;
@@ -96,7 +97,7 @@ class HasFlowFieldsTest extends TestCase
     public function test_calc_flow_fields_forces_recalculation(): void
     {
         // Prime the cache with wrong value
-        Cache::store('array')->put("flowfield:testing:test_customers:{$this->customer->id}:balance", 999);
+        FlowFieldCache::put($this->customer, 'balance', 999);
 
         $this->customer->calcFlowFields('balance');
 
@@ -110,8 +111,7 @@ class HasFlowFieldsTest extends TestCase
 
         $this->customer->flushFlowFields('balance');
 
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_flush_all_flow_fields(): void
@@ -122,8 +122,8 @@ class HasFlowFieldsTest extends TestCase
 
         $this->customer->flushFlowFields();
 
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$this->customer->id}:balance"));
-        $this->assertNull(Cache::store('array')->get("flowfield:testing:test_customers:{$this->customer->id}:entry_count"));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'balance'));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'entry_count'));
     }
 
     public function test_get_flow_field_definitions(): void
@@ -145,8 +145,7 @@ class HasFlowFieldsTest extends TestCase
         TestCustomer::withFlowFields('balance', 'entry_count')->get();
 
         // After scope, values should be cached
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'));
     }
 
     public function test_order_by_strategy_join_matches_subquery_results(): void
@@ -565,7 +564,7 @@ class HasFlowFieldsTest extends TestCase
             $method->invoke($this->customer, TestCustomer::class, ['balance']);
             $this->assertCount(1, $dispatcherB->getListeners($eventName));
 
-            $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
+            $cacheKey = FlowFieldCache::buildKey($this->customer, 'balance');
             Cache::store('array')->forget($cacheKey);
             TestCustomer::find($this->customer->id);
             $this->assertNotNull(Cache::store('array')->get($cacheKey));

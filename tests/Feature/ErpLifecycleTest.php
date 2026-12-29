@@ -138,7 +138,7 @@ class ErpLifecycleTest extends TestCase
         // Access triggers cache write
         $customer->balance;
 
-        $cacheKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+        $cacheKey = FlowFieldCache::buildKey($customer, 'balance');
         // Value is stored (TTL enforcement is driver-level; we verify presence)
         $this->assertNotNull(Cache::store('array')->get($cacheKey));
     }
@@ -255,7 +255,7 @@ class ErpLifecycleTest extends TestCase
         $this->assertEquals('Low Balance', $customers->last()->name);
 
         // After withFlowFields, values are cached
-        $cacheKeyHigh = "flowfield:testing:test_customers:{$c2->id}:balance";
+        $cacheKeyHigh = FlowFieldCache::buildKey($c2, 'balance');
         $this->assertNotNull(Cache::store('array')->get($cacheKeyHigh));
     }
 
@@ -272,10 +272,14 @@ class ErpLifecycleTest extends TestCase
 
         $customer->balance; // prime cache
 
-        $expectedKey = "flowfield:testing:test_customers:{$customer->id}:balance";
+        $expectedKey = FlowFieldCache::buildKey($customer, 'balance');
+        $this->assertMatchesRegularExpression(
+            "/^flowfield:e[0-9a-f]{16}:testing:test_customers:{$customer->id}:e[0-9a-f]{16}:balance$/",
+            $expectedKey,
+        );
         $cachedValue = Cache::store('array')->get($expectedKey);
 
-        $this->assertNotNull($cachedValue, 'Cache key must follow pattern: flowfield:{table}:{id}:{field}');
+        $this->assertNotNull($cachedValue, 'Cache key must follow epoch-based pattern');
         $this->assertEquals(42, (float) $cachedValue);
     }
 
@@ -302,7 +306,7 @@ class ErpLifecycleTest extends TestCase
         // Flushing customer cache doesn't affect item cache
         $customer->flushFlowFields();
 
-        $itemCacheKey = "flowfield:testing:test_items:{$item->id}:inventory_quantity";
+        $itemCacheKey = FlowFieldCache::buildKey($item, 'inventory_quantity');
         $this->assertNotNull(Cache::store('array')->get($itemCacheKey),
             'Flushing customer FlowFields must not affect item FlowField cache'
         );
@@ -316,6 +320,10 @@ class ErpLifecycleTest extends TestCase
     {
         $key = FlowFieldCache::buildKeyFromParts(TestCustomer::class, 42, 'balance');
 
-        $this->assertEquals('flowfield:testing:test_customers:42:balance', $key);
+        $this->assertMatchesRegularExpression(
+            '/^flowfield:e[0-9a-f]{16}:testing:test_customers:42:e[0-9a-f]{16}:balance$/',
+            $key,
+        );
+        $this->assertSame($key, FlowFieldCache::buildKeyFromParts(TestCustomer::class, 42, 'balance'));
     }
 }

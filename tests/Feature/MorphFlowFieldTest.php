@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestComment;
 use Schtzie\FlowField\Tests\Fixtures\TestPost;
 use Schtzie\FlowField\Tests\Fixtures\TestVideo;
@@ -134,8 +135,7 @@ class MorphFlowFieldTest extends TestCase
     {
         // Prime the post's cache
         $this->post->calcFlowFields('comment_count');
-        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
 
         // Create a comment via normal events — triggers morphFlowFieldTargets
         TestComment::create([
@@ -145,7 +145,7 @@ class MorphFlowFieldTest extends TestCase
             'length' => 5,
         ]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey),
+        $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'),
             'Post comment_count cache must be invalidated after a comment is created'
         );
 
@@ -163,12 +163,11 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->assertEquals(10, (float) $this->post->total_comment_length);
-        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:total_comment_length";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'total_comment_length'));
 
         $comment->update(['length' => 50]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->post, 'total_comment_length'));
         $fresh = TestPost::find($this->post->id);
         $this->assertEquals(50, (float) $fresh->total_comment_length);
     }
@@ -182,12 +181,11 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->assertEquals(1, $this->post->comment_count);
-        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
 
         $comment->delete();
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'));
         $fresh = TestPost::find($this->post->id);
         $this->assertEquals(0, $fresh->comment_count);
     }
@@ -201,13 +199,12 @@ class MorphFlowFieldTest extends TestCase
         ]));
 
         $this->post->calcFlowFields('total_comment_length');
-        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:total_comment_length";
-        $valueBefore = Cache::store('array')->get($cacheKey);
+        $valueBefore = FlowFieldCache::get($this->post, 'total_comment_length');
 
         // Updating 'body' is not relevant to total_comment_length (which uses 'length' column)
         $comment->update(['body' => 'Updated body only']);
 
-        $this->assertEquals($valueBefore, Cache::store('array')->get($cacheKey),
+        $this->assertEquals($valueBefore, FlowFieldCache::get($this->post, 'total_comment_length'),
             'Irrelevant column update must not bust the cache'
         );
     }
@@ -230,11 +227,8 @@ class MorphFlowFieldTest extends TestCase
         $this->post->calcFlowFields('comment_count');
         $post2->calcFlowFields('comment_count');
 
-        $key1 = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-        $key2 = "flowfield:testing:test_posts:{$post2->id}:comment_count";
-
-        $this->assertNotNull(Cache::store('array')->get($key1));
-        $this->assertNotNull(Cache::store('array')->get($key2));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
+        $this->assertNotNull(FlowFieldCache::get($post2, 'comment_count'));
 
         // Move comment to the second post
         $comment->update([
@@ -242,8 +236,8 @@ class MorphFlowFieldTest extends TestCase
             'commentable_id' => $post2->id,
         ]);
 
-        $this->assertNull(Cache::store('array')->get($key1), 'Original post cache must be cleared');
-        $this->assertNull(Cache::store('array')->get($key2), 'New post cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'), 'Original post cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($post2, 'comment_count'), 'New post cache must be cleared');
 
         $fresh1 = TestPost::find($this->post->id);
         $fresh2 = TestPost::find($post2->id);
@@ -264,11 +258,8 @@ class MorphFlowFieldTest extends TestCase
         $this->post->calcFlowFields('comment_count');
         $this->video->calcFlowFields('comment_count');
 
-        $postKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-        $videoKey = "flowfield:testing:test_videos:{$this->video->id}:comment_count";
-
-        $this->assertNotNull(Cache::store('array')->get($postKey));
-        $this->assertNotNull(Cache::store('array')->get($videoKey));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
+        $this->assertNotNull(FlowFieldCache::get($this->video, 'comment_count'));
 
         // Move comment from Post to Video (different morph type)
         $comment->update([
@@ -276,8 +267,8 @@ class MorphFlowFieldTest extends TestCase
             'commentable_id' => $this->video->id,
         ]);
 
-        $this->assertNull(Cache::store('array')->get($postKey), 'Post cache must be cleared');
-        $this->assertNull(Cache::store('array')->get($videoKey), 'Video cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'), 'Post cache must be cleared');
+        $this->assertNull(FlowFieldCache::get($this->video, 'comment_count'), 'Video cache must be cleared');
 
         $freshPost = TestPost::find($this->post->id);
         $freshVideo = TestVideo::find($this->video->id);
@@ -353,8 +344,7 @@ class MorphFlowFieldTest extends TestCase
     public function test_morph_only_model_without_flow_field_targets_invalidates_parent(): void
     {
         $this->post->calcFlowFields('comment_count');
-        $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
 
         $morphOnlyComment = new class extends Model
         {
@@ -374,7 +364,7 @@ class MorphFlowFieldTest extends TestCase
             'length' => 10,
         ]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'));
     }
 
     public function test_custom_morph_map_alias_resolves_and_invalidates_parent(): void
@@ -384,8 +374,7 @@ class MorphFlowFieldTest extends TestCase
 
         try {
             $this->post->calcFlowFields('comment_count');
-            $cacheKey = "flowfield:testing:test_posts:{$this->post->id}:comment_count";
-            $this->assertNotNull(Cache::store('array')->get($cacheKey));
+            $this->assertNotNull(FlowFieldCache::get($this->post, 'comment_count'));
 
             TestComment::create([
                 'commentable_type' => 'custom_post',
@@ -394,7 +383,7 @@ class MorphFlowFieldTest extends TestCase
                 'length' => 6,
             ]);
 
-            $this->assertNull(Cache::store('array')->get($cacheKey));
+            $this->assertNull(FlowFieldCache::get($this->post, 'comment_count'));
         } finally {
             Relation::morphMap($originalMap, merge: false);
         }

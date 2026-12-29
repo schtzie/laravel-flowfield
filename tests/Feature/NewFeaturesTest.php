@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Tests\Feature;
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Tests\Fixtures\TestCustomer;
 use Schtzie\FlowField\Tests\Fixtures\TestEntry;
 use Schtzie\FlowField\Tests\Fixtures\TestItem;
@@ -88,12 +89,11 @@ class NewFeaturesTest extends TestCase
         ]));
 
         $this->customer->latest_entry_type; // prime cache
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:latest_entry_type";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'latest_entry_type'));
 
         $entry->update(['type' => 'credit']); // triggers cache invalidation
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'latest_entry_type'));
         $fresh = TestCustomer::find($this->customer->id);
         $this->assertEquals('credit', $fresh->latest_entry_type);
     }
@@ -145,14 +145,13 @@ class NewFeaturesTest extends TestCase
         ]));
 
         $this->assertEquals(100, (float) $this->customer->positive_sum);
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:positive_sum";
-        $this->assertNotNull(Cache::store('array')->get($cacheKey));
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'positive_sum'));
 
         TestEntry::create([
             'customer_id' => $this->customer->id, 'amount' => 50, 'type' => 'invoice',
         ]);
 
-        $this->assertNull(Cache::store('array')->get($cacheKey));
+        $this->assertNull(FlowFieldCache::get($this->customer, 'positive_sum'));
         $fresh = TestCustomer::find($this->customer->id);
         $this->assertEquals(150, (float) $fresh->positive_sum);
     }
@@ -226,8 +225,7 @@ class NewFeaturesTest extends TestCase
         $this->assertEquals(100, (float) $value);
 
         // Must NOT be in the cache
-        $cacheKey = "flowfield:testing:test_customers:{$this->customer->id}:live_balance";
-        $this->assertNull(Cache::store('array')->get($cacheKey),
+        $this->assertNull(FlowFieldCache::get($this->customer, 'live_balance'),
             'No-cache FlowField (ttl: 0) must never write to the cache store'
         );
     }
@@ -260,11 +258,8 @@ class NewFeaturesTest extends TestCase
         $this->customer->balance; // primes cache
         $this->customer->live_balance; // always fresh
 
-        $balanceCacheKey = "flowfield:testing:test_customers:{$this->customer->id}:balance";
-        $liveCacheKey = "flowfield:testing:test_customers:{$this->customer->id}:live_balance";
-
-        $this->assertNotNull(Cache::store('array')->get($balanceCacheKey), 'Normal field must be cached');
-        $this->assertNull(Cache::store('array')->get($liveCacheKey), 'No-cache field must not be cached');
+        $this->assertNotNull(FlowFieldCache::get($this->customer, 'balance'), 'Normal field must be cached');
+        $this->assertNull(FlowFieldCache::get($this->customer, 'live_balance'), 'No-cache field must not be cached');
     }
 
     // =========================================================================

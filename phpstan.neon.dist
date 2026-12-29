@@ -11,8 +11,6 @@ parameters:
               - src/Concerns/*
         # Without Larastan (which locks illuminate/* majors), PHPStan sees Illuminate interfaces
         # instead of concrete runtime implementations and HasFlowFields model trait methods.
-        - message: '#^Call to an undefined method Illuminate\\Contracts\\Cache\\Repository::tags\(\)\.$#'
-          path: src/Support/FlowFieldCache.php
         - message: '#^Call to an undefined method Illuminate\\Database\\Eloquent\\Model::getFlowFieldDefinitions\(\)\.$#'
           paths:
               - src/Support/FlowFieldCache.php
