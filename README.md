@@ -110,7 +110,7 @@ sequenceDiagram
             L1-->>Caller: Cached value (0 SQL, 0 L2 calls)
         else L1 miss
             Cache->>L2: get(key, CACHE_MISS)
-            alt L2 hit (0 / false; raw null misses in L2)
+            alt L2 hit (0 / false, raw null misses in L2)
                 L2-->>Cache: Cached value
                 Cache->>L1: Populate L1 (FIFO, l1_max_entries)
                 Cache-->>Caller: Cached value
