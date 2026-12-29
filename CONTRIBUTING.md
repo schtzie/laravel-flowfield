@@ -72,6 +72,22 @@ composer test:integration
 
 Use a dedicated database and Redis DB index: `tearDown()` drops tables in `FLOWFIELD_IT_DB_DATABASE` and runs `flushdb()` on `FLOWFIELD_IT_REDIS_DB` (default `15`). See [tests/Integration/ExternalServicesTest.php](tests/Integration/ExternalServicesTest.php) for all `FLOWFIELD_IT_*` variables and defaults, and [.github/workflows/tests.yml](.github/workflows/tests.yml) for CI examples.
 
+Standalone cache-driver integration suites live in `tests/Integration/DynamoDbCacheTest.php` and `tests/Integration/MongoDbCacheTest.php` (using SQLite `:memory:` and skipping cleanly when flags, SDKs, or extensions are missing):
+
+```bash
+# DynamoDB Local (optional aws/aws-sdk-php; alphanumeric dummy keys for v2+/v3+)
+FLOWFIELD_IT_DYNAMODB=1 \
+FLOWFIELD_IT_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 \
+FLOWFIELD_IT_DYNAMODB_KEY=FLOWFIELDLOCAL \
+FLOWFIELD_IT_DYNAMODB_SECRET=FLOWFIELDSECRET \
+vendor/bin/phpunit tests/Integration/DynamoDbCacheTest.php
+
+# MongoDB (optional ext-mongodb and mongodb/laravel-mongodb)
+FLOWFIELD_IT_MONGODB=1 \
+FLOWFIELD_IT_MONGODB_URI=mongodb://127.0.0.1:27017 \
+vendor/bin/phpunit tests/Integration/MongoDbCacheTest.php
+```
+
 ### Testing Your Changes
 
 To test changes in a real Laravel application, add a path repository to your test app's `composer.json`:

@@ -559,8 +559,8 @@ class FlowFieldCache
     }
 
     /**
-     * Check L1 and the backing store for multiple epoch-qualified keys using a single
-     * PSR-16 getMultiple() call, never storing CACHE_MISS in L1/L2.
+     * Check L1 and the backing store for multiple epoch-qualified keys using chunked
+     * PSR-16 getMultiple() calls, never storing CACHE_MISS in L1/L2.
      *
      * @param  array<string, Model>  $keyModels
      * @param  bool  $readFailed
@@ -595,14 +595,10 @@ class FlowFieldCache
         }
 
         try {
-            $fetched = static::store()->getMultiple($remaining, self::CACHE_MISS);
+            $fetched = static::getMultipleChunked($remaining, self::CACHE_MISS);
             $seen = [];
 
             foreach ($fetched as $fetchedKey => $value) {
-                if (! is_string($fetchedKey)) {
-                    continue;
-                }
-
                 $seen[$fetchedKey] = true;
                 $results[$fetchedKey] = $value;
 
@@ -629,10 +625,38 @@ class FlowFieldCache
     }
 
     /**
+     * Fetch keys from the backing store via PSR-16 getMultiple() in chunks bounded by
+     * flowfield.cache.batch_size (respecting DynamoDB's 100-item BatchGetItem limit).
+     *
+     * @param  array<int, string>  $keys
+     * @param  mixed  $default
+     * @return array<string, mixed>
+     */
+    protected static function getMultipleChunked(array $keys, mixed $default): array
+    {
+        if ($keys === []) {
+            return [];
+        }
+
+        $store = static::store();
+        $results = [];
+
+        foreach (array_chunk($keys, static::cacheBatchSize()) as $chunk) {
+            foreach ($store->getMultiple($chunk, $default) as $fetchedKey => $value) {
+                if (is_string($fetchedKey)) {
+                    $results[$fetchedKey] = $value;
+                }
+            }
+        }
+
+        return $results;
+    }
+
+    /**
      * Compute and cache FlowFields for a collection of same-class models in batched GROUP BY queries.
      *
-     * When $onlyMissing is true, root and entity epochs are fetched in one getMultiple() call and
-     * item keys in a second getMultiple() call so already-warm fields (including 0 and false, and
+     * When $onlyMissing is true, root and entity epochs are fetched in chunked getMultiple() calls and
+     * item keys in chunked getMultiple() calls so already-warm fields (including 0 and false, and
      * null in L1) skip SQL recalculation and cache writes.
      *
      * @param  iterable<int, Model>  $models
@@ -739,6 +763,8 @@ class FlowFieldCache
                             unset(static::$l1Cache[$key]);
                         }
                         static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
+
+                        return;
                     }
                 }
             }
@@ -861,7 +887,9 @@ class FlowFieldCache
                     $key = null;
 
                     try {
-                        $batchRootEpoch ??= static::persistNewEpoch($rootEpochKey, true);
+                        // Re-check root epoch via single-key get before rotating to guard against
+                        // DynamoDB UnprocessedKeys drops silently invalidating the whole cluster.
+                        $batchRootEpoch ??= static::ensureEpoch($rootEpochKey, true);
                         $entityEpoch = $batchEntityEpochs[$entityEpochKey] ?? null;
 
                         if ($entityEpoch === null) {
@@ -886,6 +914,8 @@ class FlowFieldCache
                             unset(static::$l1Cache[$key]);
                         }
                         static::handleCacheFailure('put', $e, $key ?? $fallbackKey);
+
+                        return;
                     }
                 }
             }
@@ -1109,7 +1139,7 @@ class FlowFieldCache
     }
 
     /**
-     * Read the root epoch and multiple entity epochs in a single batched getMultiple() call.
+     * Read the root epoch and multiple entity epochs using chunked getMultiple() calls.
      *
      * Honors L1 epoch caches when flowfield.l1_cache is enabled. Never writes missing epochs.
      *
@@ -1145,13 +1175,9 @@ class FlowFieldCache
             return ['root' => $rootEpoch, 'entities' => $entities];
         }
 
-        $fetched = static::store()->getMultiple($missing, self::CACHE_MISS);
+        $fetched = static::getMultipleChunked($missing, self::CACHE_MISS);
 
         foreach ($fetched as $fetchedKey => $value) {
-            if (! is_string($fetchedKey)) {
-                continue;
-            }
-
             $token = static::normalizeEpochToken($value);
 
             if ($token === null) {
@@ -1361,6 +1387,18 @@ class FlowFieldCache
         ]);
 
         return $fallback;
+    }
+
+    /**
+     * Return the max key count per PSR-16 getMultiple() chunk, clamped to at least 1.
+     *
+     * @return int<1, max>
+     */
+    protected static function cacheBatchSize(): int
+    {
+        $rawSize = config('flowfield.cache.batch_size', 100);
+
+        return max(1, is_numeric($rawSize) ? (int) $rawSize : 100);
     }
 
     /**

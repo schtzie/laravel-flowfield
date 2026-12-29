@@ -127,6 +127,14 @@ class BenchDriver
             'database' => (int) ($opts['redis-db'] ?? getenv('BENCH_REDIS_DB') ?: 15),
             'password' => $redisPassword !== null && $redisPassword !== '' ? (string) $redisPassword : null,
         ];
+        $concurrencyRaw = $opts['concurrency'] ?? getenv('BENCH_CONCURRENCY');
+        if ($concurrencyRaw === false || $concurrencyRaw === null || $concurrencyRaw === '') {
+            $concurrency = 1;
+        } elseif (! is_numeric($concurrencyRaw) || (string) (int) $concurrencyRaw !== trim((string) $concurrencyRaw) || (int) $concurrencyRaw < 1) {
+            throw new InvalidArgumentException("Invalid --concurrency '{$concurrencyRaw}'. Expected an integer >= 1.");
+        } else {
+            $concurrency = (int) $concurrencyRaw;
+        }
 
         $base = match ($driver) {
             'sqlite' => [
@@ -180,6 +188,23 @@ class BenchDriver
         };
 
         $base['redis'] = $redis;
+        $base['concurrency'] = $concurrency;
+        $dynamodbEndpoint = (string) ($opts['dynamodb-endpoint'] ?? getenv('BENCH_DYNAMODB_ENDPOINT') ?: '');
+        $base['dynamodb'] = [
+            'enabled' => ! array_key_exists('no-dynamodb', $opts) && $dynamodbEndpoint !== '',
+            'endpoint' => $dynamodbEndpoint,
+            'table' => (string) ($opts['dynamodb-table'] ?? getenv('BENCH_DYNAMODB_TABLE') ?: 'flowfield_bench_cache'),
+            'region' => (string) ($opts['dynamodb-region'] ?? getenv('BENCH_DYNAMODB_REGION') ?: 'us-east-1'),
+            'key' => (string) ($opts['dynamodb-key'] ?? getenv('BENCH_DYNAMODB_KEY') ?: 'FLOWFIELDLOCAL'),
+            'secret' => (string) ($opts['dynamodb-secret'] ?? getenv('BENCH_DYNAMODB_SECRET') ?: 'FLOWFIELDSECRET'),
+        ];
+        $mongodbDsn = (string) ($opts['mongodb-dsn'] ?? getenv('BENCH_MONGODB_DSN') ?: '');
+        $base['mongodb'] = [
+            'enabled' => ! array_key_exists('no-mongodb', $opts) && $mongodbDsn !== '',
+            'dsn' => $mongodbDsn,
+            'database' => (string) ($opts['mongodb-database'] ?? getenv('BENCH_MONGODB_DATABASE') ?: 'flowfield_bench_cache'),
+            'collection' => (string) ($opts['mongodb-collection'] ?? getenv('BENCH_MONGODB_COLLECTION') ?: 'cache'),
+        ];
 
         return $base;
     }
@@ -716,6 +741,65 @@ class BenchDriver
         } catch (\Throwable) {
             return null;
         }
+    }
+
+    /**
+     * Check whether aws/aws-sdk-php is installed and the configured DynamoDB endpoint accepts connections.
+     *
+     * @param  array<string, mixed>  $cfg
+     */
+    public static function probeDynamoDb(array $cfg): bool
+    {
+        if (! ($cfg['enabled'] ?? false) || ! class_exists('Aws\\DynamoDb\\DynamoDbClient')) {
+            return false;
+        }
+
+        $parts = parse_url((string) $cfg['endpoint']);
+        $host = $parts['host'] ?? '';
+        $port = $parts['port'] ?? 8000;
+
+        if ($host === '') {
+            return false;
+        }
+
+        $fp = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 1.0);
+        if (! is_resource($fp)) {
+            return false;
+        }
+        fclose($fp);
+
+        return true;
+    }
+
+    /**
+     * Check whether ext-mongodb and mongodb/laravel-mongodb are available and MongoDB responds to ping.
+     *
+     * @param  array<string, mixed>  $cfg
+     */
+    public static function probeMongoDb(array $cfg): bool
+    {
+        if (! ($cfg['enabled'] ?? false)
+            || ! extension_loaded('mongodb')
+            || ! class_exists('MongoDB\\Laravel\\Cache\\MongoStore')
+        ) {
+            return false;
+        }
+
+        $parts = parse_url((string) $cfg['dsn']);
+        $host = $parts['host'] ?? '';
+        $port = $parts['port'] ?? 27017;
+
+        if ($host === '') {
+            return false;
+        }
+
+        $fp = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 1.0);
+        if (! is_resource($fp)) {
+            return false;
+        }
+        fclose($fp);
+
+        return true;
     }
 
     /**

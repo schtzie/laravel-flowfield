@@ -26,6 +26,14 @@ class CacheStats
 
     public int $tagFlush = 0;
 
+    public int $manyCalls = 0;
+
+    public int $manyKeys = 0;
+
+    public int $manyHits = 0;
+
+    public int $manyMisses = 0;
+
     public function reset(): void
     {
         $this->get = 0;
@@ -36,6 +44,10 @@ class CacheStats
         $this->forget = 0;
         $this->flush = 0;
         $this->tagFlush = 0;
+        $this->manyCalls = 0;
+        $this->manyKeys = 0;
+        $this->manyHits = 0;
+        $this->manyMisses = 0;
     }
 
     /**
@@ -52,6 +64,10 @@ class CacheStats
             'forget' => $this->forget,
             'flush' => $this->flush,
             'tag_flush' => $this->tagFlush,
+            'many_calls' => $this->manyCalls,
+            'many_keys' => $this->manyKeys,
+            'many_hits' => $this->manyHits,
+            'many_misses' => $this->manyMisses,
         ];
     }
 }
@@ -79,7 +95,19 @@ class InstrumentedTaggedStore extends TaggableStore
 
     public function many(array $keys): array
     {
-        return $this->inner->many($keys);
+        $this->stats->manyCalls++;
+        $this->stats->manyKeys += count($keys);
+        $values = $this->inner->many($keys);
+
+        foreach ($keys as $key) {
+            if (array_key_exists($key, $values) && $values[$key] !== null) {
+                $this->stats->manyHits++;
+            } else {
+                $this->stats->manyMisses++;
+            }
+        }
+
+        return $values;
     }
 
     public function put($key, $value, $seconds): bool
@@ -220,7 +248,19 @@ class InstrumentedStore implements Store
 
     public function many(array $keys): array
     {
-        return $this->inner->many($keys);
+        $this->stats->manyCalls++;
+        $this->stats->manyKeys += count($keys);
+        $values = $this->inner->many($keys);
+
+        foreach ($keys as $key) {
+            if (array_key_exists($key, $values) && $values[$key] !== null) {
+                $this->stats->manyHits++;
+            } else {
+                $this->stats->manyMisses++;
+            }
+        }
+
+        return $values;
     }
 
     public function put($key, $value, $seconds): bool

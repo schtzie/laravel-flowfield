@@ -11,9 +11,10 @@ All settings live in `config/flowfield.php`.
 ```php
 return [
     'cache' => [
-        'store'  => env('FLOWFIELD_CACHE_STORE'),
-        'prefix' => 'flowfield',
-        'ttl'    => null,
+        'store'      => env('FLOWFIELD_CACHE_STORE'),
+        'prefix'     => 'flowfield',
+        'ttl'        => null,
+        'batch_size' => env('FLOWFIELD_CACHE_BATCH_SIZE', 100),
     ],
 
     'auto_warm' => false,
@@ -30,6 +31,7 @@ return [
 - **`cache.store`**: Cache store name (`null` uses Laravel's default store).
 - **`cache.prefix`**: Prefix prepended to all FlowField cache and epoch keys.
 - **`cache.ttl`**: Default TTL in seconds (`null` stores forever until invalidated; `0` disables caching globally for fields that inherit `null`; negative or non-integer values throw `InvalidArgumentException`). Individual fields can override via `#[FlowField(ttl: ...)]`, so an explicit positive `ttl` still caches even when global `cache.ttl` is `0`. Even when `cache.ttl` is `0`, event-driven `invalidateAll()` still rotates the entity epoch so stale keys or positive field overrides are removed (under `fail_open: false`, a store outage on write still throws). Positive TTLs expire entries in the L2 store only; the in-request L1 array cache has no timer-based expiry and clears on invalidation, FIFO eviction, `flushL1()`, or Octane's `ResetFlowFieldState`. Note: invalidated/flushed old-epoch keys remain in the store until their TTL expires or eviction; use a finite `cache.ttl` when memory growth under frequent invalidations matters.
+- **`cache.batch_size`**: Controls how many cache items FlowField asks for in a single trip when checking many records at once (`FLOWFIELD_CACHE_BATCH_SIZE`, default `100`). Empty or non-numeric values fall back to `100`, while `0` or negative numbers are clamped to `1` (one item per trip). See [Cache Batch Size Guide](#cache-batch-size-guide) for a plain-language explanation and per-driver recommendations.
 - **`auto_warm`**: When `true`, re-warms invalidated FlowFields on the parent model after transaction commit. On non-pointer updates outside `FlowFieldBatch::defer()`, only affected fields are re-warmed; on `created`, `deleted`, `restored`, pointer reassignment, multi-hop propagation, or batched flushes, all cacheable fields (`ttl !== 0`) are re-warmed.
 - **`tag_based`**: Deprecated / legacy no-op kept for backwards compatibility with existing published configs. FlowField now uses O(1) epoch-based cache keys on every store without calling `Cache::tags()` or Redis `ZSCAN`.
 - **`fail_open`**: When `true`, cache driver exceptions during `get`, `put`, `remember`, `invalidate`, `invalidateAll`, or `flush` are logged via `Log::warning()` and reads fall back to live SQL queries. Pair this with a finite `cache.ttl` so any missed invalidation during an outage expires automatically once the store recovers.
@@ -66,9 +68,42 @@ Discovery behavior:
 - Files are never loaded with `require` or `include`. Discovery derives class names from relative paths and checks them with `class_exists()`, relying on Composer autoloading, then filters to concrete `Model` subclasses that use `HasFlowFields`.
 - If you run `php artisan config:cache` in production with `app_path()` or `base_path()` inside `model_paths`, PHP evaluates those helpers when the cache is built and stores absolute paths. Keep them aligned with the deployment path, or rebuild `config:cache` during deploy.
 
+### Cache Batch Size Guide
+
+Think of `cache.batch_size` like carrying items out of a warehouse in boxes. Walking back and forth one item at a time takes forever, while trying to carry everything in one giant pile risks dropping it or blocking the doorway. Boxes of `100` items are a safe, steady middle ground.
+
+When FlowField checks many cached values at once (for example, when warming a list of hundreds of records with `withFlowFieldsIfMissing()` or `flowfield:warm --missing`), `cache.batch_size` sets how many keys it asks the cache for in a single trip (via PSR-16 `getMultiple()`).
+
+What to keep in mind:
+
+- **Single-record reads are not affected in normal use**: When you read a single record (`get()` or `remember()`), FlowField only checks at most **2 small tracker keys** (the root epoch key and that record's epoch key, or fewer if they are already cached in memory for the current request). Single-field invalidation (`invalidate()`) checks the same 2 tracker keys. Setting `batch_size` to `1` would split even those 2 tracker keys into 2 separate trips, so avoid setting it to `1`.
+- **Too low (`1` to `5`)**: FlowField makes many tiny trips back and forth to the cache, which slows down batch lookups and warming.
+- **Too high**: Some cache services reject oversized requests, keep the cache server busy longer for other users, or force more items to be reloaded together if a request hits an error.
+- **Default (`100`)**: A safe, balanced choice that works out of the box on every supported cache store. Most apps never need to change it.
+- **Invalid values**: FlowField checks the configured value in `FlowFieldCache::cacheBatchSize()` before splitting a batch:
+  - **Empty, unset, or non-numeric** (for example, leaving `FLOWFIELD_CACHE_BATCH_SIZE=` blank in `.env` or typing `'invalid'`): falls back to the default `100`.
+  - **`0` or negative** (for example, `0` or `-5`): clamped to `1`, **not** reset to `100`. Accidentally setting `0` turns every batch lookup into slow one-item-at-a-time trips, so leave the setting unset instead of setting it to `0`.
+
+If you want to change it, set `FLOWFIELD_CACHE_BATCH_SIZE` in `.env` (optional since `100` is already the default):
+
+```dotenv
+FLOWFIELD_CACHE_BATCH_SIZE=100
+```
+
+#### Recommended Values by Cache Driver
+
+| Cache Driver | Recommended `batch_size` | Plain-Language Reason |
+|---|---|---|
+| **DynamoDB** | `100` (never higher); `25` to `50` under throttling | DynamoDB allows at most `100` items per batch request (`BatchGetItem`), and Laravel's DynamoDB driver sends each batch straight through without splitting it. Lower to `25` to `50` if you see throttling or store large values. |
+| **Redis (standalone / Sentinel)** | `100` (default); `500` to `1000` only if measured | Standalone and Sentinel Redis fetch each batch in one `mget` command. Keeping batches at `100` keeps each request quick so Redis stays responsive for other users. Only raise it to `500` to `1000` if you warm thousands of records over a slower network and measure an improvement. |
+| **Redis Cluster (`PredisClusterConnection`)** | `100` (default) | Laravel's `PredisClusterConnection` already fetches keys one by one across cluster nodes instead of using `mget`, so raising `batch_size` does not reduce network trips. |
+| **Memcached** | `100` (default); `500` to `1000` on reliable networks | If a batch request returns an error, Laravel's Memcached driver treats the entire batch as missing. Keeping `batch_size` at `100` limits how many items have to be reloaded at once. You can raise it to `500` to `1000` on reliable networks if large warms feel slow. |
+| **MongoDB** | `100` (default) | A safe balance for group lookups. |
+| **File / Array / Database** | `100` (default) | Safe and balanced out of the box (the database driver runs one `whereIn` query per batch; the file and array drivers already read keys one by one inside each batch). |
+
 ### Recommended Performance Configuration
 
-The defaults in `config/flowfield.php` favor safety across unknown stacks. For production workloads, tune these settings for your cache store, database engine, and runtime. Metrics below cite both the `8`-core / `5.9 GB` local container (`benchmarks/results-{sqlite,mariadb,pgsql}.json`) and the `2` vCPU / `1.94 GB` Linux VPS (`benchmarks/results-vps-{sqlite,mariadb,pgsql}.json`) on the `20,046,720`-row `medium` workload (see [Benchmarks](benchmarks.md) for full tables):
+The defaults in `config/flowfield.php` favor safety across unknown stacks. For production workloads, tune these settings for your cache store, database engine, and runtime. Metrics below cite both the `8`-core / `5.9 GB` local container (`benchmarks/results-{sqlite,mariadb,pgsql}.json`) and the `2` vCPU / `1.94 GB` Linux VPS (`benchmarks/results-vps-{sqlite,mariadb,pgsql}.json`) on the `20,046,720`-row `medium` workload (`v1.2.0`, `concurrency = 1`, sequential single-process CLI; see [Benchmarks](benchmarks.md) for full tables):
 
 | Setting | Recommended Value | Measured Evidence & Rationale |
 |---|---|---|
@@ -76,7 +111,7 @@ The defaults in `config/flowfield.php` favor safety across unknown stacks. For p
 | `l1_cache` | `true` (FPM, FrankenPHP, RoadRunner, Swoole non-coroutine) / `false` (Swoole coroutine) | Repeated in-request reads hit L1 in `3.78 ms` to `5.25 ms` vs `45.80 ms` to `70.06 ms` on Redis L2 locally (`11.4x` to `13.4x` faster), and in `2.58 ms` to `2.67 ms` vs `20.20 ms` to `25.64 ms` on the VPS (`7.7x` to `9.6x` faster). Turn `l1_cache` off in Swoole coroutine mode because concurrent coroutines share PHP process memory. |
 | `tag_based` | Deprecated no-op | Kept for config backwards compatibility. Epoch-based cache keys provide O(1) `invalidateAll()` and `FlowFieldCache::flush()` on all stores without cache tags or Redis `ZSCAN`. |
 | `order_by_strategy` | Per-field `orderByStrategy` override; `'subquery'` default; benchmark `'join'` on target hardware | On the `8`-core / `5.9 GB` container with PostgreSQL `18.6` (`20.05M` rows), `'join'` beat `'subquery'` by `2.15x` on `sum` (`1,555.08 ms` vs `3,348.19 ms`) and `1.61x` on `doesnt_exist` (`987.94 ms` vs `1,588.02 ms`), while `'subquery'` was faster on `distinct_sum`. On the `2` vCPU / `1.94 GB` Linux VPS, PostgreSQL `18.7` favored `'subquery'` on all three metrics, while MariaDB `13.0.2` favored `'join'` on `doesnt_exist` (`1.87x`) and `distinct_sum` (`1.16x`). SQLite favored `'subquery'` on both hosts. |
-| `auto_warm` | `false` default; `true` only for read-heavy hot parents | Re-warming on every commit adds SQL work to write paths. When you enable `auto_warm` or run bulk updates, wrap writes in `FlowFieldBatch::defer()` to deduplicate invalidations and batch parent reloads (in the `v1.2.0` tagged-cache benchmark below, flushes dropped from `500` to `3`). On the local container, mass writes dropped `-18.7%` to `-22.3%` (`1,983.88 ms` to `1,612.33 ms` SQLite, `846.03 ms` to `657.10 ms` MariaDB, `1,124.50 ms` to `874.86 ms` PostgreSQL). On the Linux VPS, they dropped `-25.8%` to `-30.6%` (`210.25 ms` to `149.02 ms` SQLite, `362.66 ms` to `251.65 ms` MariaDB, `342.69 ms` to `254.42 ms` PostgreSQL). |
+| `auto_warm` | `false` default; `true` only for read-heavy hot parents | Re-warming on every commit adds SQL work to write paths. When you enable `auto_warm` or run bulk updates, wrap writes in `FlowFieldBatch::defer()` to deduplicate invalidations and batch parent reloads (in the `v1.2.0` `concurrency = 1` tagged-cache benchmark below, flushes dropped from `500` to `3`). On the local container, mass writes dropped `-18.7%` to `-22.3%` (`1,983.88 ms` to `1,612.33 ms` SQLite, `846.03 ms` to `657.10 ms` MariaDB, `1,124.50 ms` to `874.86 ms` PostgreSQL). On the Linux VPS, they dropped `-25.8%` to `-30.6%` (`210.25 ms` to `149.02 ms` SQLite, `362.66 ms` to `251.65 ms` MariaDB, `342.69 ms` to `254.42 ms` PostgreSQL). |
 | `fail_open` | `false` default; `true` only with finite `cache.ttl` | Keeps reads serving live SQL during a cache outage. Pair with a finite `cache.ttl` so missed invalidations expire automatically once the store recovers. |
 | `max_invalidation_depth` | `0` if single-hop only; `5` default for multi-hop trees | Setting `0` skips loading grandparent models when you do not declare multi-hop FlowFields. |
 
@@ -169,6 +204,8 @@ Runtime guidance:
 
 - **Shared L2 cache required**: configure Redis or Memcached for `flowfield.cache.store`. Do not use `array` on Octane because each worker owns an isolated memory array.
 - **Dynamic multi-tenant connections or runtime config switches**: call `FlowFieldCache::resetMemoizedState()` in your tenant-switching middleware so `$modelMetaCache`, `$usesFlowFieldsCache`, `$usesInvalidatesFlowFieldsCache`, `$l1Cache`, `$l1RootEpochs`, `$l1EntityEpochs`, and pending Laravel 10 retrieved fallbacks are cleared (`HasFlowFields::$flowFieldRegistry` stays warm).
+- **DynamoDB cache driver (`aws/aws-sdk-php` optional)**: FlowField's epoch-based `flush()` avoids `DynamoDbStore::flush()` (which throws `RuntimeException`), and `cache.batch_size` defaults to `100` to respect `BatchGetItem` limits. Always configure a finite `cache.ttl` on DynamoDB (Laravel's `DynamoDbStore::forever()` double-offsets `Carbon::now()->addYears(5)->getTimestamp()` inside `toTimestamp()` / `availableAt()`, and DynamoDB TTL deletion runs asynchronously). Note `DynamoDbStore::many()` sets `'ConsistentRead' => false` and ignores `UnprocessedKeys`; `warmBatch(onlyMissing: true)` re-checks missing root epochs via single-key `get()`, while dropped per-entity epochs may recompute that single entity. Lower `FLOWFIELD_CACHE_BATCH_SIZE` under throttling (see [Cache Batch Size Guide](#cache-batch-size-guide)).
+- **MongoDB cache driver (`ext-mongodb` and `mongodb/laravel-mongodb` optional)**: create the TTL index once using `Cache::store('mongodb')->createTTLIndex()` (see the MongoDB Laravel docs) so expired FlowField and old-epoch documents clear automatically.
 - **Swoole coroutine mode**: concurrent coroutines inside one worker share PHP static arrays (`$l1Cache` and `FlowFieldBatch`). Set `FLOWFIELD_L1_CACHE=false` and avoid `FlowFieldBatch::defer()` across coroutine yields.
 - **FrankenPHP worker mode, RoadRunner, and Swoole non-coroutine (`SWOOLE_PROCESS`)**: safe with automatic `ResetFlowFieldState` registration and a shared L2 cache store.
 

@@ -59,6 +59,7 @@ class ConfigurationBehaviorTest extends TestCase
                 'store' => env('FLOWFIELD_CACHE_STORE'),
                 'prefix' => 'flowfield',
                 'ttl' => null,
+                'batch_size' => env('FLOWFIELD_CACHE_BATCH_SIZE', 100),
             ],
             'auto_warm' => false,
             'tag_based' => true,

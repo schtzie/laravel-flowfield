@@ -49,6 +49,7 @@ use Schtzie\FlowField\Support\FlowFieldDefinition;
 $opts = getopt('', [
     'driver::',
     'scale::',
+    'concurrency::',
     'host::',
     'port::',
     'database::',
@@ -62,6 +63,16 @@ $opts = getopt('', [
     'redis-db::',
     'redis-password::',
     'no-redis',
+    'dynamodb-endpoint::',
+    'dynamodb-table::',
+    'dynamodb-region::',
+    'dynamodb-key::',
+    'dynamodb-secret::',
+    'no-dynamodb',
+    'mongodb-dsn::',
+    'mongodb-database::',
+    'mongodb-collection::',
+    'no-mongodb',
     'keep-db',
     'help',
 ]);
@@ -76,6 +87,7 @@ Usage:
 Options:
   --driver=DRIVER        sqlite | mariadb | pgsql (default: sqlite)
   --scale=SCALE          Workload scale run against the cached 20m dataset: small | medium | 20m (default: medium)
+  --concurrency=N        Concurrent worker processes for Scenario 14 read benchmark (default: 1, or BENCH_CONCURRENCY)
   --seed-dir=PATH        Persistent 20m seed cache directory (default: benchmarks/datasets, gitignored)
   --seed-db=NAME         Persistent 20m DB name for MariaDB/PostgreSQL (default: flowfield_bench_seed_20m)
   --fresh-seed           Rebuild the cached 20m dataset from scratch
@@ -88,7 +100,17 @@ Options:
   --redis-port=PORT      Redis port (default: 6380 / 6379, or BENCH_REDIS_PORT)
   --redis-db=DB          Redis logical DB index (default: 15 or BENCH_REDIS_DB)
   --redis-password=PASS  Redis password (default: none or BENCH_REDIS_PASS)
-  --no-redis             Skip Redis cache driver scenarios
+  --no-redis             Explicitly skip Redis (Redis is required by default)
+  --dynamodb-endpoint=URL DynamoDB Local endpoint (or BENCH_DYNAMODB_ENDPOINT)
+  --dynamodb-table=NAME  DynamoDB cache table (default: flowfield_bench_cache)
+  --dynamodb-region=REG  DynamoDB region (default: us-east-1)
+  --dynamodb-key=KEY     DynamoDB dummy access key (default: FLOWFIELDLOCAL)
+  --dynamodb-secret=SEC  DynamoDB dummy secret key (default: FLOWFIELDSECRET)
+  --no-dynamodb          Skip DynamoDB cache driver scenarios
+  --mongodb-dsn=URI      MongoDB DSN (or BENCH_MONGODB_DSN)
+  --mongodb-database=DB  MongoDB database (default: flowfield_bench_cache)
+  --mongodb-collection=C MongoDB cache collection (default: cache)
+  --no-mongodb           Skip MongoDB cache driver scenarios
   --keep-db              Kept for compatibility; cached 20m seed databases are always preserved
   --help                 Show this help message
 
@@ -108,9 +130,27 @@ $scaleName = (string) $driverCfg['scale_name'];
 $seedProfile = (string) $driverCfg['seed_profile'];
 $sc = $driverCfg['scale'];
 $wl = $driverCfg['workload'];
+$concurrency = (int) $driverCfg['concurrency'];
+if ($concurrency > 1 && ! function_exists('pcntl_fork')) {
+    fwrite(STDERR, "[concurrency] ERROR: --concurrency={$concurrency} requires ext-pcntl (pcntl_fork).\n");
+    exit(1);
+}
 $redisCfg = $driverCfg['redis'];
 $redisVersion = BenchDriver::probeRedis($redisCfg);
 $hasRedis = $redisVersion !== null;
+if (($redisCfg['enabled'] ?? false) && ! $hasRedis) {
+    $extNote = extension_loaded('redis') ? '' : ' (ext-redis is not loaded)';
+    fwrite(
+        STDERR,
+        "[redis] ERROR: Redis is required for benchmarks but {$redisCfg['host']}:{$redisCfg['port']}/db{$redisCfg['database']} is unavailable{$extNote}.\n"
+        ."Start Redis (or pass --redis-host/--redis-port/--redis-db), or pass --no-redis to skip Redis explicitly.\n"
+    );
+    exit(1);
+}
+$dynamoCfg = $driverCfg['dynamodb'];
+$hasDynamoDb = BenchDriver::probeDynamoDb($dynamoCfg);
+$mongoCfg = $driverCfg['mongodb'];
+$hasMongoDb = BenchDriver::probeMongoDb($mongoCfg);
 
 $seedDir = (string) $driverCfg['seed_dir'];
 $seedSqlitePath = BenchDriver::seedSqlitePath($driverCfg);
@@ -214,6 +254,8 @@ $assert = static function (string $name, bool $ok, string $detail = '') use (&$a
 $arrayStats = new CacheStats;
 $fileStats = new CacheStats;
 $redisStats = new CacheStats;
+$dynamodbStats = new CacheStats;
+$mongodbStats = new CacheStats;
 $results = [
     'environment' => Metrics::environment(),
     'dataset' => [],
@@ -223,16 +265,30 @@ $results = [
     'assertions' => [],
 ];
 
-$resetAll = static function () use ($arrayStats, $fileStats, $redisStats, $fileCacheDir, $hasRedis): void {
+$resetAll = static function () use ($arrayStats, $fileStats, $redisStats, $dynamodbStats, $mongodbStats, $fileCacheDir, $hasRedis, $hasDynamoDb, $hasMongoDb): void {
     FlowFieldCache::resetMemoizedState();
     FlowFieldBatch::reset();
     $arrayStats->reset();
     $fileStats->reset();
     $redisStats->reset();
+    $dynamodbStats->reset();
+    $mongodbStats->reset();
     Cache::store('bench_array')->flush();
     Cache::store('bench_file')->flush();
     if ($hasRedis) {
         Cache::store('bench_redis')->flush();
+    }
+    if ($hasDynamoDb && config('flowfield.cache.store') === 'bench_dynamodb') {
+        // Never call DynamoDbStore::flush(); rotate the root epoch only when DynamoDB is active.
+        FlowFieldCache::flush();
+        $dynamodbStats->reset();
+    }
+    if ($hasMongoDb && config('flowfield.cache.store') === 'bench_mongodb') {
+        try {
+            Cache::store('bench_mongodb')->flush();
+        } catch (Throwable) {
+        }
+        $mongodbStats->reset();
     }
     $arrayStats->reset();
     $fileStats->reset();
@@ -264,8 +320,19 @@ try {
         $results['environment']['redis_db'] = $redisCfg['database'];
         echo "[redis] connected to {$redisCfg['host']}:{$redisCfg['port']}/db{$redisCfg['database']} (Redis {$redisVersion})\n";
     } else {
-        echo "[redis] skipped (unavailable or --no-redis)\n";
+        echo "[redis] skipped (--no-redis)\n";
     }
+
+    $results['environment']['dynamodb_enabled'] = $hasDynamoDb;
+    $results['environment']['mongodb_enabled'] = $hasMongoDb;
+    $results['environment']['concurrency'] = $concurrency;
+    echo "[concurrency] workers={$concurrency}".($concurrency > 1 ? " (pcntl_fork enabled for s14_concurrent_reads)\n" : " (sequential)\n");
+    echo $hasDynamoDb
+        ? "[dynamodb] connected to {$dynamoCfg['endpoint']} (table={$dynamoCfg['table']})\n"
+        : "[dynamodb] skipped (unavailable, SDK missing, or --no-dynamodb)\n";
+    echo $hasMongoDb
+        ? "[mongodb] connected to {$mongoCfg['dsn']} (db={$mongoCfg['database']})\n"
+        : "[mongodb] skipped (unavailable, ext-mongodb/package missing, or --no-mongodb)\n";
 
     Cache::extend('bench_array_drv', function () use ($arrayStats): Repository {
         return Cache::repository(new InstrumentedTaggedStore(new ArrayStore, $arrayStats));
@@ -293,6 +360,44 @@ try {
             return Cache::repository(new InstrumentedTaggedStore($rawStore, $redisStats));
         });
         config()->set('cache.stores.bench_redis', ['driver' => 'bench_redis_drv']);
+    }
+
+    if ($hasDynamoDb) {
+        config()->set('cache.stores.bench_dynamodb_raw', [
+            'driver' => 'dynamodb',
+            'key' => $dynamoCfg['key'],
+            'secret' => $dynamoCfg['secret'],
+            'region' => $dynamoCfg['region'],
+            'endpoint' => $dynamoCfg['endpoint'],
+            'table' => $dynamoCfg['table'],
+            'prefix' => '',
+        ]);
+        Cache::extend('bench_dynamodb_drv', function () use ($dynamodbStats): Repository {
+            $rawStore = Cache::store('bench_dynamodb_raw')->getStore();
+
+            return Cache::repository(new InstrumentedStore($rawStore, $dynamodbStats));
+        });
+        config()->set('cache.stores.bench_dynamodb', ['driver' => 'bench_dynamodb_drv']);
+    }
+
+    if ($hasMongoDb) {
+        config()->set('database.connections.bench_mongodb', [
+            'driver' => 'mongodb',
+            'dsn' => $mongoCfg['dsn'],
+            'database' => $mongoCfg['database'],
+        ]);
+        config()->set('cache.stores.bench_mongodb_raw', [
+            'driver' => 'mongodb',
+            'connection' => 'bench_mongodb',
+            'collection' => $mongoCfg['collection'],
+            'prefix' => '',
+        ]);
+        Cache::extend('bench_mongodb_drv', function () use ($mongodbStats): Repository {
+            $rawStore = Cache::store('bench_mongodb_raw')->getStore();
+
+            return Cache::repository(new InstrumentedStore($rawStore, $mongodbStats));
+        });
+        config()->set('cache.stores.bench_mongodb', ['driver' => 'bench_mongodb_drv']);
     }
 
     Relation::morphMap([
@@ -606,6 +711,14 @@ try {
         $readModes[] = ['key' => 's02_warm_l2_redis_untagged', 'store' => 'bench_redis', 'tag_based' => false, 'l1' => false, 'warm_first' => true];
         $readModes[] = ['key' => 's02_warm_l1_redis_tagged', 'store' => 'bench_redis', 'tag_based' => true, 'l1' => true, 'warm_first' => true];
     }
+    if ($hasDynamoDb) {
+        $readModes[] = ['key' => 's02_cold_dynamodb', 'store' => 'bench_dynamodb', 'tag_based' => false, 'l1' => false, 'warm_first' => false];
+        $readModes[] = ['key' => 's02_warm_l2_dynamodb', 'store' => 'bench_dynamodb', 'tag_based' => false, 'l1' => false, 'warm_first' => true];
+    }
+    if ($hasMongoDb) {
+        $readModes[] = ['key' => 's02_cold_mongodb', 'store' => 'bench_mongodb', 'tag_based' => false, 'l1' => false, 'warm_first' => false];
+        $readModes[] = ['key' => 's02_warm_l2_mongodb', 'store' => 'bench_mongodb', 'tag_based' => false, 'l1' => false, 'warm_first' => true];
+    }
 
     foreach ($readModes as $mode) {
         config([
@@ -624,6 +737,8 @@ try {
             $arrayStats->reset();
             $fileStats->reset();
             $redisStats->reset();
+            $dynamodbStats->reset();
+            $mongodbStats->reset();
             $db->flushQueryLog();
         }
 
@@ -641,6 +756,8 @@ try {
         $stats = match ($mode['store']) {
             'bench_array' => $arrayStats->toArray(),
             'bench_redis' => $redisStats->toArray(),
+            'bench_dynamodb' => $dynamodbStats->toArray(),
+            'bench_mongodb' => $mongodbStats->toArray(),
             default => $fileStats->toArray(),
         };
 
@@ -650,6 +767,37 @@ try {
             'file_cache_before' => $fileBefore,
             'file_cache_after' => $fileAfter,
         ];
+    }
+
+    // Scenario 2b: >100-model warmBatch(onlyMissing: true) chunking check (205 customers x 2 fields)
+    $chunkCustomers = BenchCustomer::orderBy('id')->limit(205)->get();
+    $chunkStores = ['bench_array' => $arrayStats, 'bench_file' => $fileStats];
+    if ($hasRedis) {
+        $chunkStores['bench_redis'] = $redisStats;
+    }
+    if ($hasDynamoDb) {
+        $chunkStores['bench_dynamodb'] = $dynamodbStats;
+    }
+    if ($hasMongoDb) {
+        $chunkStores['bench_mongodb'] = $mongodbStats;
+    }
+    foreach ($chunkStores as $storeName => $storeStats) {
+        config([
+            'flowfield.cache.store' => $storeName,
+            'flowfield.cache.batch_size' => 100,
+            'flowfield.l1_cache' => false,
+        ]);
+        $resetAll();
+        FlowFieldCache::warmBatch($chunkCustomers, ['balance', 'entry_count'], false);
+        FlowFieldCache::flushL1();
+        $storeStats->reset();
+        $db->flushQueryLog();
+        $m = Metrics::start();
+        FlowFieldCache::warmBatch($chunkCustomers, ['balance', 'entry_count'], true);
+        $resChunk = Metrics::stop($m, count($chunkCustomers) * 2) + Metrics::queryLogSummary('bench') + ['cache' => $storeStats->toArray()];
+        $results['scenarios']["s02b_warm_batch_205_{$storeName}"] = $resChunk;
+        $assert("205-model warmBatch(onlyMissing) on {$storeName} uses 0 SQL", $resChunk['query_count'] === 0, "queries={$resChunk['query_count']}");
+        $assert("205-model warmBatch(onlyMissing) on {$storeName} chunks 8 many() calls / 616 keys", $storeStats->manyCalls === 8 && $storeStats->manyKeys === 616 && $storeStats->manyHits === 616 && $storeStats->manyMisses === 0, json_encode($storeStats->toArray()));
     }
 
     // L1 eviction pressure check (l1_max_entries = 20 across 200 reads)
@@ -722,7 +870,11 @@ try {
     $assert('Custom cacheKey stored in cache', FlowFieldCache::get($c1, 'bal') !== null, "key={$customKey}");
 
     $encodedKey = FlowFieldCache::buildKeyFromParts(BenchCustomer::class, 'tenant:42', 'sum%1', 'conn:a');
-    $assert('Connection-scoped delimiter encoding', $encodedKey === 'ffbench:conn%3Aa:bench_customers:tenant%3A42:sum%251', $encodedKey);
+    $assert(
+        'Connection-scoped delimiter encoding',
+        preg_match('/^ffbench:e[0-9a-f]{16}:conn%3Aa:bench_customers:tenant%3A42:e[0-9a-f]{16}:sum%251$/', $encodedKey) === 1,
+        $encodedKey
+    );
 
     $results['scenarios']['s03_all_methods_cold'] = $s3Cold;
     $results['scenarios']['s03_ttl_zero_bypass'] = $s3Live;
@@ -923,11 +1075,12 @@ try {
         );
     }
 
-    // Global config 'join' falls back to 'subquery' for non-join fields/relations
+    // Global config 'join' supports aggregate relations (including BelongsToMany/Through)
+    // and falls back to 'subquery' for lookup/ofMany fields.
     config(['flowfield.order_by_strategy' => 'join']);
     $fallbackOk = true;
     $fallbackDetail = '';
-    foreach (['latest_entry_type', 'tag_weight', 'task_points', 'primary_task_points'] as $nonJoinField) {
+    foreach (['latest_entry_type'] as $nonJoinField) {
         $db->flushQueryLog();
         $rows = BenchCustomer::orderByFlowField($nonJoinField, 'desc')->limit(5)->get();
         $sql = strtolower($db->getQueryLog()[0]['query'] ?? '');
@@ -937,17 +1090,25 @@ try {
             break;
         }
     }
-    $assert("Global order_by_strategy='join' falls back on non-join fields", $fallbackOk, $fallbackDetail);
+    foreach (['tag_weight', 'task_points', 'primary_task_points'] as $extendedJoinField) {
+        $db->flushQueryLog();
+        $rows = BenchCustomer::orderByFlowField($extendedJoinField, 'desc')->limit(5)->get();
+        $sql = strtolower($db->getQueryLog()[0]['query'] ?? '');
+        if ($rows->count() !== 5 || ! str_contains($sql, 'left join')) {
+            $fallbackOk = false;
+            $fallbackDetail = "field={$extendedJoinField}";
+            break;
+        }
+    }
+    $assert("Global order_by_strategy='join' uses join on extended relations and falls back on lookup", $fallbackOk, $fallbackDetail);
 
-    // Explicit invalid values and explicit 'join' on non-join targets throw InvalidArgumentException
+    // Explicit invalid values and explicit 'join' on lookup/ofMany throw InvalidArgumentException
     config(['flowfield.order_by_strategy' => 'subquery']);
     $throwsOk = true;
     $throwsFailed = '';
     $throwChecks = [
         'scope_typo' => fn () => BenchCustomer::orderByFlowField('balance', 'desc', 'joiin')->limit(1)->get(),
         'scope_join_lookup' => fn () => BenchCustomer::orderByFlowField('latest_entry_type', 'desc', 'join')->limit(1)->get(),
-        'scope_join_btm' => fn () => BenchCustomer::orderByFlowField('tag_weight', 'desc', 'join')->limit(1)->get(),
-        'scope_join_hmt' => fn () => BenchCustomer::orderByFlowField('task_points', 'desc', 'join')->limit(1)->get(),
         'attr_typo' => fn () => FlowFieldDefinition::fromAttribute('x', new FlowField(method: 'sum', relation: 'directLines', column: 'amount', orderByStrategy: 'joiin')),
         'attr_join_lookup' => fn () => FlowFieldDefinition::fromAttribute('x', new FlowField(method: 'lookup', relation: 'directLines', column: 'type', ofMany: 'latest', orderByStrategy: 'join')),
     ];
@@ -1274,7 +1435,7 @@ try {
     $m = Metrics::start();
     FlowFieldCache::invalidateMany(BenchCustomer::class, array_merge($targetIds, $targetIds));
     $results['scenarios'][$invManyKey] = Metrics::stop($m, $sqlTargetCount) + Metrics::queryLogSummary('bench') + ['cache' => $arrayStats->toArray()];
-    $assert("invalidateMany clears all {$sqlTargetCount} records once each", $arrayStats->tagFlush === $sqlTargetCount, "tagFlush={$arrayStats->tagFlush}");
+    $assert("invalidateMany rotates epoch for all {$sqlTargetCount} records once each", $arrayStats->forever === $sqlTargetCount && $arrayStats->tagFlush === 0, "forever={$arrayStats->forever} tagFlush={$arrayStats->tagFlush}");
 
     // -------------------------------------------------------------------------
     // Scenario 11: fail_open true vs false + untagged flush() LogicException
@@ -1302,13 +1463,13 @@ try {
 
     config(['flowfield.cache.store' => 'bench_file', 'flowfield.tag_based' => false, 'flowfield.fail_open' => true]);
     FlowFieldCache::resetMemoizedState();
-    $threwLogic = false;
+    $fileFlushOk = true;
     try {
         FlowFieldCache::flush();
-    } catch (LogicException) {
-        $threwLogic = true;
+    } catch (Throwable) {
+        $fileFlushOk = false;
     }
-    $assert('Untagged flush() throws LogicException even with fail_open', $threwLogic);
+    $assert('Epoch flush() succeeds on bench_file without LogicException', $fileFlushOk);
 
     // -------------------------------------------------------------------------
     // Scenario 12: Artisan flowfield:warm & flowfield:flush (+ --id=0 & ttl:0)
@@ -1330,6 +1491,9 @@ try {
     ];
     $assert('flowfield:warm exits 0', $exitWarm === 0);
 
+    $firstItem = BenchItem::query()->orderBy('id')->first();
+    $warmCheckOk = $firstItem !== null && FlowFieldCache::get($firstItem, 'inventory_qty') !== null;
+
     $fileStats->reset();
     $db->flushQueryLog();
     $m = Metrics::start();
@@ -1341,7 +1505,12 @@ try {
         'file_cache_before' => $fileAfterWarm,
         'file_cache_after' => $fileAfterFlush,
     ];
-    $assert('flowfield:flush exits 0 and clears files', $exitFlush === 0 && $fileAfterFlush['files'] === 0, "files_after={$fileAfterFlush['files']}");
+    $flushedReadIsNull = $firstItem !== null && FlowFieldCache::get($firstItem, 'inventory_qty') === null;
+    $assert(
+        'flowfield:flush exits 0 and rotates entity epochs without store flush',
+        $exitFlush === 0 && $warmCheckOk && $flushedReadIsNull && $fileStats->forever === $itemCount && $fileStats->flush === 0,
+        "forever={$fileStats->forever} flush={$fileStats->flush} files_after={$fileAfterFlush['files']}"
+    );
 
     // ttl:0 skip & --id=0 check
     $exitSkip = Artisan::call('flowfield:warm', ['model' => BenchCustomer::class, '--id' => '1', '--field' => 'live_balance']);
@@ -1417,7 +1586,7 @@ try {
             });
         });
         $results['scenarios'][$redisDeferKey] = Metrics::stop($m, $bulkCount) + Metrics::queryLogSummary('bench') + ['cache' => $redisStats->toArray()];
-        $assert('Redis batch defer deduplicates tag flushes', $redisStats->tagFlush <= 4, "tagFlush={$redisStats->tagFlush}");
+        $assert('Redis batch defer deduplicates epoch rotations', $redisStats->forever <= 4 && $redisStats->tagFlush === 0, "forever={$redisStats->forever} tagFlush={$redisStats->tagFlush}");
         $db->table('bench_lines')->whereIn('id', $redisCreatedIds)->delete();
 
         // Artisan warm/flush on real Redis
@@ -1441,6 +1610,146 @@ try {
         $assert('Redis flowfield:flush exits 0', $exitRFlush === 0);
     }
 
+    // -------------------------------------------------------------------------
+    // Scenario 14: Concurrent shared-cache read benchmark (opt-in via --concurrency > 1)
+    // -------------------------------------------------------------------------
+    if ($concurrency > 1) {
+        $concStore = $hasRedis ? 'bench_redis' : 'bench_file';
+        config([
+            'flowfield.cache.store' => $concStore,
+            'flowfield.tag_based' => false,
+            'flowfield.l1_cache' => false,
+            'flowfield.fail_open' => false,
+        ]);
+        $resetAll();
+
+        // Warm target records once before forking so workers contend on shared L2 reads.
+        $concCustomers = BenchCustomer::orderBy('id')->limit($readCustCount)->get();
+        $concCustomerIds = $concCustomers->pluck('id')->all();
+        FlowFieldCache::warmBatch($concCustomers, ['balance', 'entry_count'], false);
+        FlowFieldCache::resetMemoizedState();
+
+        // Close shared DB & Redis sockets before fork so children never share file descriptors.
+        $db->disconnect();
+        if ($hasRedis) {
+            app('redis')->purge('bench');
+            Cache::forgetDriver('bench_redis');
+            Cache::forgetDriver('bench_redis_raw');
+        }
+
+        $workerFiles = [];
+        $childPids = [];
+        $concStart = hrtime(true);
+
+        for ($w = 0; $w < $concurrency; $w++) {
+            $workerFile = $tmpDir."/conc-worker-{$w}.json";
+            $workerFiles[] = $workerFile;
+            $pid = pcntl_fork();
+
+            if ($pid === -1) {
+                throw new RuntimeException("pcntl_fork() failed for worker {$w}.");
+            }
+
+            if ($pid === 0) {
+                $workerErrors = 0;
+                $workerSamples = [];
+                $workerSqlCount = 0;
+                $wt0 = hrtime(true);
+
+                try {
+                    FlowFieldCache::resetMemoizedState();
+                    $workerDb = DB::connection('bench');
+                    $workerDb->flushQueryLog();
+                    $workerModels = BenchCustomer::whereIn('id', $concCustomerIds)->orderBy('id')->get();
+                    $workerDb->flushQueryLog();
+
+                    foreach ($workerModels as $wm) {
+                        $t0 = hrtime(true);
+                        $bal = $wm->balance;
+                        $cnt = $wm->entry_count;
+                        $workerSamples[] = (hrtime(true) - $t0) / 1_000_000;
+                        if ($bal === null || $cnt === null) {
+                            $workerErrors++;
+                        }
+                    }
+
+                    $workerSqlCount = count($workerDb->getQueryLog());
+                } catch (Throwable) {
+                    $workerErrors++;
+                }
+
+                $workerWallMs = round((hrtime(true) - $wt0) / 1_000_000, 3);
+                file_put_contents($workerFile, json_encode([
+                    'worker' => $w,
+                    'ops' => count($concCustomerIds) * 2,
+                    'wall_ms' => $workerWallMs,
+                    'sql_queries' => $workerSqlCount,
+                    'errors' => $workerErrors,
+                    'samples_ms' => $workerSamples,
+                ]));
+                exit($workerErrors > 0 ? 1 : 0);
+            }
+
+            $childPids[] = $pid;
+        }
+
+        $childFailures = 0;
+        foreach ($childPids as $cpid) {
+            $status = 0;
+            pcntl_waitpid($cpid, $status);
+            if (! pcntl_wifexited($status) || pcntl_wexitstatus($status) !== 0) {
+                $childFailures++;
+            }
+        }
+        $concWallMs = round((hrtime(true) - $concStart) / 1_000_000, 3);
+
+        $allSamples = [];
+        $totalOps = 0;
+        $totalErrors = $childFailures;
+        $totalSql = 0;
+        foreach ($workerFiles as $wf) {
+            if (! is_file($wf)) {
+                $totalErrors++;
+
+                continue;
+            }
+            $wd = json_decode((string) file_get_contents($wf), true);
+            @unlink($wf);
+            if (! is_array($wd)) {
+                $totalErrors++;
+
+                continue;
+            }
+            $totalOps += (int) ($wd['ops'] ?? 0);
+            $totalErrors += (int) ($wd['errors'] ?? 0);
+            $totalSql += (int) ($wd['sql_queries'] ?? 0);
+            foreach (($wd['samples_ms'] ?? []) as $smp) {
+                $allSamples[] = (float) $smp;
+            }
+        }
+
+        $results['scenarios']['s14_concurrent_reads'] = [
+            'store' => $concStore,
+            'workers' => $concurrency,
+            'ops' => $totalOps,
+            'wall_ms' => $concWallMs,
+            'user_cpu_ms' => 0.0,
+            'sys_cpu_ms' => 0.0,
+            'ops_per_sec' => $concWallMs > 0 ? round($totalOps / ($concWallMs / 1000), 2) : 0.0,
+            'mem_peak_bytes' => memory_get_peak_usage(true),
+            'query_count' => $totalSql,
+            'total_sql_ms' => 0.0,
+            'max_query_ms' => 0.0,
+            'errors' => $totalErrors,
+        ] + Metrics::percentiles($allSamples);
+
+        $assert(
+            "Concurrent warm L2 reads ({$concurrency} workers on {$concStore}) succeed with 0 errors and 0 SQL",
+            $totalErrors === 0 && $totalSql === 0,
+            "workers={$concurrency} ops={$totalOps} errors={$totalErrors} sql={$totalSql} wall_ms={$concWallMs}"
+        );
+    }
+
     $results['disk_measurements']['db_final_bytes'] = BenchDriver::databaseSizeBytes($db, $driverCfg, $sqlitePath);
     $results['total_run'] = Metrics::stop($totalStart, 1);
     $results['assertions'] = $assertions;
@@ -1459,7 +1768,7 @@ try {
     $lines = [];
     $lines[] = "# Laravel FlowField Performance Report ({$driverName} / {$scaleName})";
     $lines[] = '';
-    $lines[] = "Generated by `php benchmarks/run.php --driver={$driverName} --scale={$scaleName}`. All numbers below are real measured values from this run.";
+    $lines[] = "Generated by `php benchmarks/run.php --driver={$driverName} --scale={$scaleName}".($concurrency > 1 ? " --concurrency={$concurrency}" : '').'`. All numbers below are real measured values from this run.';
     $lines[] = '';
     $lines[] = '## Environment';
     $lines[] = '';
@@ -1471,8 +1780,15 @@ try {
     } else {
         $lines[] = '| Redis Cache Driver | `disabled / unavailable` |';
     }
+    $lines[] = ($env['dynamodb_enabled'] ?? false)
+        ? "| DynamoDB Cache Driver | `enabled` (`{$dynamoCfg['endpoint']}` table `{$dynamoCfg['table']}`; local emulator measures driver/chunking overhead, not AWS RTT) |"
+        : '| DynamoDB Cache Driver | `skipped (unavailable or --no-dynamodb)` |';
+    $lines[] = ($env['mongodb_enabled'] ?? false)
+        ? "| MongoDB Cache Driver | `enabled` (`{$mongoCfg['dsn']}` db `{$mongoCfg['database']}`; local server measures driver/chunking overhead, not cloud RTT) |"
+        : '| MongoDB Cache Driver | `skipped (unavailable or --no-mongodb)` |';
     $lines[] = "| Seed Dataset Profile | `{$seedProfile}` (`".($seedCacheHit ? 'cache hit' : 'built & saved').'`) |';
     $lines[] = "| Workload Scale Profile | `{$env['db_scale']}` |";
+    $lines[] = "| Concurrency | `{$env['concurrency']}` |";
     $lines[] = "| PHP | `{$env['php_version']}` |";
     $lines[] = "| OS / Arch | `{$env['os']} / {$env['arch']}` |";
     $lines[] = "| CPU Cores | `{$env['cpu_cores']}` |";
@@ -1527,11 +1843,19 @@ try {
         $readKeys[] = 's02_warm_l2_redis_untagged';
         $readKeys[] = 's02_warm_l1_redis_tagged';
     }
+    if ($hasDynamoDb) {
+        $readKeys[] = 's02_cold_dynamodb';
+        $readKeys[] = 's02_warm_l2_dynamodb';
+    }
+    if ($hasMongoDb) {
+        $readKeys[] = 's02_cold_mongodb';
+        $readKeys[] = 's02_warm_l2_mongodb';
+    }
     foreach ($readKeys as $k) {
         $r = $s[$k];
         $c = $r['cache'];
         $fc = $r['file_cache_after']['files'] > 0 ? "{$r['file_cache_after']['files']} files / ".$fmtBytes($r['file_cache_after']['bytes']) : '-';
-        $lines[] = "| `{$k}` | {$r['wall_ms']} | {$r['user_cpu_ms']} | {$r['sys_cpu_ms']} | {$r['ops_per_sec']} | {$r['p50_ms']} | {$r['p95_ms']} | {$r['p99_ms']} | {$r['query_count']} | {$r['total_sql_ms']} | {$c['get']}/{$c['hit']}/{$c['miss']} | {$r['l1_entries']} | {$fc} |";
+        $lines[] = "| `{$k}` | {$r['wall_ms']} | {$r['user_cpu_ms']} | {$r['sys_cpu_ms']} | {$r['ops_per_sec']} | {$r['p50_ms']} | {$r['p95_ms']} | {$r['p99_ms']} | {$r['query_count']} | {$r['total_sql_ms']} | {$c['get']}/{$c['hit']}/{$c['miss']} (many {$c['many_calls']}/{$c['many_keys']}/{$c['many_hits']}/{$c['many_misses']}) | {$r['l1_entries']} | {$fc} |";
     }
     $lines[] = '';
     $lines[] = '## All Scenario Benchmarks';
@@ -1595,6 +1919,11 @@ try {
             ."warm `{$s['s13_redis_artisan_warm_items']['wall_ms']} ms` ({$s['s13_redis_artisan_warm_items']['query_count']} queries) vs "
             ."flush `{$s['s13_redis_artisan_flush_items']['wall_ms']} ms` ({$s['s13_redis_artisan_flush_items']['query_count']} queries, tag_flush={$s['s13_redis_artisan_flush_items']['cache']['tag_flush']}).";
     }
+    if (isset($s['s14_concurrent_reads'])) {
+        $cr = $s['s14_concurrent_reads'];
+        $lines[] = "- **Concurrent warm L2 reads (`s14_concurrent_reads`, {$cr['workers']} workers on `{$cr['store']}`)**: "
+            ."`{$cr['ops']} ops / {$cr['wall_ms']} ms` (`{$cr['ops_per_sec']} ops/s`, `p50={$cr['p50_ms']} ms`, `p95={$cr['p95_ms']} ms`, `p99={$cr['p99_ms']} ms`, `{$cr['query_count']} SQL`, `{$cr['errors']} errors`).";
+    }
     $lines[] = '';
     $lines[] = '## EXPLAIN Output (orderByFlowField)';
     $lines[] = '';
@@ -1611,11 +1940,17 @@ try {
 
     file_put_contents($reportFile, implode("\n", $lines)."\n");
 
-    echo "BENCHMARK DONE ({$driverName}/{$scaleName} on {$seedProfile} seed, cache=".($seedCacheHit ? 'HIT' : 'MISS')."): exit=0 assertions={$assertions['passed']} passed / {$assertions['failed']} failed total_wall_ms={$results['total_run']['wall_ms']}\n";
+    echo "BENCHMARK DONE ({$driverName}/{$scaleName}, concurrency={$concurrency} on {$seedProfile} seed, cache=".($seedCacheHit ? 'HIT' : 'MISS')."): exit=0 assertions={$assertions['passed']} passed / {$assertions['failed']} failed total_wall_ms={$results['total_run']['wall_ms']}\n";
 } finally {
     if ($hasRedis) {
         try {
             Cache::store('bench_redis')->flush();
+        } catch (Throwable) {
+        }
+    }
+    if ($hasMongoDb) {
+        try {
+            Cache::store('bench_mongodb')->flush();
         } catch (Throwable) {
         }
     }

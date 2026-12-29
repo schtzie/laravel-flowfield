@@ -29,6 +29,11 @@
         "phpunit/phpunit": "^10.1|^11.0|^12.0",
         "phpstan/phpstan": "^2.0"
     },
+    "suggest": {
+        "aws/aws-sdk-php": "Required to use Laravel's DynamoDB cache driver.",
+        "ext-mongodb": "Required to use MongoDB cache and database drivers.",
+        "mongodb/laravel-mongodb": "Required to use Laravel's MongoDB cache driver."
+    },
     "autoload": {
         "psr-4": {
             "Schtzie\\FlowField\\": "src/"

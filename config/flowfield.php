@@ -23,6 +23,12 @@ return [
 
         // Default TTL in seconds (null caches forever until invalidated).
         'ttl' => null,
+
+        // How many cached values to fetch per trip during batch warm/checks.
+        // Default 100 works safely on all drivers (DynamoDB max is 100; lower to 25-50 if throttled).
+        // Redis/Memcached can go up to 500-1000 for very large warms over slow networks.
+        // Non-numeric falls back to 100; values <= 0 clamp to 1.
+        'batch_size' => env('FLOWFIELD_CACHE_BATCH_SIZE', 100),
     ],
 
     /*
