@@ -30,10 +30,14 @@ jobs:
           php-version: "8.4"
           coverage: none
 
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: ~/.composer/cache/files
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-lint-php8.4-${{ hashFiles('composer.json') }}
           restore-keys: |
             composer-lint-php8.4-
@@ -47,6 +51,7 @@ jobs:
       - name: Run static analysis
         run: composer analyse
 
+      # Keep non-blocking while deprecated EOL Laravel 10/11 remain supported in v1.3.x; make blocking in v2.0.0.
       - name: Audit dependencies (non-blocking)
         continue-on-error: true
         run: composer audit --no-interaction
@@ -147,10 +152,14 @@ jobs:
           extensions: mbstring, pdo, sqlite, pdo_sqlite
           coverage: none
 
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: ~/.composer/cache/files
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ matrix.stability || 'prefer-stable' }}-${{ hashFiles('composer.json') }}
           restore-keys: |
             composer-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ matrix.stability || 'prefer-stable' }}-
@@ -158,15 +167,17 @@ jobs:
             composer-php${{ matrix.php }}-
 
       - name: Install dependencies
-        # Skip Composer audit and policy blocking so legacy Laravel 10/11 and prefer-lowest legs still resolve.
-        # Audit reporting runs once in the lint job as a non-blocking step.
+        # Skip Composer audit/policy blocking only for deprecated EOL Laravel 10/11 and prefer-lowest legs.
         env:
-          COMPOSER_NO_AUDIT: 1
-          COMPOSER_NO_BLOCKING: 1
           LARAVEL_VERSION: ${{ matrix.laravel }}
           TESTBENCH_VERSION: ${{ matrix.testbench }}
           DEPENDENCY_STABILITY: ${{ matrix.stability || 'prefer-stable' }}
         run: |
+          if [ "${DEPENDENCY_STABILITY}" = "prefer-lowest" ] || [ "${LARAVEL_VERSION}" = "10.*" ] || [ "${LARAVEL_VERSION}" = "11.*" ]; then
+            export COMPOSER_NO_AUDIT=1
+            export COMPOSER_NO_BLOCKING=1
+          fi
+
           composer require \
             "laravel/framework:${LARAVEL_VERSION}" \
             "orchestra/testbench:${TESTBENCH_VERSION}" \
@@ -262,22 +273,30 @@ jobs:
           extensions: mbstring, pdo, pdo_mysql, pdo_pgsql, redis
           coverage: none
 
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
       - name: Cache Composer dependencies
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: ~/.composer/cache/files
+          path: ${{ steps.composer-cache.outputs.dir }}
           key: composer-integration-php${{ matrix.php }}-laravel${{ matrix.laravel }}-${{ hashFiles('composer.json') }}
           restore-keys: |
             composer-integration-php${{ matrix.php }}-laravel${{ matrix.laravel }}-
             composer-integration-php${{ matrix.php }}-
 
       - name: Install dependencies
+        # Skip Composer audit/policy blocking only on the deprecated EOL Laravel 10 leg.
         env:
-          COMPOSER_NO_AUDIT: 1
-          COMPOSER_NO_BLOCKING: 1
           LARAVEL_VERSION: ${{ matrix.laravel }}
           TESTBENCH_VERSION: ${{ matrix.testbench }}
         run: |
+          if [ "${LARAVEL_VERSION}" = "10.*" ] || [ "${LARAVEL_VERSION}" = "11.*" ]; then
+            export COMPOSER_NO_AUDIT=1
+            export COMPOSER_NO_BLOCKING=1
+          fi
+
           composer require \
             "laravel/framework:${LARAVEL_VERSION}" \
             "orchestra/testbench:${TESTBENCH_VERSION}" \

@@ -29,6 +29,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `HasFlowFields::scopeOrderByFlowField()` and `applyJoinOrderBy()` now validate `$direction` strictly (`'asc'` or `'desc'`, case-insensitive) and guard table alias parsing.
 - `FlowFieldCalculator::resolveBatchRelationMeta()` is now `public static`, and `calculateBatch()` fills normalized empty values for null/orphaned parent keys.
 
+### Deprecated
+
+- **PHP `8.1`, Laravel `10.*` (security EOL Feb 7, 2025), and Laravel `11.*` (security EOL Mar 12, 2026)**: support is deprecated in `v1.3.0` and planned for removal in `v2.0.0` (target minimum: Laravel `^12.0` / PHP `^8.2`, or Laravel `^13.0` / PHP `^8.3` if `v2.0.0` ships after Feb 24, 2027). Dropping both EOL majors together unlocks clean removal of the `afterQuery()` / `WeakMap` fallback because `Builder::afterQuery()` landed in Laravel `11.4.0`.
+- **Laravel 10 retrieved-fallback helpers on `FlowFieldCache`** (`recordRetrievedFallback()`, `getPendingRetrievedFallback()`, and `clearPendingRetrievedFallbacks()`): scheduled for removal in `v2.0.0` alongside Laravel 10/11 support.
+- **`config('flowfield.tag_based')` and `FlowFieldCache::usesTags()`**: already no-ops under epoch-based cache keys in `v1.3.0` and scheduled for removal in `v2.0.0`.
+
 ### Upgrade Notes
 
 - Cache keys now include root and entity epoch segments (`{prefix}:{rootEpoch}:{connection}:{table}:{id}:{entityEpoch}:{field}`). `FlowFieldCache::flush()` no longer throws `LogicException` on untagged stores (it now rotates the root epoch and is governed by `fail_open` like other cache writes). Trade-off: old-epoch keys remain in the store until TTL expiration or eviction; set a finite `cache.ttl` when memory growth under frequent invalidations matters with `ttl: null`.

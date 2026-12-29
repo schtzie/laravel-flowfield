@@ -204,6 +204,8 @@ flowchart TD
 - PHP 8.1 or higher
 - Laravel 10, 11, 12, or 13
 
+> **Deprecation notice (`v1.3.0`):** PHP 8.1, Laravel 10 (security EOL Feb 7, 2025), and Laravel 11 (security EOL Mar 12, 2026) are deprecated and planned for removal in `v2.0.0`. Target minimum will be Laravel `^12.0` / PHP `^8.2` (or Laravel `^13.0` / PHP `^8.3` if `v2.0.0` releases after Feb 24, 2027).
+
 ## Installation
 
 ```bash
