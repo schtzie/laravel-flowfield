@@ -467,15 +467,21 @@ trait AssertsCacheLifecycle
 
         $this->assertSame(0, $exitWarm);
         // 115 missing records across 3 chunks of <= 50 produce aggregate queries with <= 50 bindings each.
+        // Dedupe across relation groups (e.g. entries + orderLines both query the same 115 missing IDs).
         $this->assertNotEmpty($firstWarmQueries);
-        $queriedIds = 0;
+        $queriedIds = [];
         foreach ($firstWarmQueries as $q) {
             if (str_contains(strtolower($q['query']), 'group by')) {
-                $queriedIds += count($q['bindings']);
+                $this->assertLessThanOrEqual(50, count($q['bindings']));
+                foreach ($q['bindings'] as $binding) {
+                    $queriedIds[(string) $binding] = true;
+                }
             }
         }
+        $prewarmedIds = array_map(fn (Model $c): string => (string) $c->getKey(), array_slice($customers, 0, 10));
         // Only the 115 missing IDs should be queried (never the 10 pre-warmed ones).
-        $this->assertSame(115, $queriedIds);
+        $this->assertCount(115, $queriedIds);
+        $this->assertSame([], array_values(array_intersect(array_keys($queriedIds), $prewarmedIds)));
 
         // Repeat --missing run must execute 0 aggregate queries.
         DB::flushQueryLog();

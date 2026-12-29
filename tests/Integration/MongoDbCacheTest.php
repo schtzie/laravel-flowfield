@@ -384,7 +384,7 @@ class MongoDbCacheTest extends Orchestra
         $ttlField = null;
 
         foreach ($collection->listIndexes() as $index) {
-            if ($index->getExpireAfterSeconds() === 0) {
+            if (isset($index['expireAfterSeconds']) && $index['expireAfterSeconds'] === 0) {
                 $keys = $index->getKey();
                 $ttlField = is_array($keys) ? array_key_first($keys) : null;
 
