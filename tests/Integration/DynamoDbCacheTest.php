@@ -3,23 +3,37 @@
 namespace Schtzie\FlowField\Tests\Integration;
 
 use Aws\DynamoDb\DynamoDbClient;
+use Illuminate\Contracts\Cache\Store;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphOne;
+use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Schtzie\FlowField\Attributes\FlowField;
 use Schtzie\FlowField\Concerns\HasFlowFields;
 use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 use Schtzie\FlowField\FlowFieldServiceProvider;
+use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Schtzie\FlowField\Tests\Integration\Concerns\AssertsCacheLifecycle;
+use Throwable;
 
 class DynamoDbCacheTest extends Orchestra
 {
+    use AssertsCacheLifecycle;
+
+    private static ?string $sharedTableName = null;
+
+    private static bool $createdSharedTable = false;
+
     private string $endpoint;
 
     private string $region;
@@ -32,9 +46,16 @@ class DynamoDbCacheTest extends Orchestra
 
     private string $prefix;
 
-    private bool $createdTable = false;
+    private string $itDriver = 'sqlite';
+
+    private ?string $previousTimezone = null;
+
+    /** @var array<string, class-string<Model>> */
+    private array $previousMorphMap = [];
 
     private ?DynamoDbClient $client = null;
+
+    private ?Store $spy = null;
 
     protected function getPackageProviders($app): array
     {
@@ -43,12 +64,7 @@ class DynamoDbCacheTest extends Orchestra
 
     protected function getEnvironmentSetUp($app): void
     {
-        $app['config']->set('database.default', 'testing');
-        $app['config']->set('database.connections.testing', [
-            'driver' => 'sqlite',
-            'database' => ':memory:',
-            'prefix' => '',
-        ]);
+        $this->itDriver = $this->configureItDatabase($app);
     }
 
     protected function setUp(): void
@@ -62,6 +78,11 @@ class DynamoDbCacheTest extends Orchestra
         if (! class_exists(DynamoDbClient::class)) {
             $this->markTestSkipped('aws/aws-sdk-php is required to run DynamoDB integration tests.');
         }
+
+        $this->previousTimezone = date_default_timezone_get();
+        date_default_timezone_set('UTC');
+        $this->previousMorphMap = Relation::morphMap();
+        Relation::morphMap(['dynamo_it_post' => DynamoItPost::class, 'dynamo_it_video' => DynamoItVideo::class], true);
 
         $this->endpoint = getenv('FLOWFIELD_IT_DYNAMODB_ENDPOINT') ?: 'http://127.0.0.1:8000';
         $this->region = getenv('FLOWFIELD_IT_DYNAMODB_REGION') ?: 'us-east-1';
@@ -96,6 +117,28 @@ class DynamoDbCacheTest extends Orchestra
                 'table' => $this->table,
                 'prefix' => '',
             ],
+            'cache.stores.it_dynamodb_prefixed' => [
+                'driver' => 'dynamodb',
+                'key' => $this->key,
+                'secret' => $this->secret,
+                'region' => $this->region,
+                'endpoint' => $this->endpoint,
+                'table' => $this->table,
+                'prefix' => 'ff_store_pfx_',
+            ],
+            'cache.stores.it_dynamodb_broken' => [
+                'driver' => 'dynamodb',
+                'key' => 'FLOWFIELDLOCAL',
+                'secret' => 'FLOWFIELDSECRET',
+                'region' => 'us-east-1',
+                'endpoint' => 'http://127.0.0.1:1',
+                'table' => $this->table,
+                'http' => [
+                    'connect_timeout' => 0.3,
+                    'timeout' => 0.5,
+                ],
+                'retries' => 0,
+            ],
             'flowfield.cache.store' => 'it_dynamodb',
             'flowfield.cache.prefix' => $this->prefix,
             'flowfield.cache.ttl' => 300,
@@ -105,23 +148,89 @@ class DynamoDbCacheTest extends Orchestra
             'flowfield.auto_warm' => false,
         ]);
 
+        $inner = Cache::store('it_dynamodb')->getStore();
+        $this->spy = $this->registerCacheSpy($inner);
+
         FlowFieldCache::resetMemoizedState();
-        $this->setUpSchema();
+        $this->dropTables();
+        $this->createTables();
     }
 
     protected function tearDown(): void
     {
         FlowFieldCache::resetMemoizedState();
 
-        if ($this->createdTable && $this->client !== null) {
+        if ($this->client !== null) {
             try {
-                $this->client->deleteTable(['TableName' => $this->table]);
-            } catch (\Throwable) {
+                $this->dropTables();
+            } catch (Throwable) {
+                // Best-effort SQL schema cleanup.
+            }
+        }
+
+        if ($this->previousMorphMap !== [] || Relation::morphMap() !== []) {
+            Relation::morphMap($this->previousMorphMap, false);
+        }
+
+        if ($this->previousTimezone !== null) {
+            date_default_timezone_set($this->previousTimezone);
+        }
+
+        parent::tearDown();
+    }
+
+    public static function tearDownAfterClass(): void
+    {
+        if (self::$createdSharedTable && self::$sharedTableName !== null && class_exists(DynamoDbClient::class)) {
+            try {
+                $client = new DynamoDbClient([
+                    'version' => 'latest',
+                    'region' => getenv('FLOWFIELD_IT_DYNAMODB_REGION') ?: 'us-east-1',
+                    'endpoint' => getenv('FLOWFIELD_IT_DYNAMODB_ENDPOINT') ?: 'http://127.0.0.1:8000',
+                    'credentials' => [
+                        'key' => getenv('FLOWFIELD_IT_DYNAMODB_KEY') ?: 'FLOWFIELDLOCAL',
+                        'secret' => getenv('FLOWFIELD_IT_DYNAMODB_SECRET') ?: 'FLOWFIELDSECRET',
+                    ],
+                    'http' => [
+                        'connect_timeout' => 2,
+                        'timeout' => 5,
+                    ],
+                ]);
+                $client->deleteTable(['TableName' => self::$sharedTableName]);
+            } catch (Throwable) {
                 // Best-effort cleanup of test-created table only.
             }
         }
 
-        parent::tearDown();
+        self::$createdSharedTable = false;
+        self::$sharedTableName = null;
+
+        parent::tearDownAfterClass();
+    }
+
+    protected function cacheStoreName(): string
+    {
+        return 'it_dynamodb';
+    }
+
+    protected function customerClass(): string
+    {
+        return DynamoItCustomer::class;
+    }
+
+    protected function createCustomer(string $name): Model
+    {
+        return DynamoItCustomer::create(['name' => $name]);
+    }
+
+    protected function createEntry(Model $customer, int|float $amount, bool $withEvents = true): Model
+    {
+        $callback = fn () => DynamoItEntry::create([
+            'customer_id' => $customer->getKey(),
+            'amount' => $amount,
+        ]);
+
+        return $withEvents ? $callback() : DynamoItEntry::withoutEvents($callback);
     }
 
     private function ensureTable(): void
@@ -144,14 +253,25 @@ class DynamoDbCacheTest extends Orchestra
             'BillingMode' => 'PAY_PER_REQUEST',
         ]);
         $this->client->waitUntil('TableExists', ['TableName' => $this->table]);
-        $this->createdTable = true;
+        self::$createdSharedTable = true;
+        self::$sharedTableName = $this->table;
     }
 
-    private function setUpSchema(): void
+    private function dropTables(): void
     {
+        Schema::dropIfExists('ff_dynamo_comments');
+        Schema::dropIfExists('ff_dynamo_taggables');
+        Schema::dropIfExists('ff_dynamo_tags');
+        Schema::dropIfExists('ff_dynamo_videos');
+        Schema::dropIfExists('ff_dynamo_posts');
+        Schema::dropIfExists('ff_dynamo_order_lines');
+        Schema::dropIfExists('ff_dynamo_orders');
         Schema::dropIfExists('ff_dynamo_entries');
         Schema::dropIfExists('ff_dynamo_customers');
+    }
 
+    private function createTables(): void
+    {
         Schema::create('ff_dynamo_customers', function (Blueprint $table): void {
             $table->id();
             $table->string('name');
@@ -161,147 +281,198 @@ class DynamoDbCacheTest extends Orchestra
             $table->unsignedBigInteger('customer_id');
             $table->decimal('amount', 10, 2);
         });
+        Schema::create('ff_dynamo_orders', function (Blueprint $table): void {
+            $table->id();
+            $table->unsignedBigInteger('customer_id');
+        });
+        Schema::create('ff_dynamo_order_lines', function (Blueprint $table): void {
+            $table->id();
+            $table->unsignedBigInteger('order_id');
+            $table->unsignedBigInteger('customer_id');
+            $table->decimal('amount', 10, 2);
+        });
+        Schema::create('ff_dynamo_posts', function (Blueprint $table): void {
+            $table->id();
+            $table->string('title');
+        });
+        Schema::create('ff_dynamo_videos', function (Blueprint $table): void {
+            $table->id();
+            $table->string('title');
+        });
+        Schema::create('ff_dynamo_comments', function (Blueprint $table): void {
+            $table->id();
+            $table->string('commentable_type')->nullable();
+            $table->unsignedBigInteger('commentable_id')->nullable();
+            $table->string('body');
+        });
+        Schema::create('ff_dynamo_tags', function (Blueprint $table): void {
+            $table->id();
+            $table->string('name');
+        });
+        Schema::create('ff_dynamo_taggables', function (Blueprint $table): void {
+            $table->unsignedBigInteger('tag_id');
+            $table->string('taggable_type');
+            $table->unsignedBigInteger('taggable_id');
+        });
     }
 
     public function test_warm_batch_125_models_crosses_batch_get_item_limit_and_custom_batch_size(): void
     {
-        $customers = [];
-        for ($i = 1; $i <= 125; $i++) {
-            $c = DynamoItCustomer::create(['name' => "D{$i}"]);
-            if ($i > 1) {
-                DynamoItEntry::withoutEvents(fn () => DynamoItEntry::create([
-                    'customer_id' => $c->id,
-                    'amount' => $i * 10,
-                ]));
-            }
-            $customers[] = $c;
-        }
-
-        FlowFieldCache::warmBatch($customers, ['balance', 'has_entries'], false);
-
-        // Empty model round-trip: 0 and false must hit L2 with 0 SQL.
-        $this->assertNotNull(FlowFieldCache::get($customers[0], 'balance'));
-        $this->assertEquals(0, (float) FlowFieldCache::get($customers[0], 'balance'));
-        $this->assertFalse(FlowFieldCache::get($customers[0], 'has_entries'));
-
-        foreach ([100, 25] as $batchSize) {
-            config(['flowfield.cache.batch_size' => $batchSize]);
-
-            DB::flushQueryLog();
-            DB::enableQueryLog();
-            FlowFieldCache::warmBatch($customers, ['balance', 'has_entries'], true);
-            $queries = DB::getQueryLog();
-            DB::disableQueryLog();
-            $this->assertCount(0, $queries);
-        }
-
-        // Invalidate exactly 5 models -> only those 5 IDs re-query SQL.
-        $recomputeIds = array_map(fn (DynamoItCustomer $c) => $c->id, array_slice($customers, 10, 5));
-        FlowFieldCache::invalidateMany(DynamoItCustomer::class, $recomputeIds);
-
-        DB::flushQueryLog();
-        DB::enableQueryLog();
-        FlowFieldCache::warmBatch($customers, ['balance', 'has_entries'], true);
-        $partialQueries = DB::getQueryLog();
-        DB::disableQueryLog();
-
-        $this->assertCount(1, $partialQueries);
-        $this->assertSame($recomputeIds, $partialQueries[0]['bindings']);
+        assert($this->spy !== null);
+        $this->assertWarmBatch125ModelsLifecycle('D', $this->spy);
     }
 
     public function test_invalidation_epoch_flush_ttl_zero_prefix_and_auto_warm(): void
     {
-        $tok = bin2hex(random_bytes(3));
-        $canaryKey = "app:it_keep_{$tok}";
-        Cache::store('it_dynamodb')->put($canaryKey, 'alive', 300);
-
-        config(['flowfield.cache.prefix' => "ff:it%{$tok}"]);
-        FlowFieldCache::resetMemoizedState();
-
-        $c1 = DynamoItCustomer::create(['name' => 'C1']);
-        $c2 = DynamoItCustomer::create(['name' => 'C2']);
-        $c3 = DynamoItCustomer::create(['name' => 'C3']);
-        DynamoItEntry::withoutEvents(function () use ($c1, $c2, $c3): void {
-            DynamoItEntry::create(['customer_id' => $c1->id, 'amount' => 100]);
-            DynamoItEntry::create(['customer_id' => $c2->id, 'amount' => 200]);
-            DynamoItEntry::create(['customer_id' => $c3->id, 'amount' => 300]);
-        });
-
-        FlowFieldCache::warmBatch([$c1, $c2, $c3], ['balance', 'entry_count'], false);
-        $this->assertStringContainsString("ff%3Ait%25{$tok}", FlowFieldCache::buildKey($c1, 'balance'));
-
-        // Single-field invalidate preserves sibling field.
-        FlowFieldCache::invalidate(DynamoItCustomer::class, $c1->id, 'balance');
-        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
-        $this->assertSame(1, FlowFieldCache::get($c1, 'entry_count'));
-
-        // invalidateAll preserves sibling record.
-        FlowFieldCache::invalidateAll(DynamoItCustomer::class, $c1->id);
-        $this->assertNull(FlowFieldCache::get($c1, 'entry_count'));
-        $this->assertEquals(200, (float) FlowFieldCache::get($c2, 'balance'));
-
-        // invalidateMany deduplicates.
-        FlowFieldCache::invalidateMany(DynamoItCustomer::class, [$c2->id, $c2->id, $c3->id]);
-        $this->assertNull(FlowFieldCache::get($c2, 'balance'));
-        $this->assertNull(FlowFieldCache::get($c3, 'balance'));
-
-        // auto_warm: true updates cache after commit with 0 SQL on subsequent read.
-        config(['flowfield.auto_warm' => true]);
-        $this->assertEquals(100, (float) $c1->balance);
-        DynamoItEntry::create(['customer_id' => $c1->id, 'amount' => 50]);
-        $this->assertEquals(150, (float) FlowFieldCache::get($c1, 'balance'));
-
-        DB::flushQueryLog();
-        DB::enableQueryLog();
-        $this->assertEquals(150, (float) $c1->balance);
-        $readQueries = DB::getQueryLog();
-        DB::disableQueryLog();
-        $this->assertCount(0, $readQueries);
-
-        // Epoch flush rotates root epoch without calling DynamoDbStore::flush() and preserves canary.
-        FlowFieldCache::flush();
-        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
-        $this->assertSame('alive', Cache::store('it_dynamodb')->get($canaryKey));
-        Cache::store('it_dynamodb')->forget($canaryKey);
-
-        // ttl: 0 bypasses cache completely.
-        config(['flowfield.cache.ttl' => 0]);
-        DB::flushQueryLog();
-        DB::enableQueryLog();
-        $this->assertEquals(150, (float) $c1->balance);
-        $this->assertEquals(150, (float) $c1->balance);
-        $liveQueries = DB::getQueryLog();
-        DB::disableQueryLog();
-        $this->assertNull(FlowFieldCache::get($c1, 'balance'));
-        $this->assertCount(2, $liveQueries);
+        assert($this->spy !== null);
+        $this->assertInvalidationEpochFlushTtlZeroPrefixAndAutoWarm($this->spy, 'it_dynamodb_prefixed');
     }
 
-    public function test_fail_open_handles_unreachable_dynamodb_endpoint(): void
+    public function test_l1_parity_and_null_value_behavior(): void
     {
-        $customer = DynamoItCustomer::create(['name' => 'Offline']);
-        config([
-            'cache.stores.it_dynamodb_broken' => [
-                'driver' => 'dynamodb',
-                'key' => 'FLOWFIELDLOCAL',
-                'secret' => 'FLOWFIELDSECRET',
-                'region' => 'us-east-1',
-                'endpoint' => 'http://127.0.0.1:1',
-                'table' => $this->table,
-                'http' => [
-                    'connect_timeout' => 0.3,
-                    'timeout' => 0.5,
-                ],
-                'retries' => 0,
-            ],
-            'flowfield.cache.store' => 'it_dynamodb_broken',
-            'flowfield.fail_open' => true,
-        ]);
-        FlowFieldCache::resetMemoizedState();
+        assert($this->spy !== null);
+        $this->assertL1ParityAndNullValueBehavior($this->spy);
+    }
 
-        Log::shouldReceive('warning')->atLeast()->once();
-        $this->assertEquals(0, (float) $customer->balance);
-        FlowFieldCache::warmBatch([$customer], ['balance'], true);
-        FlowFieldCache::flush();
+    public function test_transaction_rollback_and_after_commit(): void
+    {
+        $this->assertTransactionRollbackAndAfterCommit();
+    }
+
+    public function test_artisan_warm_missing_and_flush_commands(): void
+    {
+        assert($this->spy !== null);
+        $this->assertArtisanWarmMissingAndFlushCommands($this->spy);
+    }
+
+    public function test_multihop_relay_defer_and_morph_pivot_lifecycle(): void
+    {
+        config(['flowfield.auto_warm' => true, 'flowfield.max_invalidation_depth' => 2]);
+
+        $customer = DynamoItCustomer::create(['name' => 'RelayCustomer']);
+        $order = DynamoItOrder::create(['customer_id' => $customer->id]);
+        $this->assertEquals(0, (float) $customer->order_balance);
+
+        FlowFieldBatch::defer(function () use ($order, $customer): void {
+            DynamoItOrderLine::create(['order_id' => $order->id, 'customer_id' => $customer->id, 'amount' => 25]);
+            DynamoItOrderLine::create(['order_id' => $order->id, 'customer_id' => $customer->id, 'amount' => 75]);
+        });
+        $this->assertEquals(100, (float) FlowFieldCache::get($customer, 'order_balance'));
+
+        $post = DynamoItPost::create(['title' => 'Dynamo Post']);
+        $video = DynamoItVideo::create(['title' => 'Dynamo Video']);
+        $tag1 = DynamoItTag::create(['name' => 'T1']);
+        $tag2 = DynamoItTag::create(['name' => 'T2']);
+
+        // MorphMany + MorphOne + MorphTo (with morphMap) isolate Post and Video sharing the same ID.
+        $this->assertSame(0, $post->comment_count);
+        $this->assertSame(0, $video->comment_count);
+        $this->assertNull($post->featured_comment_body);
+        $comment = DynamoItComment::create([
+            'commentable_type' => 'dynamo_it_post',
+            'commentable_id' => $post->id,
+            'body' => 'First',
+        ]);
+        $videoComment = DynamoItComment::create([
+            'commentable_type' => 'dynamo_it_video',
+            'commentable_id' => $video->id,
+            'body' => 'ClipNote',
+        ]);
+        $orphanComment = DynamoItComment::create([
+            'commentable_type' => null,
+            'commentable_id' => null,
+            'body' => 'Orphan',
+        ]);
+        $this->assertSame(1, $post->comment_count);
+        $this->assertSame(1, $video->comment_count);
+        $this->assertSame('First', $post->featured_comment_body);
+        $this->assertSame('ClipNote', $video->featured_comment_body);
+
+        FlowFieldCache::warmBatch([$comment, $videoComment, $orphanComment], ['commentable_title'], false);
+        $this->assertSame('Dynamo Post', FlowFieldCache::get($comment, 'commentable_title'));
+        $this->assertSame('Dynamo Video', FlowFieldCache::get($videoComment, 'commentable_title'));
+        $this->assertNull($orphanComment->commentable_title);
+
+        $comment->commentable()->associate($video);
+        $comment->save();
+        $this->assertSame(0, $post->comment_count);
+        $this->assertSame(2, $video->comment_count);
+
+        $comment->commentable()->dissociate();
+        $comment->save();
+        $this->assertSame(1, $video->comment_count);
+        $comment->flushFlowFields('commentable_title');
+        $this->assertNull($comment->commentable_title);
+
+        $comment->delete();
+        $videoComment->delete();
+        $this->assertSame(0, $post->comment_count);
+        $this->assertSame(0, $video->comment_count);
+
+        $this->assertSame(0, $post->tag_count);
+        $this->assertSame(0, $tag1->post_count);
+        $this->assertSame(0, $tag2->post_count);
+
+        $post->tags()->attach($tag1->id);
+        $this->assertSame(1, $post->tag_count);
+        $this->assertSame(1, $tag1->post_count);
+
+        $post->tags()->sync([$tag2->id]);
+        $this->assertSame(1, $post->tag_count);
+        $this->assertSame(0, $tag1->post_count);
+        $this->assertSame(1, $tag2->post_count);
+
+        $post->tags()->detach($tag2->id);
+        $this->assertSame(0, $post->tag_count);
+        $this->assertSame(0, $tag2->post_count);
+    }
+
+    public function test_dynamodb_raw_expires_at_on_value_and_epoch_keys(): void
+    {
+        assert($this->client !== null);
+        $store = Cache::store('it_dynamodb')->getStore();
+        $storePrefix = $store->getPrefix();
+
+        $customer = DynamoItCustomer::create(['name' => 'TtlInspect']);
+        DynamoItEntry::withoutEvents(fn () => DynamoItEntry::create([
+            'customer_id' => $customer->id,
+            'amount' => 42,
+        ]));
+
+        $before = time();
+        $this->assertEquals(42, (float) $customer->balance);
+        $after = time();
+
+        $valueKey = FlowFieldCache::buildKey($customer, 'balance');
+        $encodedPrefix = str_replace(['%', ':'], ['%25', '%3A'], $this->prefix);
+        $rootEpochKey = "{$encodedPrefix}:__epoch__:root";
+
+        $valueItem = $this->client->getItem([
+            'TableName' => $this->table,
+            'Key' => ['key' => ['S' => $storePrefix.$valueKey]],
+            'ConsistentRead' => true,
+        ])->get('Item');
+        $this->assertIsArray($valueItem);
+        $this->assertArrayHasKey('expires_at', $valueItem);
+        $valueExpiresAt = (int) $valueItem['expires_at']['N'];
+        $this->assertGreaterThanOrEqual($before + 298, $valueExpiresAt);
+        $this->assertLessThanOrEqual($after + 302, $valueExpiresAt);
+
+        $epochItem = $this->client->getItem([
+            'TableName' => $this->table,
+            'Key' => ['key' => ['S' => $storePrefix.$rootEpochKey]],
+            'ConsistentRead' => true,
+        ])->get('Item');
+        $this->assertIsArray($epochItem);
+        $this->assertArrayHasKey('expires_at', $epochItem);
+        $epochExpiresAt = (int) $epochItem['expires_at']['N'];
+        // Lower-bound assertion remains valid both with Laravel's forever() double-offset and if fixed upstream.
+        $this->assertGreaterThanOrEqual($after + (4 * 365 * 86400), $epochExpiresAt);
+    }
+
+    public function test_fail_open_and_fail_closed_on_unreachable_dynamodb_endpoint(): void
+    {
+        $this->assertFailOpenAndFailClosed('it_dynamodb_broken');
     }
 }
 
@@ -320,14 +491,31 @@ class DynamoItCustomer extends Model
         return $this->hasMany(DynamoItEntry::class, 'customer_id');
     }
 
+    public function orderLines(): HasMany
+    {
+        return $this->hasMany(DynamoItOrderLine::class, 'customer_id');
+    }
+
     #[FlowField(method: 'sum', relation: 'entries', column: 'amount')]
     protected function balance(): Attribute
     {
         return Attribute::make(get: fn () => null);
     }
 
+    #[FlowField(method: 'sum', relation: 'orderLines', column: 'amount')]
+    protected function orderBalance(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
     #[FlowField(method: 'count', relation: 'entries')]
     protected function entryCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'avg', relation: 'entries', column: 'amount')]
+    protected function avgAmount(): Attribute
     {
         return Attribute::make(get: fn () => null);
     }
@@ -352,4 +540,175 @@ class DynamoItEntry extends Model
     protected array $flowFieldTargets = [
         DynamoItCustomer::class => 'customer_id',
     ];
+}
+
+class DynamoItOrder extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_orders';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        DynamoItCustomer::class => 'customer_id',
+    ];
+}
+
+class DynamoItOrderLine extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_order_lines';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        DynamoItOrder::class => 'order_id',
+    ];
+}
+
+class DynamoItPost extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_posts';
+
+    protected $guarded = [];
+
+    public function comments(): MorphMany
+    {
+        return $this->morphMany(DynamoItComment::class, 'commentable');
+    }
+
+    public function featuredComment(): MorphOne
+    {
+        return $this->morphOne(DynamoItComment::class, 'commentable');
+    }
+
+    public function tags(): MorphToMany
+    {
+        return $this->morphToMany(DynamoItTag::class, 'taggable', 'ff_dynamo_taggables', 'taggable_id', 'tag_id')
+            ->using(DynamoItTaggablePivot::class);
+    }
+
+    #[FlowField(method: 'count', relation: 'comments')]
+    protected function commentCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'featuredComment', column: 'body')]
+    protected function featuredCommentBody(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'tags')]
+    protected function tagCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class DynamoItVideo extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_videos';
+
+    protected $guarded = [];
+
+    public function comments(): MorphMany
+    {
+        return $this->morphMany(DynamoItComment::class, 'commentable');
+    }
+
+    public function featuredComment(): MorphOne
+    {
+        return $this->morphOne(DynamoItComment::class, 'commentable');
+    }
+
+    #[FlowField(method: 'count', relation: 'comments')]
+    protected function commentCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'featuredComment', column: 'body')]
+    protected function featuredCommentBody(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class DynamoItComment extends Model
+{
+    use HasFlowFields;
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_comments';
+
+    protected $guarded = [];
+
+    protected array $morphFlowFieldTargets = ['commentable'];
+
+    public function commentable(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    #[FlowField(method: 'lookup', relation: 'commentable', column: 'title')]
+    protected function commentableTitle(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class DynamoItTag extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_tags';
+
+    protected $guarded = [];
+
+    public function posts(): MorphToMany
+    {
+        return $this->morphedByMany(DynamoItPost::class, 'taggable', 'ff_dynamo_taggables', 'tag_id', 'taggable_id')
+            ->using(DynamoItTaggablePivot::class);
+    }
+
+    #[FlowField(method: 'count', relation: 'posts')]
+    protected function postCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class DynamoItTaggablePivot extends MorphPivot
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'ff_dynamo_taggables';
+
+    protected array $flowFieldTargets = [
+        DynamoItTag::class => 'tag_id',
+    ];
+
+    protected array $morphFlowFieldTargets = ['taggable'];
 }

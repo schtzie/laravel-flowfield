@@ -72,7 +72,7 @@ composer test:integration
 
 Use a dedicated database and Redis DB index: `tearDown()` drops tables in `FLOWFIELD_IT_DB_DATABASE` and runs `flushdb()` on `FLOWFIELD_IT_REDIS_DB` (default `15`). See [tests/Integration/ExternalServicesTest.php](tests/Integration/ExternalServicesTest.php) for all `FLOWFIELD_IT_*` variables and defaults, and [.github/workflows/tests.yml](.github/workflows/tests.yml) for CI examples.
 
-Standalone cache-driver integration suites live in `tests/Integration/DynamoDbCacheTest.php` and `tests/Integration/MongoDbCacheTest.php` (using SQLite `:memory:` and skipping cleanly when flags, SDKs, or extensions are missing):
+Standalone cache-driver integration suites live in `tests/Integration/DynamoDbCacheTest.php` and `tests/Integration/MongoDbCacheTest.php` (`8` tests each, sharing the `AssertsCacheLifecycle` trait in `tests/Integration/Concerns/AssertsCacheLifecycle.php`; `ExternalServicesTest.php` remains separate). Both suites default to SQLite `:memory:`, optionally accept `FLOWFIELD_IT_DB_DRIVER` (`mysql`, `mariadb`, or `pgsql`) with the matching `FLOWFIELD_IT_DB_*` variables, and skip cleanly when flags, SDKs, or extensions are missing:
 
 ```bash
 # DynamoDB Local (optional aws/aws-sdk-php; alphanumeric dummy keys for v2+/v3+)

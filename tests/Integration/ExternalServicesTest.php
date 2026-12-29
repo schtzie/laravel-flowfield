@@ -9,12 +9,15 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphOne;
 use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
@@ -26,10 +29,14 @@ use Schtzie\FlowField\Concerns\InvalidatesFlowFields;
 use Schtzie\FlowField\FlowFieldServiceProvider;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Throwable;
 
 class ExternalServicesTest extends Orchestra
 {
     private string $itDriver = '';
+
+    /** @var array<string, class-string<Model>> */
+    private array $previousMorphMap = [];
 
     protected function getPackageProviders($app): array
     {
@@ -99,7 +106,6 @@ class ExternalServicesTest extends Orchestra
         $app['config']->set('flowfield.cache.store', 'it_redis');
         $app['config']->set('flowfield.cache.prefix', 'ff_it');
         $app['config']->set('flowfield.cache.ttl', 300);
-        $app['config']->set('flowfield.tag_based', true);
     }
 
     protected function setUp(): void
@@ -111,6 +117,7 @@ class ExternalServicesTest extends Orchestra
         }
 
         FlowFieldCache::resetMemoizedState();
+        $this->previousMorphMap = Relation::morphMap();
         Relation::morphMap(['it_post' => ItPost::class, 'it_video' => ItVideo::class], true);
         Redis::connection('default')->flushdb();
 
@@ -126,6 +133,7 @@ class ExternalServicesTest extends Orchestra
         }
 
         FlowFieldCache::resetMemoizedState();
+        Relation::morphMap($this->previousMorphMap, false);
 
         parent::tearDown();
     }
@@ -173,8 +181,8 @@ class ExternalServicesTest extends Orchestra
         });
         Schema::create('ff_it_comments', function (Blueprint $table) {
             $table->id();
-            $table->string('commentable_type');
-            $table->unsignedBigInteger('commentable_id');
+            $table->string('commentable_type')->nullable();
+            $table->unsignedBigInteger('commentable_id')->nullable();
             $table->integer('length')->default(0);
         });
         Schema::create('ff_it_taggables', function (Blueprint $table) {
@@ -387,8 +395,13 @@ class ExternalServicesTest extends Orchestra
             'flowfield.fail_open' => true,
         ]);
         FlowFieldCache::resetMemoizedState();
+        Log::shouldReceive('warning')->atLeast()->once();
         FlowFieldCache::warmBatch([$c1], ['balance'], true);
-        $this->addToAssertionCount(1);
+
+        config(['flowfield.fail_open' => false]);
+        FlowFieldCache::resetMemoizedState();
+        $this->expectException(Throwable::class);
+        FlowFieldCache::get($c1, 'balance');
     }
 
     public function test_after_commit_rollback_multihop_and_morph_pivot_invalidation(): void
@@ -418,16 +431,50 @@ class ExternalServicesTest extends Orchestra
         $this->assertEquals(350, (float) FlowFieldCache::get($c1, 'balance'));
 
         // Custom MorphPivot attach/sync/detach invalidates Post and Tag cleanly.
+        $tag2 = ItTag::create(['name' => 'Priority']);
         $this->assertSame(0, $post->tag_count);
         $this->assertSame(0, $tag->post_count);
+        $this->assertSame(0, $tag2->post_count);
 
         $post->tags()->attach($tag->id);
         $this->assertSame(1, $post->tag_count);
         $this->assertSame(1, $tag->post_count);
 
-        $post->tags()->detach($tag->id);
-        $this->assertSame(0, $post->tag_count);
+        $post->tags()->sync([$tag2->id]);
+        $this->assertSame(1, $post->tag_count);
         $this->assertSame(0, $tag->post_count);
+        $this->assertSame(1, $tag2->post_count);
+
+        $post->tags()->detach($tag2->id);
+        $this->assertSame(0, $post->tag_count);
+        $this->assertSame(0, $tag2->post_count);
+
+        // MorphOne lookup isolates Post and Video sharing the same ID.
+        $video = ItVideo::query()->firstOrFail();
+        $this->assertSame(12, $post->featured_comment_length);
+
+        // MorphTo batching (with morphMap + null owner) and associate/dissociate invalidation.
+        $postComment = ItComment::query()->where('commentable_type', 'it_post')->firstOrFail();
+        $videoComment = ItComment::query()->where('commentable_type', 'it_video')->firstOrFail();
+        $orphanComment = ItComment::create(['commentable_type' => null, 'commentable_id' => null, 'length' => 5]);
+        FlowFieldCache::warmBatch([$postComment, $videoComment, $orphanComment], ['commentable_title'], false);
+        $this->assertSame('Hello', FlowFieldCache::get($postComment, 'commentable_title'));
+        $this->assertSame('Clip', FlowFieldCache::get($videoComment, 'commentable_title'));
+        $this->assertNull($orphanComment->commentable_title);
+
+        $this->assertSame(1, $post->comment_count);
+        $this->assertSame(1, $video->comment_count);
+
+        $postComment->commentable()->associate($video);
+        $postComment->save();
+        $this->assertSame(0, $post->comment_count);
+        $this->assertSame(2, $video->comment_count);
+
+        $postComment->commentable()->dissociate();
+        $postComment->save();
+        $this->assertSame(1, $video->comment_count);
+        $postComment->flushFlowFields('commentable_title');
+        $this->assertNull($postComment->commentable_title);
     }
 }
 
@@ -624,6 +671,11 @@ class ItPost extends Model
         return $this->morphMany(ItComment::class, 'commentable');
     }
 
+    public function featuredComment(): MorphOne
+    {
+        return $this->morphOne(ItComment::class, 'commentable');
+    }
+
     public function tags(): MorphToMany
     {
         return $this->morphToMany(ItTag::class, 'taggable', 'ff_it_taggables', 'taggable_id', 'tag_id')
@@ -632,6 +684,12 @@ class ItPost extends Model
 
     #[FlowField(method: 'count', relation: 'comments')]
     protected function commentCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'featuredComment', column: 'length')]
+    protected function featuredCommentLength(): Attribute
     {
         return Attribute::make(get: fn () => null);
     }
@@ -652,10 +710,22 @@ class ItVideo extends Model
     protected $table = 'ff_it_videos';
 
     protected $guarded = [];
+
+    public function comments(): MorphMany
+    {
+        return $this->morphMany(ItComment::class, 'commentable');
+    }
+
+    #[FlowField(method: 'count', relation: 'comments')]
+    protected function commentCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
 }
 
 class ItComment extends Model
 {
+    use HasFlowFields;
     use InvalidatesFlowFields;
 
     public $timestamps = false;
@@ -665,6 +735,17 @@ class ItComment extends Model
     protected $guarded = [];
 
     protected array $morphFlowFieldTargets = ['commentable'];
+
+    public function commentable(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    #[FlowField(method: 'lookup', relation: 'commentable', column: 'title')]
+    protected function commentableTitle(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
 }
 
 class ItTag extends Model

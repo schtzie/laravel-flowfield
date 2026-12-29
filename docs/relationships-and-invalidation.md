@@ -121,11 +121,11 @@ Relation::enforceMorphMap([
 | `HasMany` | Yes (coalesced) | Grouped `GROUP BY` | Yes | `subquery` and `join` | `$flowFieldTargets` on child |
 | `MorphOne` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
 | `MorphMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped) | Yes | `subquery` and `join` | `$morphFlowFieldTargets` on child |
-| `BelongsTo` | Yes (coalesced) | Grouped `GROUP BY` (owner key) | No (throws) | No (throws) | Manual (changes on parent target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates parent-side targets) |
+| `BelongsTo` | Yes (coalesced) | Grouped `GROUP BY` (owner key) | No (throws) | No (throws) | Manual (parent changes do not reverse-invalidate child FlowFields; `associate`/`dissociate` or FK updates + `save` invalidate parent-side targets only, not a child's own `BelongsTo` FlowField cache) |
 | `BelongsToMany` | Yes (coalesced) | Grouped `GROUP BY` (no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomPivot::class)` + `InvalidatesFlowFields` |
 | `HasManyThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` and `join` | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
 | `HasOneThrough` | Yes (coalesced) | Grouped `GROUP BY` | No (throws) | `subquery` and `join` | Multi-hop when both child and intermediate models use `InvalidatesFlowFields` (up to `max_invalidation_depth`) |
-| `MorphTo` | Yes (coalesced) | Grouped `GROUP BY` per resolved morph type | No (throws) | No (throws) | Manual (changes on morph target do not reverse-invalidate child FlowFields; `associate`/`dissociate` + `save` invalidates morph parent-side targets) |
+| `MorphTo` | Yes (coalesced) | Grouped `GROUP BY` per resolved morph type | No (throws) | No (throws) | Manual (morph target changes do not reverse-invalidate child FlowFields; `associate`/`dissociate` or morph column updates + `save` invalidate parent-side targets only, not a child's own `MorphTo` FlowField cache) |
 | `MorphToMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
 | `MorphedByMany` | Yes (coalesced) | Grouped `GROUP BY` (morph-scoped, no `pivot_*` columns) | No (throws) | `subquery` and `join` | Manual for standard pivots; automatic with `->using(CustomMorphPivot::class)` + `InvalidatesFlowFields` |
 
@@ -367,7 +367,7 @@ foreach ($orgs as $org) {
 | `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `save()`, `saveMany()`, `create()`, `forceCreate()`, `createMany()`, `forceCreateMany()` | Each method calls `$model->save()` per record, firing `created` or `updated`. Wrap `*Many()` calls in `FlowFieldBatch::defer()` for bulk writes. |
 | `HasOne`, `HasMany`, `MorphOne`, `MorphMany` | `firstOrCreate()`, `createOrFirst()`, `updateOrCreate()`, `restoreOrCreate()`, `createOrRestore()`, `incrementOrCreate()` (Laravel 11.41+), `push()` | Persist through `$model->save()`, `restore()`, or `increment()` (`push()` recurses into loaded dirty relations). |
 | Model instance updates | `update()`, `increment()`, `decrement()`, `incrementEach()` / `decrementEach()` (Laravel 13.x with `Model::incrementEach()`), `touch()` / `$touches` | On persisted models (`$model->exists === true`), Laravel calls `syncChanges()` before firing `updated`, so `getAffectedFields()` sees changed columns. Earlier Laravel versions without `Model::incrementEach()` forward directly to the query builder without firing events or scoping to the model key. `touch()` triggers `updated`, which column-diff skips if `updated_at` is unused. |
-| `BelongsTo`, `MorphTo` | `associate()` + `$child->save()`, `dissociate()` + `$child->save()` | `associate()` and `dissociate()` mutate the foreign key (and morph type) in memory; calling `save()` triggers `updated` with `wasChanged()`, invalidating both the old and new parent (or only the old parent on `dissociate()`). |
+| `BelongsTo`, `MorphTo` | `associate()` + `$child->save()`, `dissociate()` + `$child->save()` | `associate()`, `dissociate()`, and direct FK/morph column updates mutate columns in memory; calling `save()` triggers `updated` with `wasChanged()`, invalidating both old and new parent targets (or only the old parent on `dissociate()`). Does not invalidate a self-hosted `BelongsTo`/`MorphTo` FlowField on the child model itself: call `$child->flushFlowFields()` or set `ttl: 0`. |
 | `BelongsToMany`, `MorphToMany`, `MorphedByMany` (with `->using(...)`) | `attach()`, `attachOrFail()`, `detach()`, `detachOrFail()`, `updateExistingPivot()`, `sync()`, `toggle()` | When a custom `Pivot` or `MorphPivot` class uses `InvalidatesFlowFields`, Laravel calls `$pivot->save()` / `$pivot->delete()` per row (firing `created`, `updated` when dirty, and `deleted`). Wrap bulk `sync()` / `toggle()` calls in `FlowFieldBatch::defer()`. |
 
 Non-event paths (`upsert()`, `*Quietly()`, query-builder `where()->increment()` / `decrement()` / `update()` / `delete()`, `Model::insert()`, raw SQL, and standard pivots without `->using(...)`) bypass model events and still require [Batch Deferral and Mass Query Invalidations](#batch-deferral-and-mass-query-invalidations-flowfieldbatch) or [Pivot Invalidation](#pivot-invalidation).
@@ -382,14 +382,16 @@ Verified against `laravel/framework v13.49.0` source code (`HasOneOrMany`, `Belo
 use Schtzie\FlowField\Support\FlowFieldBatch;
 
 // BelongsTo: move a child entry from parent A to parent B, then detach it.
-// Both old and new parents are invalidated on save().
+// Both old and new parents are invalidated on save(); a child's own BelongsTo FlowField is not.
 $entry->customer()->associate($newCustomer)->save();
 $entry->customer()->dissociate()->save();
+$entry->flushFlowFields('customer_name'); // needed only if LedgerEntry hosts a BelongsTo FlowField (or use ttl: 0)
 
 // MorphTo: move a polymorphic comment from Post to Video, then detach it.
-// Both Post and Video FlowFields are invalidated on save().
+// Both Post and Video FlowFields are invalidated on save(); a comment's own MorphTo FlowField is not.
 $comment->commentable()->associate($video)->save();
 $comment->commentable()->dissociate()->save();
+$comment->flushFlowFields('commentable_title'); // needed only if Comment hosts a MorphTo FlowField (or use ttl: 0)
 
 // Persisted model instance ($entry->exists === true):
 // Laravel calls syncChanges() before firing updated, so invalidation is automatic.

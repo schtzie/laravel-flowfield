@@ -17,6 +17,7 @@ jobs:
   lint:
     name: Code style & static analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout code
@@ -59,6 +60,7 @@ jobs:
   test:
     name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }} / ${{ matrix.stability || 'prefer-stable' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     strategy:
       fail-fast: false
@@ -198,6 +200,7 @@ jobs:
   integration:
     name: Integration (PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }} — MySQL, MariaDB, PostgreSQL, Redis)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     strategy:
       fail-fast: false
@@ -317,7 +320,7 @@ jobs:
           FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
           FLOWFIELD_IT_REDIS_PORT: 6379
           FLOWFIELD_IT_REDIS_DB: 15
-        run: composer test:integration
+        run: vendor/bin/phpunit --fail-on-skipped tests/Integration/ExternalServicesTest.php
 
       - name: Run MariaDB + Redis integration tests
         env:
@@ -330,7 +333,7 @@ jobs:
           FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
           FLOWFIELD_IT_REDIS_PORT: 6379
           FLOWFIELD_IT_REDIS_DB: 15
-        run: composer test:integration
+        run: vendor/bin/phpunit --fail-on-skipped tests/Integration/ExternalServicesTest.php
 
       - name: Run PostgreSQL + Redis integration tests
         env:
@@ -343,11 +346,12 @@ jobs:
           FLOWFIELD_IT_REDIS_HOST: 127.0.0.1
           FLOWFIELD_IT_REDIS_PORT: 6379
           FLOWFIELD_IT_REDIS_DB: 15
-        run: composer test:integration
+        run: vendor/bin/phpunit --fail-on-skipped tests/Integration/ExternalServicesTest.php
 
   integration-cache:
-    name: Integration Cache (PHP 8.4 / Laravel 13 - DynamoDB Local, MongoDB 8.0)
+    name: Integration Cache (PHP 8.4 / Laravel 13 - DynamoDB Local, MongoDB 8.0, PostgreSQL 18)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     services:
       dynamodb:
@@ -360,7 +364,20 @@ jobs:
         ports:
           - 27017:27017
         options: >-
-          --health-cmd="mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
+          --health-cmd="mongosh --quiet --eval 'quit(db.adminCommand({ ping: 1 }).ok ? 0 : 1)'"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: flowfield_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d flowfield_ci_test"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
@@ -375,24 +392,8 @@ jobs:
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
         with:
           php-version: "8.4"
-          extensions: mbstring, pdo, sqlite, pdo_sqlite, mongodb
+          extensions: mbstring, pdo, sqlite, pdo_sqlite, pdo_pgsql, mongodb
           coverage: none
-
-      - name: Wait for DynamoDB Local
-        run: |
-          php -r '
-            $deadline = time() + 30;
-            while (time() < $deadline) {
-                $fp = @stream_socket_client("tcp://127.0.0.1:8000", $errno, $errstr, 1);
-                if ($fp) {
-                    fclose($fp);
-                    exit(0);
-                }
-                usleep(250000);
-            }
-            fwrite(STDERR, "DynamoDB Local did not accept connections on 127.0.0.1:8000\n");
-            exit(1);
-          '
 
       - name: Get Composer cache directory
         id: composer-cache
@@ -420,8 +421,58 @@ jobs:
 
           composer update --prefer-dist --no-interaction --prefer-stable --with-all-dependencies --no-scripts
 
+      - name: Wait for DynamoDB Local
+        env:
+          FLOWFIELD_IT_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+          FLOWFIELD_IT_DYNAMODB_REGION: us-east-1
+          FLOWFIELD_IT_DYNAMODB_KEY: FLOWFIELDLOCAL
+          FLOWFIELD_IT_DYNAMODB_SECRET: FLOWFIELDSECRET
+          AWS_ACCESS_KEY_ID: FLOWFIELDLOCAL
+          AWS_SECRET_ACCESS_KEY: FLOWFIELDSECRET
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          unset AWS_PROFILE AWS_SESSION_TOKEN
+          php -r '
+            require "vendor/autoload.php";
+            $endpoint = getenv("FLOWFIELD_IT_DYNAMODB_ENDPOINT") ?: "http://127.0.0.1:8000";
+            $client = new Aws\DynamoDb\DynamoDbClient([
+                "version" => "latest",
+                "region" => getenv("FLOWFIELD_IT_DYNAMODB_REGION") ?: "us-east-1",
+                "endpoint" => $endpoint,
+                "credentials" => [
+                    "key" => getenv("FLOWFIELD_IT_DYNAMODB_KEY") ?: "FLOWFIELDLOCAL",
+                    "secret" => getenv("FLOWFIELD_IT_DYNAMODB_SECRET") ?: "FLOWFIELDSECRET",
+                ],
+                "http" => ["connect_timeout" => 1, "timeout" => 2],
+                "retries" => 0,
+            ]);
+            $deadline = time() + 30;
+            $attempts = 0;
+            $lastError = "";
+            while (time() < $deadline) {
+                $attempts++;
+                try {
+                    $client->listTables();
+                    echo "DynamoDB Local ready after {$attempts} attempt(s) at {$endpoint}\n";
+                    exit(0);
+                } catch (Throwable $e) {
+                    $lastError = $e->getMessage();
+                    usleep(250000);
+                }
+            }
+            fwrite(STDERR, "DynamoDB Local not ready at {$endpoint} after {$attempts} attempt(s): {$lastError}\n");
+            exit(1);
+          '
+
       - name: Run DynamoDB and MongoDB cache integration tests
         env:
+          FLOWFIELD_IT_DB_DRIVER: pgsql
+          FLOWFIELD_IT_DB_HOST: 127.0.0.1
+          FLOWFIELD_IT_DB_PORT: 5432
+          FLOWFIELD_IT_DB_DATABASE: flowfield_ci_test
+          FLOWFIELD_IT_DB_USERNAME: postgres
+          FLOWFIELD_IT_DB_PASSWORD: secret
           FLOWFIELD_IT_DYNAMODB: "1"
           FLOWFIELD_IT_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
           FLOWFIELD_IT_DYNAMODB_REGION: us-east-1
@@ -437,4 +488,4 @@ jobs:
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
           unset AWS_PROFILE AWS_SESSION_TOKEN
-          vendor/bin/phpunit tests/Integration/DynamoDbCacheTest.php tests/Integration/MongoDbCacheTest.php
+          vendor/bin/phpunit --fail-on-skipped tests/Integration/DynamoDbCacheTest.php tests/Integration/MongoDbCacheTest.php
