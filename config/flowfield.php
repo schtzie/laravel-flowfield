@@ -24,6 +24,14 @@ return [
         // Default TTL in seconds (null caches forever until invalidated).
         'ttl' => null,
 
+        // Optional TTL in seconds for root and entity epoch keys (null keeps
+        // rotated epochs forever; lazy atomic add() initialization still uses
+        // the 5-year cap so DynamoDB/Memcached/32-bit DatabaseStore stay safe).
+        // When set, must be a positive int (or digit string >= 1), clamped to
+        // 157680000 (5 years). Keep epoch_ttl >= max(value ttl) to avoid
+        // prematurely expiring epochs and orphaning still-live value keys.
+        'epoch_ttl' => env('FLOWFIELD_CACHE_EPOCH_TTL'),
+
         // How many cached values to fetch per trip during batch warm/checks.
         // Default 100 works safely on all drivers (DynamoDB max is 100; lower to 25-50 if throttled).
         // Redis/Memcached can go up to 500-1000 for very large warms over slow networks.
@@ -87,8 +95,9 @@ return [
     |
     | Caches FlowField values in a bounded per-process PHP array so repeated
     | reads of the same field within one request avoid hitting file, database,
-    | or network cache stores. Automatically cleared on invalidate, flush, and
-    | FlowFieldCache::resetMemoizedState() (call on Octane request boundaries).
+    | or network cache stores. Automatically cleared on invalidate, flush,
+    | Octane boundaries, queue worker lifecycle events, and manually via
+    | FlowFieldCache::flushL1() (or resetMemoizedState() to also clear metadata).
     |
     */
     'l1_cache' => env('FLOWFIELD_L1_CACHE', true),

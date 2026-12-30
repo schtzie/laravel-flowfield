@@ -6,6 +6,7 @@ use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 /**
  * Buffers and deduplicates FlowField cache invalidations triggered during bulk writes
@@ -19,13 +20,17 @@ class FlowFieldBatch
     /** @var array<string, array{class: class-string<Model>, id: int|string, connection: string|null, db: ConnectionInterface|null}> */
     protected static array $pending = [];
 
+    /** @var array<string, bool> */
+    protected static array $propagated = [];
+
     /** @var ?callable */
     protected static $flusher = null;
 
     /**
      * Execute a callback while buffering and deduplicating FlowField invalidations.
      *
-     * Supports nested calls and resets internal batch state even if the callback throws.
+     * Supports nested calls, resets internal batch state, and preserves any exception
+     * thrown by the callback even if flushing in finally also throws.
      *
      * @param  callable  $callback
      * @param  callable(string, int|string, ?string, ?ConnectionInterface): void|null  $flusher
@@ -38,14 +43,25 @@ class FlowFieldBatch
         }
 
         static::$depth++;
+        $callbackException = null;
 
         try {
             return $callback();
+        } catch (Throwable $e) {
+            $callbackException = $e;
+
+            throw $e;
         } finally {
             static::$depth--;
 
             if (static::$depth === 0) {
-                static::flushPending();
+                try {
+                    static::flushPending();
+                } catch (Throwable $flushException) {
+                    if ($callbackException === null) {
+                        throw $flushException;
+                    }
+                }
             }
         }
     }
@@ -61,10 +77,30 @@ class FlowFieldBatch
     }
 
     /**
+     * Mark a propagation target as already walked in the current defer() scope.
+     *
+     * @internal
+     *
+     * @param  string  $visitKey
+     * @return bool
+     */
+    public static function claimPropagation(string $visitKey): bool
+    {
+        if (isset(static::$propagated[$visitKey])) {
+            return false;
+        }
+
+        static::$propagated[$visitKey] = true;
+
+        return true;
+    }
+
+    /**
      * Record a target model and record ID for invalidation.
      *
      * Inside defer(), entries are deduplicated and flushed when the outermost scope exits.
      * Outside defer(), the target is invalidated immediately (or after commit on $db).
+     * Pure-relay InvalidatesFlowFields models are also accepted for ancestor propagation.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
@@ -77,24 +113,44 @@ class FlowFieldBatch
         int|string $id,
         ?string $connection = null,
         ?ConnectionInterface $db = null,
+        bool $propagate = true,
     ): void {
-        if (! FlowFieldCache::usesFlowFields($modelClass)) {
+        $hasFlowFields = FlowFieldCache::usesFlowFields($modelClass);
+        $canPropagate = FlowFieldCache::usesInvalidatesFlowFields($modelClass);
+
+        if (! $hasFlowFields && ! $canPropagate) {
             return;
         }
+
+        $effectiveConnection = $connection ?? static::resolveDefaultModelConnection($modelClass);
 
         if (static::isActive()) {
-            $key = $modelClass.':'.($connection ?? '').':'.$id;
-            static::$pending[$key] = [
-                'class' => $modelClass,
-                'id' => $id,
-                'connection' => $connection,
-                'db' => $db,
-            ];
+            if ($hasFlowFields) {
+                $key = $modelClass.':'.($effectiveConnection ?? '').':'.$id;
+                static::$pending[$key] = [
+                    'class' => $modelClass,
+                    'id' => $id,
+                    'connection' => $effectiveConnection,
+                    'db' => $db,
+                ];
+            }
+
+            if ($propagate && $canPropagate) {
+                static::propagateRelayTargets($modelClass, $id, $effectiveConnection, $db);
+            }
 
             return;
         }
 
-        static::dispatchInvalidation($modelClass, $id, $connection, $db);
+        if ($hasFlowFields) {
+            static::dispatchInvalidation($modelClass, $id, $effectiveConnection, $db);
+        }
+
+        if ($propagate && $canPropagate) {
+            static::defer(static function () use ($modelClass, $id, $effectiveConnection, $db): void {
+                static::propagateRelayTargets($modelClass, $id, $effectiveConnection, $db);
+            });
+        }
     }
 
     /**
@@ -112,27 +168,16 @@ class FlowFieldBatch
         ?string $connection = null,
         ?ConnectionInterface $db = null,
     ): void {
-        if (! FlowFieldCache::usesFlowFields($modelClass)) {
+        if (! FlowFieldCache::usesFlowFields($modelClass) && ! FlowFieldCache::usesInvalidatesFlowFields($modelClass)) {
             return;
         }
 
-        $uniqueIds = [];
-        $seen = [];
-
-        foreach ($ids as $id) {
-            if (! is_int($id) && ! is_string($id)) {
-                continue;
-            }
-
-            $dedupeKey = (string) $id;
-
-            if (isset($seen[$dedupeKey])) {
-                continue;
-            }
-
-            $seen[$dedupeKey] = true;
-            $uniqueIds[] = $id;
-        }
+        $uniqueIds = FlowFieldCalculator::dedupeScalarKeys(
+            array_values(array_filter(
+                is_array($ids) ? $ids : iterator_to_array($ids, false),
+                static fn (mixed $id): bool => is_int($id) || is_string($id),
+            ))
+        );
 
         if (empty($uniqueIds)) {
             return;
@@ -154,7 +199,8 @@ class FlowFieldBatch
     }
 
     /**
-     * Reset batch depth, queued invalidations, and custom flusher (useful for Octane or tests).
+     * Reset batch depth, queued invalidations, propagation dedup set, and custom flusher
+     * (useful for Octane, queue workers, or tests).
      *
      * @return void
      */
@@ -162,6 +208,7 @@ class FlowFieldBatch
     {
         static::$depth = 0;
         static::$pending = [];
+        static::$propagated = [];
         static::$flusher = null;
     }
 
@@ -176,6 +223,7 @@ class FlowFieldBatch
         $flusher = static::$flusher;
 
         static::$pending = [];
+        static::$propagated = [];
         static::$flusher = null;
 
         if ($flusher !== null) {
@@ -188,17 +236,22 @@ class FlowFieldBatch
 
         /** @var array<string, array{class: class-string<Model>, connection: string|null, db: ConnectionInterface|null, ids: array<int, int|string>}> $groups */
         $groups = [];
+        $defaultConnection = config('database.default');
+        $defaultConnStr = is_string($defaultConnection) ? $defaultConnection : null;
 
         foreach ($entries as $entry) {
+            $effectiveConnection = $entry['connection']
+                ?? static::resolveDefaultModelConnection($entry['class'])
+                ?? $defaultConnStr;
             $dbGroupKey = $entry['db'] !== null
                 ? 'obj:'.spl_object_id($entry['db'])
-                : 'conn:'.($entry['connection'] ?? '');
-            $groupKey = $dbGroupKey."\0".$entry['class']."\0".($entry['connection'] ?? '');
+                : 'conn:'.($effectiveConnection ?? '');
+            $groupKey = $dbGroupKey."\0".$entry['class']."\0".($effectiveConnection ?? '');
 
             if (! isset($groups[$groupKey])) {
                 $groups[$groupKey] = [
                     'class' => $entry['class'],
-                    'connection' => $entry['connection'],
+                    'connection' => $effectiveConnection,
                     'db' => $entry['db'],
                     'ids' => [],
                 ];
@@ -211,12 +264,17 @@ class FlowFieldBatch
             $modelClass = $group['class'];
             $connection = $group['connection'];
             $conn = $group['db'] ?? DB::connection($connection);
-            $ids = array_values(array_unique($group['ids'], SORT_REGULAR));
+            $ids = FlowFieldCalculator::dedupeScalarKeys($group['ids']);
 
             $conn->afterCommit(static function () use ($modelClass, $ids, $connection): void {
+                if (! FlowFieldCache::usesFlowFields($modelClass)) {
+                    return;
+                }
+
                 FlowFieldCache::invalidateMany($modelClass, $ids, $connection);
 
-                if (! (bool) config('flowfield.auto_warm', false)) {
+                // Short-circuit auto_warm when invalidation already failed under fail_open.
+                if (FlowFieldCache::lastOperationFailed() || ! (bool) config('flowfield.auto_warm', false)) {
                     return;
                 }
 
@@ -241,6 +299,54 @@ class FlowFieldBatch
     }
 
     /**
+     * Propagate direct/multi-hop parent targets for a pure-relay or InvalidatesFlowFields model
+     * recorded via FlowFieldBatch::record() / recordMany().
+     *
+     * @param  class-string<Model>  $modelClass
+     * @param  int|string  $id
+     * @param  ?string  $connection
+     * @param  ?ConnectionInterface  $db
+     * @return void
+     */
+    protected static function propagateRelayTargets(
+        string $modelClass,
+        int|string $id,
+        ?string $connection,
+        ?ConnectionInterface $db,
+    ): void {
+        $rawMaxDepth = config('flowfield.max_invalidation_depth', 5);
+        $maxDepth = max(0, is_numeric($rawMaxDepth) ? (int) $rawMaxDepth : 5);
+
+        if ($maxDepth === 0) {
+            return;
+        }
+
+        $instance = new $modelClass;
+        if ($connection !== null) {
+            $instance->setConnection($connection);
+        }
+
+        if (! method_exists($instance, 'propagateAncestorsFromBatch')) {
+            return;
+        }
+
+        $instance->propagateAncestorsFromBatch($modelClass, $id, $connection, $db ?? DB::connection($connection), 1);
+    }
+
+    /**
+     * Resolve a model class's declared default connection name or null.
+     *
+     * @param  class-string<Model>  $modelClass
+     * @return ?string
+     */
+    protected static function resolveDefaultModelConnection(string $modelClass): ?string
+    {
+        $conn = (new $modelClass)->getConnectionName();
+
+        return is_string($conn) ? $conn : null;
+    }
+
+    /**
      * Schedule a single cache invalidation (and optional auto_warm) after the connection commits.
      *
      * @param  class-string<Model>  $modelClass
@@ -258,14 +364,22 @@ class FlowFieldBatch
         $conn = $db ?? DB::connection($connection);
 
         $conn->afterCommit(static function () use ($modelClass, $id, $connection): void {
+            if (! FlowFieldCache::usesFlowFields($modelClass)) {
+                return;
+            }
+
             FlowFieldCache::invalidateAll($modelClass, $id, $connection);
 
-            if (config('flowfield.auto_warm', false)) {
-                $parent = $modelClass::find($id);
+            if (FlowFieldCache::lastOperationFailed() || ! config('flowfield.auto_warm', false)) {
+                return;
+            }
 
-                if ($parent instanceof Model) {
-                    FlowFieldCache::warm($parent);
-                }
+            $parent = $connection !== null
+                ? $modelClass::on($connection)->find($id)
+                : $modelClass::find($id);
+
+            if ($parent instanceof Model) {
+                FlowFieldCache::warm($parent);
             }
         });
     }

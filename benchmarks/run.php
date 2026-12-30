@@ -1627,6 +1627,15 @@ try {
         $concCustomers = BenchCustomer::orderBy('id')->limit($readCustCount)->get();
         $concCustomerIds = $concCustomers->pluck('id')->all();
         FlowFieldCache::warmBatch($concCustomers, ['balance', 'entry_count'], false);
+
+        // Precompute exact expected values before forking so children verify numeric parity.
+        $expectedConcValues = [];
+        foreach ($concCustomers as $cc) {
+            $expectedConcValues[$cc->id] = [
+                'balance' => (float) FlowFieldCache::get($cc, 'balance'),
+                'entry_count' => (int) FlowFieldCache::get($cc, 'entry_count'),
+            ];
+        }
         FlowFieldCache::resetMemoizedState();
 
         // Close shared DB & Redis sockets before fork so children never share file descriptors.
@@ -1659,6 +1668,7 @@ try {
                 try {
                     FlowFieldCache::resetMemoizedState();
                     $workerDb = DB::connection('bench');
+                    $workerDb->enableQueryLog();
                     $workerDb->flushQueryLog();
                     $workerModels = BenchCustomer::whereIn('id', $concCustomerIds)->orderBy('id')->get();
                     $workerDb->flushQueryLog();
@@ -1668,7 +1678,13 @@ try {
                         $bal = $wm->balance;
                         $cnt = $wm->entry_count;
                         $workerSamples[] = (hrtime(true) - $t0) / 1_000_000;
-                        if ($bal === null || $cnt === null) {
+                        $expected = $expectedConcValues[$wm->id] ?? null;
+                        if ($expected === null
+                            || $bal === null
+                            || $cnt === null
+                            || abs((float) $bal - $expected['balance']) > 0.0001
+                            || (int) $cnt !== $expected['entry_count']
+                        ) {
                             $workerErrors++;
                         }
                     }

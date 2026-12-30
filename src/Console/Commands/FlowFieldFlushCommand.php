@@ -58,21 +58,43 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
         /** @var Model $instance */
         $instance = new $modelClass;
         $keyName = $instance->getKeyName();
+        $connection = $instance->getConnectionName();
+        $connectionName = is_string($connection) ? $connection : null;
 
         /** @var Builder<Model> $query */
         $query = $instance->newQuery();
-        $query->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass): void {
+        $query->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass, $connectionName): bool {
+            $ids = [];
+
             foreach ($records as $record) {
                 if (! $record instanceof Model) {
                     continue;
                 }
 
                 $key = $record->getKey();
-                $connection = $record->getConnectionName();
                 if (is_int($key) || is_string($key)) {
-                    FlowFieldCache::invalidateAll($modelClass, $key, is_string($connection) ? $connection : null);
+                    $ids[] = $key;
                 }
             }
+
+            if ($ids === []) {
+                return true;
+            }
+
+            // Read-only existence check avoids minting permanent epochs for uncached cold rows.
+            $existingIds = FlowFieldCache::filterExistingEpochIds($modelClass, $ids, $connectionName);
+
+            if ($existingIds === null) {
+                return false;
+            }
+
+            if ($existingIds === []) {
+                return true;
+            }
+
+            FlowFieldCache::invalidateMany($modelClass, $existingIds, $connectionName);
+
+            return ! FlowFieldCache::lastOperationFailed();
         });
 
         $this->info("Flushed all FlowField caches for {$modelClass}.");

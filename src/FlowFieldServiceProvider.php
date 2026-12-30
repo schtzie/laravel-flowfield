@@ -45,6 +45,7 @@ class FlowFieldServiceProvider extends ServiceProvider
         }
 
         $this->registerOctaneListeners();
+        $this->registerQueueListeners();
     }
 
     /**
@@ -59,6 +60,31 @@ class FlowFieldServiceProvider extends ServiceProvider
             'Laravel\Octane\Events\TaskReceived',
             'Laravel\Octane\Events\TickReceived',
             'Laravel\Octane\Events\OperationTerminated',
+        ];
+
+        $dispatcher = $this->app->make(Dispatcher::class);
+
+        foreach ($events as $event) {
+            if (class_exists($event)) {
+                $dispatcher->listen($event, ResetFlowFieldState::class);
+            }
+        }
+    }
+
+    /**
+     * Register ResetFlowFieldState on Laravel Queue lifecycle events so long-lived
+     * queue workers and Horizon supervisors never leak stale L1 state across jobs.
+     *
+     * @return void
+     */
+    protected function registerQueueListeners(): void
+    {
+        $events = [
+            'Illuminate\Queue\Events\Looping',
+            'Illuminate\Queue\Events\JobProcessing',
+            'Illuminate\Queue\Events\JobProcessed',
+            'Illuminate\Queue\Events\JobFailed',
+            'Illuminate\Queue\Events\JobExceptionOccurred',
         ];
 
         $dispatcher = $this->app->make(Dispatcher::class);

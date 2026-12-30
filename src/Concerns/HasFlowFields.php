@@ -2,14 +2,19 @@
 
 namespace Schtzie\FlowField\Concerns;
 
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use ReflectionClass;
@@ -30,13 +35,18 @@ trait HasFlowFields
     protected static array $flowFieldRegistry = [];
 
     /**
-     * Populate the per-class FlowField definition registry when the model boots.
+     * Populate the per-class FlowField definition registry when the model boots
+     * and register lightweight self-invalidation for BelongsTo/MorphTo FlowFields.
      *
      * @return void
      */
     public static function bootHasFlowFields(): void
     {
         static::resolveFlowFieldDefinitions();
+
+        static::updated(static function (Model $model): void {
+            $model->invalidateLocalRelationFlowFieldsOnUpdate();
+        });
     }
 
     /**
@@ -67,12 +77,14 @@ trait HasFlowFields
      */
     public function calcFlowFields(string ...$fields): static
     {
+        $this->requireFlowFieldKey();
+
         $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
         $selected = [];
 
         foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field]) && FlowFieldCache::resolveTtl($definitions[$field]->ttl) !== 0) {
-                $selected[$field] = $definitions[$field];
+                $selected[] = $field;
             }
         }
 
@@ -80,33 +92,44 @@ trait HasFlowFields
             return $this;
         }
 
-        $values = FlowFieldCalculator::calculateMany($this, $selected);
-
-        foreach ($selected as $field => $definition) {
-            FlowFieldCache::put($this, $definition->getCacheKeyName(), $values[$field], $definition->ttl);
-        }
+        FlowFieldCache::warm($this, $selected);
 
         return $this;
     }
 
     /**
-     * Invalidate cached values for the given FlowFields (or all declared fields when omitted).
+     * Invalidate cached values for the given FlowFields (or all declared fields in O(1) when omitted).
      *
      * @param  string  ...$fields
      * @return static
      */
     public function flushFlowFields(string ...$fields): static
     {
-        $definitions = static::getFlowFieldDefinitions();
+        $key = $this->requireFlowFieldKey();
+        $connection = $this->getConnectionName() ?? config('database.default', 'default');
+        $connectionName = is_string($connection) ? $connection : null;
 
-        foreach ($this->resolveFieldList($definitions, $fields) as $field) {
+        if ($fields === []) {
+            FlowFieldCache::invalidateAll(static::class, $key, $connectionName);
+
+            return $this;
+        }
+
+        $definitions = static::getFlowFieldDefinitions();
+        FlowFieldCache::resetLastOperationFailure();
+
+        foreach ($fields as $field) {
             if (isset($definitions[$field])) {
                 FlowFieldCache::invalidate(
                     static::class,
-                    $this->getKey(),
+                    $key,
                     $definitions[$field]->getCacheKeyName(),
-                    $this->getConnectionName() ?? config('database.default', 'default'),
+                    $connectionName,
                 );
+
+                if (FlowFieldCache::lastOperationFailed()) {
+                    break;
+                }
             }
         }
 
@@ -114,7 +137,7 @@ trait HasFlowFields
     }
 
     /**
-     * Return all or specified FlowField values as an associative array using normal cache lookup semantics.
+     * Return all or specified FlowField values as an associative array using batched cache lookup.
      *
      * @param  string  ...$fields
      * @return array<string, mixed>
@@ -122,15 +145,99 @@ trait HasFlowFields
     public function getFlowFieldValues(string ...$fields): array
     {
         $definitions = static::getFlowFieldDefinitions();
-        $values = [];
+        $selected = [];
 
         foreach ($this->resolveFieldList($definitions, $fields) as $field) {
             if (isset($definitions[$field])) {
-                $values[$field] = $this->getAttribute($field);
+                $selected[$field] = $definitions[$field];
             }
         }
 
-        return $values;
+        if ($selected === []) {
+            return [];
+        }
+
+        return FlowFieldCache::rememberMany($this, $selected);
+    }
+
+    /**
+     * Ensure the model has a persisted int|string primary key before cache/SQL operations.
+     *
+     * @return int|string
+     */
+    private function requireFlowFieldKey(): int|string
+    {
+        $key = $this->getKey();
+
+        if (! is_int($key) && ! is_string($key)) {
+            throw new InvalidArgumentException(
+                'FlowField cache requires a persisted model with a non-null int|string primary key for '.static::class.'.'
+            );
+        }
+
+        return $key;
+    }
+
+    /**
+     * Invalidate local BelongsTo/MorphTo FlowFields on this model when its own FK or morph-type column changes.
+     *
+     * @return void
+     */
+    protected function invalidateLocalRelationFlowFieldsOnUpdate(): void
+    {
+        $changes = $this->getChanges();
+
+        if ($changes === []) {
+            return;
+        }
+
+        $key = $this->getKey();
+
+        if (! is_int($key) && ! is_string($key)) {
+            return;
+        }
+
+        $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
+        $affectedKeys = [];
+
+        foreach ($definitions as $definition) {
+            if (FlowFieldCache::resolveTtl($definition->ttl) === 0 || ! method_exists($this, $definition->relation)) {
+                continue;
+            }
+
+            $relation = Relation::noConstraints(fn () => $this->{$definition->relation}());
+
+            if (! $relation instanceof BelongsTo) {
+                continue;
+            }
+
+            $fkChanged = $this->wasChanged($relation->getForeignKeyName());
+            $typeChanged = $relation instanceof MorphTo && $this->wasChanged($relation->getMorphType());
+
+            if ($fkChanged || $typeChanged) {
+                $affectedKeys[] = $definition->getCacheKeyName();
+            }
+        }
+
+        if ($affectedKeys === []) {
+            return;
+        }
+
+        $connectionName = $this->getConnectionName() ?? config('database.default', 'default');
+        $connStr = is_string($connectionName) ? $connectionName : null;
+        $modelClass = static::class;
+
+        $this->getConnection()->afterCommit(static function () use ($modelClass, $key, $affectedKeys, $connStr): void {
+            FlowFieldCache::resetLastOperationFailure();
+
+            foreach ($affectedKeys as $cacheKeyName) {
+                FlowFieldCache::invalidate($modelClass, $key, $cacheKeyName, $connStr);
+
+                if (FlowFieldCache::lastOperationFailed()) {
+                    break;
+                }
+            }
+        });
     }
 
     /**
@@ -285,7 +392,7 @@ trait HasFlowFields
         $this->assertValidOrderByStrategy($strategy);
         $isExplicitJoin = $explicitStrategy === 'join';
 
-        $parent = new static;
+        $parent = $query->getModel();
         $relation = Relation::noConstraints(fn () => $parent->{$definition->relation}());
 
         $isJoinSupportedRelation = $relation instanceof HasOneOrMany
@@ -305,6 +412,8 @@ trait HasFlowFields
             }
         }
 
+        $isSelfReferencing = false;
+
         if ($relation instanceof HasOneOrMany) {
             $related = $relation->getRelated();
             $relatedTable = $related->getTable();
@@ -314,7 +423,17 @@ trait HasFlowFields
             $subQuery = $relation->getQuery();
 
             if ($relatedTable === $parentTable) {
+                $isSelfReferencing = true;
                 $subTable = 'ff_'.$relatedTable;
+                $this->rewriteWheresForAlias($subQuery->getQuery()->wheres, $relatedTable, $subTable);
+
+                if (in_array(SoftDeletes::class, class_uses_recursive($related), true)
+                    && ! in_array(SoftDeletingScope::class, $subQuery->removedScopes(), true)
+                ) {
+                    $subQuery->withoutGlobalScope(SoftDeletingScope::class);
+                    $subQuery->whereNull("{$subTable}.".$related->getDeletedAtColumn());
+                }
+
                 $subQuery->from("{$relatedTable} as {$subTable}");
                 $subQuery->whereColumn("{$subTable}.{$foreignKey}", "{$parentTable}.{$localKey}");
                 $morphPrefix = "{$subTable}.";
@@ -360,9 +479,106 @@ trait HasFlowFields
         }
 
         $this->applyOrderBySubquerySelect($subQuery, $definition, $subTable, $relation->getRelated()->getKeyName());
-        $definition->applyWhere($subQuery);
+
+        if ($isSelfReferencing && ! empty($definition->where)) {
+            $qualifiedWhere = $this->qualifyWhereKeysForAlias($definition->where, $relation->getRelated()->getTable(), $subTable);
+            $aliasedDef = new FlowFieldDefinition(
+                name: $definition->name,
+                method: $definition->method,
+                relation: $definition->relation,
+                column: $definition->column,
+                where: $qualifiedWhere,
+                ttl: $definition->ttl,
+                cacheKey: $definition->cacheKey,
+                distinct: $definition->distinct,
+                ofMany: $definition->ofMany,
+                orderByStrategy: $definition->orderByStrategy,
+            );
+            $aliasedDef->applyWhere($subQuery);
+        } else {
+            $definition->applyWhere($subQuery);
+        }
 
         return $query->orderBy($subQuery, $direction);
+    }
+
+    /**
+     * Rewrite table-qualified or bare column references in existing where clauses
+     * to target the aliased table in self-referencing subqueries.
+     *
+     * @param  array<int, array<string, mixed>>  $wheres
+     * @param  string  $relatedTable
+     * @param  string  $subTable
+     * @return void
+     */
+    private function rewriteWheresForAlias(array &$wheres, string $relatedTable, string $subTable): void
+    {
+        foreach ($wheres as &$where) {
+            if (($where['type'] ?? null) === 'Nested' && isset($where['query']) && is_object($where['query']) && property_exists($where['query'], 'wheres') && is_array($where['query']->wheres)) {
+                $this->rewriteWheresForAlias($where['query']->wheres, $relatedTable, $subTable);
+
+                continue;
+            }
+
+            if (isset($where['column']) && is_string($where['column'])) {
+                $where['column'] = $this->rewriteColumnForAlias($where['column'], $relatedTable, $subTable);
+            }
+        }
+        unset($where);
+    }
+
+    /**
+     * Qualify a where array's keys against $subTable, handling JSON 'col->path' selectors.
+     *
+     * @param  array<string, mixed>  $where
+     * @param  string  $relatedTable
+     * @param  string  $subTable
+     * @return array<string, mixed>
+     */
+    private function qualifyWhereKeysForAlias(array $where, string $relatedTable, string $subTable): array
+    {
+        $qualified = [];
+
+        foreach ($where as $column => $value) {
+            $key = is_string($column)
+                ? $this->rewriteColumnForAlias($column, $relatedTable, $subTable)
+                : $column;
+            $qualified[$key] = $value;
+        }
+
+        return $qualified;
+    }
+
+    /**
+     * Rewrite a single column or JSON selector to reference the aliased self-join table.
+     *
+     * @param  string  $column
+     * @param  string  $relatedTable
+     * @param  string  $subTable
+     * @return string
+     */
+    private function rewriteColumnForAlias(string $column, string $relatedTable, string $subTable): string
+    {
+        $jsonSuffix = '';
+        $baseCol = $column;
+
+        if (str_contains($column, '->')) {
+            $arrowPos = strpos($column, '->');
+            if ($arrowPos !== false) {
+                $baseCol = substr($column, 0, $arrowPos);
+                $jsonSuffix = substr($column, $arrowPos);
+            }
+        }
+
+        if (str_starts_with($baseCol, $relatedTable.'.')) {
+            return $subTable.'.'.substr($baseCol, strlen($relatedTable) + 1).$jsonSuffix;
+        }
+
+        if (str_contains($baseCol, '.')) {
+            return $column;
+        }
+
+        return $subTable.'.'.$baseCol.$jsonSuffix;
     }
 
     /**
@@ -445,6 +661,7 @@ trait HasFlowFields
         $grammar = $aggQuery->getQuery()->getGrammar();
 
         $definition->applyWhere($aggQuery);
+        $aggQuery->reorder();
 
         $expr = FlowFieldCalculator::buildAggregateFragment($definition, $grammar, $relatedTable, true);
         $aggSub = $aggQuery->toBase()
@@ -452,10 +669,10 @@ trait HasFlowFields
             ->selectRaw($grammar->wrap($groupKey)." as __ff_fk, {$expr} as __ff_val")
             ->groupBy($groupKey);
 
-        $joinAlias = '__ff_agg';
+        $joinAlias = $this->resolveUniqueJoinAlias($query);
         $dir = $this->assertValidOrderByDirection($direction);
 
-        if ($query->getQuery()->columns === null) {
+        if ($query->getQuery()->columns === null || $query->getQuery()->columns === ['*']) {
             $query->select("{$parentTable}.*");
         }
 
@@ -470,6 +687,46 @@ trait HasFlowFields
         };
 
         return $query->orderByRaw($orderExpr);
+    }
+
+    /**
+     * Pick a unique derived-table alias (__ff_agg, __ff_agg_2, ...) that does not
+     * collide with existing joins on the query.
+     *
+     * @param  Builder<static>  $query
+     * @return string
+     */
+    private function resolveUniqueJoinAlias(Builder $query): string
+    {
+        $existing = [];
+        $grammar = $query->getQuery()->getGrammar();
+
+        foreach ($query->getQuery()->joins ?? [] as $join) {
+            $table = $join->table instanceof Expression
+                ? $join->table->getValue($grammar)
+                : $join->table;
+
+            if (! is_string($table)) {
+                continue;
+            }
+
+            if (preg_match('/\s+as\s+([^\s]+)$/i', $table, $matches) === 1) {
+                $existing[strtolower(trim($matches[1], '"`[]'))] = true;
+            } else {
+                $existing[strtolower(trim($table, '"`[]'))] = true;
+            }
+        }
+
+        if (! isset($existing['__ff_agg'])) {
+            return '__ff_agg';
+        }
+
+        $suffix = 2;
+        while (isset($existing["__ff_agg_{$suffix}"])) {
+            $suffix++;
+        }
+
+        return "__ff_agg_{$suffix}";
     }
 
     /**
@@ -496,6 +753,7 @@ trait HasFlowFields
             $subQuery->select(FlowFieldCalculator::qualifyColumn($definition->column, $subTable))->limit(1);
 
             if ($definition->ofMany !== null) {
+                $subQuery->reorder();
                 $columns = FlowFieldCalculator::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
 
                 foreach ($columns as $orderCol => $agg) {
@@ -510,6 +768,7 @@ trait HasFlowFields
             return;
         }
 
+        $subQuery->reorder();
         $subQuery->selectRaw(
             FlowFieldCalculator::buildAggregateFragment($definition, $subQuery->getQuery()->getGrammar(), $subTable, true)
         );

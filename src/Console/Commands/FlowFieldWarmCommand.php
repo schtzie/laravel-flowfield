@@ -32,12 +32,20 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
     {
         $rawField = $this->option('field');
         $field = is_string($rawField) ? $rawField : null;
+        $rawModel = $this->argument('model');
+        $modelClass = is_string($rawModel) ? $rawModel : null;
         $onlyMissing = (bool) $this->option('missing');
         $rawChunk = $this->option('chunk');
         $chunk = $this->parsePositiveInt($rawChunk);
 
         if ($chunk === null) {
             $this->error('Option --chunk must be a positive integer.');
+
+            return self::FAILURE;
+        }
+
+        if ($field !== null && $field !== '' && ($modelClass === null || $modelClass === '')) {
+            $this->error('You must specify a model when using --field.');
 
             return self::FAILURE;
         }
@@ -105,6 +113,21 @@ class FlowFieldWarmCommand extends BaseFlowFieldCommand
 
             if (FlowFieldCache::resolveTtl($definitions[$field]->ttl) === 0) {
                 $this->info("Skipped no-cache FlowField '{$field}' (ttl: 0) on {$modelClass}.");
+
+                return self::SUCCESS;
+            }
+        } else {
+            $hasCacheable = false;
+            foreach ($definitions as $definition) {
+                if (FlowFieldCache::resolveTtl($definition->ttl) !== 0) {
+                    $hasCacheable = true;
+
+                    break;
+                }
+            }
+
+            if (! $hasCacheable) {
+                $this->info("Skipped {$modelClass}: no cacheable FlowFields declared.");
 
                 return self::SUCCESS;
             }

@@ -43,6 +43,9 @@ jobs:
           restore-keys: |
             composer-lint-php8.4-
 
+      - name: Validate composer.json
+        run: composer validate --strict
+
       - name: Install dependencies
         run: composer update --prefer-dist --no-interaction --prefer-stable --no-scripts
 
@@ -52,8 +55,8 @@ jobs:
       - name: Run static analysis
         run: composer analyse
 
-      # Keep non-blocking while deprecated EOL Laravel 10/11 remain supported in v1.3.x; make blocking in v2.0.0.
-      - name: Audit dependencies (non-blocking)
+      # Advisory while v1.3.x keeps EOL Laravel 10/11 constraints; tighten to blocking in v2.0.0 once 10/11 are dropped.
+      - name: Audit dependencies (advisory)
         continue-on-error: true
         run: composer audit --no-interaction
 

@@ -2,6 +2,8 @@
 
 namespace Schtzie\FlowField\Support;
 
+use Illuminate\Database\Connection;
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -14,7 +16,9 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Grammar;
+use Illuminate\Database\MySqlConnection;
 use InvalidArgumentException;
+use ReflectionClass;
 
 /**
  * Executes aggregate, lookup, and inline ofMany queries for a FlowFieldDefinition
@@ -23,6 +27,14 @@ use InvalidArgumentException;
 class FlowFieldCalculator
 {
     private const COLUMN_IDENTIFIER_REGEX = '/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/';
+
+    private const WHERE_IN_CHUNK_SIZE = 500;
+
+    /** @var array<string, bool> */
+    protected static array $concreteModelCache = [];
+
+    /** @var array<string, bool> */
+    protected static array $windowSupportCache = [];
 
     /**
      * Evaluate a FlowFieldDefinition against the parent model and return its raw query result.
@@ -52,7 +64,7 @@ class FlowFieldCalculator
             'sum' => $definition->distinct && $definition->column !== '*'
                 ? $query->distinct()->sum($definition->column)
                 : $query->sum($definition->column),
-            'count' => $definition->distinct
+            'count' => $definition->distinct && $definition->column !== '*'
                 ? $query->distinct()->count($definition->column)
                 : $query->count($definition->column),
             'avg', 'average' => $definition->distinct && $definition->column !== '*'
@@ -105,12 +117,15 @@ class FlowFieldCalculator
             }
 
             $first->applyWhere($query);
+            $query->reorder();
             $grammar = $query->getQuery()->getGrammar();
+            $related = $query->getRelated();
+            $tablePrefix = $related instanceof Model ? $related->getTable() : null;
 
             $selects = [];
             foreach ($group as $idx => $def) {
                 $alias = "__ff_{$idx}";
-                $selects[] = static::buildAggregateFragment($def, $grammar)." as {$alias}";
+                $selects[] = static::buildAggregateFragment($def, $grammar, $tablePrefix)." as {$alias}";
             }
 
             $row = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->first();
@@ -129,7 +144,8 @@ class FlowFieldCalculator
      * Compute FlowFieldDefinitions across a batch of same-class parent models using
      * grouped WHERE key IN (...) GROUP BY key queries for compatible HasOneOrMany,
      * MorphOneOrMany, BelongsToMany (including MorphToMany/MorphedByMany),
-     * HasManyThrough, and HasOneThrough aggregates.
+     * HasManyThrough, HasOneThrough, and MorphTo aggregates, plus window-function
+     * batching for ofMany lookups and IN-clause batching for BelongsTo lookups.
      *
      * @param  array<int, Model>  $models
      * @param  array<string, FlowFieldDefinition>  $definitions
@@ -152,12 +168,36 @@ class FlowFieldCalculator
             return $results;
         }
 
-        $sample = $models[0];
-        [$groups, $fallbacks] = static::groupDefinitions($definitions);
+        $firstKey = array_key_first($models);
+        if ($firstKey === null) {
+            return $results;
+        }
+
+        $sample = $models[$firstKey];
+        $probe = new ($sample::class);
+        $sampleConn = $sample->getConnectionName();
+        if ($sampleConn !== null) {
+            $probe->setConnection($sampleConn);
+        }
+
+        [$groups, $singles] = static::groupDefinitions($definitions);
+        $fallbacks = [];
+
+        foreach ($singles as $name => $def) {
+            if ($def->ofMany !== null && static::calculateOfManyBatch($models, $probe, $def, $results)) {
+                continue;
+            }
+
+            if ($def->method === 'lookup' && $def->ofMany === null && static::calculateBelongsToLookupBatch($models, $probe, $def, $results)) {
+                continue;
+            }
+
+            $fallbacks[$name] = $def;
+        }
 
         foreach ($groups as $group) {
             $first = $group[0];
-            $relation = Relation::noConstraints(fn () => static::resolveRelation($sample, $first->relation));
+            $relation = Relation::noConstraints(fn () => static::resolveRelation($probe, $first->relation));
 
             if ($relation instanceof MorphTo) {
                 static::calculateMorphToBatchGroup($models, $relation, $group, $results);
@@ -197,29 +237,38 @@ class FlowFieldCalculator
                 }
             }
 
-            $parentKeys = array_values(array_unique($parentKeys, SORT_REGULAR));
+            $parentKeys = static::dedupeScalarKeys($parentKeys);
 
             if (empty($parentKeys)) {
                 continue;
             }
 
             $grammar = $query->getQuery()->getGrammar();
+            $relatedTable = $relation->getRelated()->getTable();
 
-            $query->whereIn($groupKey, $parentKeys);
             $first->applyWhere($query);
+            $query->reorder();
 
             $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
             foreach ($group as $idx => $def) {
-                $selects[] = static::buildAggregateFragment($def, $grammar)." as __ff_{$idx}";
+                $selects[] = static::buildAggregateFragment($def, $grammar, $relatedTable)." as __ff_{$idx}";
             }
 
-            $rows = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->groupBy($groupKey)->get();
             $mapped = [];
+            foreach (array_chunk($parentKeys, self::WHERE_IN_CHUNK_SIZE) as $chunk) {
+                $chunkQuery = clone $query;
+                $chunkQuery->whereIn($groupKey, $chunk);
+                $rows = $chunkQuery->toBase()
+                    ->select([])
+                    ->selectRaw(implode(', ', $selects))
+                    ->groupBy($groupKey)
+                    ->get();
 
-            foreach ($rows as $row) {
-                $fk = $row->__ff_fk;
-                if (is_int($fk) || is_string($fk)) {
-                    $mapped[(string) $fk] = $row;
+                foreach ($rows as $row) {
+                    $fk = $row->__ff_fk;
+                    if (is_int($fk) || is_string($fk)) {
+                        $mapped[(string) $fk] = $row;
+                    }
                 }
             }
 
@@ -251,6 +300,322 @@ class FlowFieldCalculator
         }
 
         return $results;
+    }
+
+    /**
+     * Batch a HasOneOrMany / MorphOneOrMany ofMany lookup using ROW_NUMBER() OVER (...)
+     * with portable NULLS LAST semantics, returning false when the driver/version or
+     * relation shape requires falling back to per-model calculation.
+     *
+     * @param  array<int, Model>  $models
+     * @param  Model  $probe
+     * @param  FlowFieldDefinition  $definition
+     * @param  array<string, array<string, mixed>>  $results
+     * @return bool
+     */
+    protected static function calculateOfManyBatch(
+        array $models,
+        Model $probe,
+        FlowFieldDefinition $definition,
+        array &$results,
+    ): bool {
+        if ($definition->method !== 'lookup' || $definition->ofMany === null || $definition->column === '*') {
+            return false;
+        }
+
+        if (! preg_match(self::COLUMN_IDENTIFIER_REGEX, $definition->column)) {
+            return false;
+        }
+
+        $relation = Relation::noConstraints(fn () => static::resolveRelation($probe, $definition->relation));
+
+        if (! $relation instanceof HasOneOrMany) {
+            return false;
+        }
+
+        $related = $relation->getRelated();
+        $keyName = $related->getKeyName();
+
+        if (! is_string($keyName) || $keyName === '') {
+            return false;
+        }
+
+        $inner = $relation->getQuery();
+        $base = $inner->getQuery();
+
+        // Complex query shapes cannot be flattened safely into ROW_NUMBER() without changing semantics.
+        if (! empty($base->limit)
+            || ! empty($base->offset)
+            || ! empty($base->groups)
+            || ! empty($base->havings)
+            || ! empty($base->unions)
+            || ! empty($base->distinct)
+        ) {
+            return false;
+        }
+
+        $connection = $inner->getConnection();
+        if (! $connection instanceof Connection || ! static::supportsWindowFunctions($connection)) {
+            return false;
+        }
+
+        $relatedTable = $related->getTable();
+        $localKey = $relation->getLocalKeyName();
+        $qualifiedFk = static::qualifyColumn($relation->getForeignKeyName(), $relatedTable);
+        $qualifiedVal = static::qualifyColumn($definition->column, $relatedTable);
+        $columns = static::resolveOfManyColumns($definition->ofMany, $definition->column, $keyName);
+
+        static::assertValidColumnIdentifier($qualifiedFk);
+        static::assertValidColumnIdentifier($qualifiedVal);
+
+        $parentKeys = [];
+        $localToPrimary = [];
+
+        foreach ($models as $model) {
+            $lk = $model->getAttribute($localKey);
+            $pk = $model->getKey();
+
+            if (! is_int($pk) && ! is_string($pk)) {
+                continue;
+            }
+
+            if (is_int($lk) || is_string($lk)) {
+                $parentKeys[] = $lk;
+                $localToPrimary[(string) $lk][] = (string) $pk;
+            } else {
+                $results[(string) $pk][$definition->name] = null;
+            }
+        }
+
+        $parentKeys = static::dedupeScalarKeys($parentKeys);
+
+        if ($parentKeys === []) {
+            return true;
+        }
+
+        if ($relation instanceof MorphOneOrMany) {
+            $inner->where(static::qualifyColumn($relation->getMorphType(), $relatedTable), $relation->getMorphClass());
+        }
+
+        $definition->applyWhere($inner);
+
+        $grammar = $base->getGrammar();
+        $orderParts = [];
+        $filterNullOrderCol = $definition->ofMany !== 'latest' && $definition->ofMany !== 'oldest';
+        $firstOrderCol = true;
+
+        foreach ($columns as $orderCol => $agg) {
+            $qualifiedOrderCol = static::qualifyColumn($orderCol, $relatedTable);
+            static::assertValidColumnIdentifier($qualifiedOrderCol);
+
+            // Match Eloquent's ofMany() GROUP BY MAX/MIN behavior on all-NULL groups.
+            if ($filterNullOrderCol && $firstOrderCol) {
+                $inner->whereNotNull($qualifiedOrderCol);
+            }
+
+            $wrappedOrder = $grammar->wrap($qualifiedOrderCol);
+            $dir = $agg === 'MAX' ? 'DESC' : 'ASC';
+            $orderParts[] = "CASE WHEN {$wrappedOrder} IS NULL THEN 1 ELSE 0 END ASC, {$wrappedOrder} {$dir}";
+            $firstOrderCol = false;
+        }
+
+        $inner->reorder();
+
+        $wrappedFk = $grammar->wrap($qualifiedFk);
+        $wrappedVal = $grammar->wrap($qualifiedVal);
+        $orderBySql = implode(', ', $orderParts);
+        $rowNumberSql = "ROW_NUMBER() OVER (PARTITION BY {$wrappedFk} ORDER BY {$orderBySql}) as __ff_rn";
+
+        $mapped = [];
+        foreach (array_chunk($parentKeys, self::WHERE_IN_CHUNK_SIZE) as $chunk) {
+            $chunkInner = clone $inner;
+            $chunkInner->whereIn($qualifiedFk, $chunk);
+            $chunkBase = $chunkInner->toBase()
+                ->select([])
+                ->selectRaw("{$wrappedFk} as __ff_fk, {$wrappedVal} as __ff_val, {$rowNumberSql}");
+
+            $rows = $connection->query()
+                ->fromSub($chunkBase, '__ff_win')
+                ->select(['__ff_fk', '__ff_val'])
+                ->where('__ff_rn', 1)
+                ->get();
+
+            foreach ($rows as $row) {
+                $fk = $row->__ff_fk;
+                if (is_int($fk) || is_string($fk)) {
+                    $mapped[(string) $fk] = $row->__ff_val;
+                }
+            }
+        }
+
+        foreach ($localToPrimary as $lkStr => $primaryKeys) {
+            $val = array_key_exists($lkStr, $mapped) ? $mapped[$lkStr] : null;
+            foreach ($primaryKeys as $pkStr) {
+                $results[$pkStr][$definition->name] = $val;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Batch a BelongsTo (non-MorphTo) lookup using WHERE owner_key IN (...) queries.
+     *
+     * @param  array<int, Model>  $models
+     * @param  Model  $probe
+     * @param  FlowFieldDefinition  $definition
+     * @param  array<string, array<string, mixed>>  $results
+     * @return bool
+     */
+    protected static function calculateBelongsToLookupBatch(
+        array $models,
+        Model $probe,
+        FlowFieldDefinition $definition,
+        array &$results,
+    ): bool {
+        if ($definition->column === '*' || ! preg_match(self::COLUMN_IDENTIFIER_REGEX, $definition->column)) {
+            return false;
+        }
+
+        $relation = Relation::noConstraints(fn () => static::resolveRelation($probe, $definition->relation));
+
+        if (! $relation instanceof BelongsTo || $relation instanceof MorphTo) {
+            return false;
+        }
+
+        $relatedTable = $relation->getRelated()->getTable();
+        $foreignKey = $relation->getForeignKeyName();
+        $qualifiedOwnerKey = static::qualifyColumn($relation->getOwnerKeyName(), $relatedTable);
+        $qualifiedVal = static::qualifyColumn($definition->column, $relatedTable);
+
+        static::assertValidColumnIdentifier($qualifiedOwnerKey);
+        static::assertValidColumnIdentifier($qualifiedVal);
+
+        $ownerIds = [];
+        $fkToPrimary = [];
+
+        foreach ($models as $model) {
+            $pk = $model->getKey();
+            if (! is_int($pk) && ! is_string($pk)) {
+                continue;
+            }
+
+            $fk = $model->getAttribute($foreignKey);
+
+            if (is_int($fk) || is_string($fk)) {
+                $ownerIds[] = $fk;
+                $fkToPrimary[(string) $fk][] = (string) $pk;
+            } else {
+                $results[(string) $pk][$definition->name] = null;
+            }
+        }
+
+        $ownerIds = static::dedupeScalarKeys($ownerIds);
+
+        if ($ownerIds === []) {
+            return true;
+        }
+
+        $query = $relation->getQuery();
+        $definition->applyWhere($query);
+        $query->reorder();
+        $grammar = $query->getQuery()->getGrammar();
+        $wrappedOwner = $grammar->wrap($qualifiedOwnerKey);
+        $wrappedVal = $grammar->wrap($qualifiedVal);
+
+        $mapped = [];
+        foreach (array_chunk($ownerIds, self::WHERE_IN_CHUNK_SIZE) as $chunk) {
+            $chunkQuery = clone $query;
+            $chunkQuery->whereIn($qualifiedOwnerKey, $chunk);
+            $rows = $chunkQuery->toBase()
+                ->select([])
+                ->selectRaw("{$wrappedOwner} as __ff_fk, {$wrappedVal} as __ff_val")
+                ->get();
+
+            foreach ($rows as $row) {
+                $fk = $row->__ff_fk;
+                if (is_int($fk) || is_string($fk)) {
+                    $mapped[(string) $fk] = $row->__ff_val;
+                }
+            }
+        }
+
+        foreach ($fkToPrimary as $fkStr => $primaryKeys) {
+            $val = array_key_exists($fkStr, $mapped) ? $mapped[$fkStr] : null;
+            foreach ($primaryKeys as $pkStr) {
+                $results[$pkStr][$definition->name] = $val;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Proactively detect whether the database connection supports SQL window functions
+     * without executing a probing query that could abort PostgreSQL transactions (25P02).
+     *
+     * @param  ConnectionInterface  $connection
+     * @return bool
+     */
+    protected static function supportsWindowFunctions(ConnectionInterface $connection): bool
+    {
+        $driver = method_exists($connection, 'getDriverName') ? $connection->getDriverName() : '';
+        $driver = is_string($driver) ? $driver : '';
+        $isMaria = $connection instanceof MySqlConnection && $connection->isMaria();
+        $version = $connection instanceof Connection ? $connection->getServerVersion() : '';
+        $cacheKey = $driver.'|'.($isMaria ? 'maria' : '').'|'.$version;
+
+        if (isset(static::$windowSupportCache[$cacheKey])) {
+            return static::$windowSupportCache[$cacheKey];
+        }
+
+        $supported = match (true) {
+            $driver === 'pgsql' => true,
+            $driver === 'mariadb' || $isMaria => $version !== '' && version_compare($version, '10.2.0', '>='),
+            $driver === 'mysql' => $version !== '' && version_compare($version, '8.0.0', '>='),
+            $driver === 'sqlite' => $version !== '' && version_compare($version, '3.25.0', '>='),
+            $driver === 'sqlsrv' => $version !== '' && version_compare($version, '9.0', '>='),
+            default => false,
+        };
+
+        return static::$windowSupportCache[$cacheKey] = $supported;
+    }
+
+    /**
+     * Deduplicate int|string keys via a prefixed string map while preserving native
+     * int vs string values for PDO parameter binding (and avoiding '01' == '1' collisions).
+     *
+     * @param  array<int, int|string>  $keys
+     * @return array<int, int|string>
+     */
+    public static function dedupeScalarKeys(array $keys): array
+    {
+        $unique = [];
+
+        foreach ($keys as $key) {
+            $unique['k:'.$key] ??= $key;
+        }
+
+        return array_values($unique);
+    }
+
+    /**
+     * Memoized guard verifying that a class string is an existing, concrete Eloquent Model subclass.
+     *
+     * @param  string  $class
+     * @return bool
+     *
+     * @phpstan-assert-if-true class-string<Model> $class
+     */
+    protected static function isConcreteModelClass(string $class): bool
+    {
+        if (isset(static::$concreteModelCache[$class])) {
+            return static::$concreteModelCache[$class];
+        }
+
+        return static::$concreteModelCache[$class] = class_exists($class)
+            && is_subclass_of($class, Model::class)
+            && ! (new ReflectionClass($class))->isAbstract();
     }
 
     /**
@@ -295,7 +660,7 @@ class FlowFieldCalculator
 
             $targetClass = Relation::getMorphedModel($rawType) ?? $rawType;
 
-            if (! class_exists($targetClass) || ! is_subclass_of($targetClass, Model::class)) {
+            if (! static::isConcreteModelClass($targetClass)) {
                 foreach ($group as $def) {
                     $results[(string) $pk][$def->name] = static::normalizeAggregateValue($def->method, null);
                 }
@@ -318,24 +683,32 @@ class FlowFieldCalculator
                 : $targetInstance->getKeyName();
             $groupKey = static::qualifyColumn($ownerKey, $targetTable);
             $query = $typedRelation->getQuery();
-            $ownerIds = array_values(array_unique($partition['ids'], SORT_REGULAR));
+            $ownerIds = static::dedupeScalarKeys($partition['ids']);
 
             $grammar = $query->getQuery()->getGrammar();
-            $query->whereIn($groupKey, $ownerIds);
             $first->applyWhere($query);
+            $query->reorder();
 
             $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
             foreach ($group as $idx => $def) {
-                $selects[] = static::buildAggregateFragment($def, $grammar)." as __ff_{$idx}";
+                $selects[] = static::buildAggregateFragment($def, $grammar, $targetTable)." as __ff_{$idx}";
             }
 
-            $rows = $query->toBase()->select([])->selectRaw(implode(', ', $selects))->groupBy($groupKey)->get();
             $mapped = [];
+            foreach (array_chunk($ownerIds, self::WHERE_IN_CHUNK_SIZE) as $chunk) {
+                $chunkQuery = clone $query;
+                $chunkQuery->whereIn($groupKey, $chunk);
+                $rows = $chunkQuery->toBase()
+                    ->select([])
+                    ->selectRaw(implode(', ', $selects))
+                    ->groupBy($groupKey)
+                    ->get();
 
-            foreach ($rows as $row) {
-                $fk = $row->__ff_fk;
-                if (is_int($fk) || is_string($fk)) {
-                    $mapped[(string) $fk] = $row;
+                foreach ($rows as $row) {
+                    $fk = $row->__ff_fk;
+                    if (is_int($fk) || is_string($fk)) {
+                        $mapped[(string) $fk] = $row;
+                    }
                 }
             }
 
@@ -420,7 +793,13 @@ class FlowFieldCalculator
         $type = $parent->getAttribute($relation->getMorphType());
         $id = $parent->getAttribute($relation->getForeignKeyName());
 
-        return $type === null || $type === '' || $id === null;
+        if (! is_string($type) || $type === '' || $id === null) {
+            return true;
+        }
+
+        $targetClass = Relation::getMorphedModel($type) ?? $type;
+
+        return ! static::isConcreteModelClass($targetClass);
     }
 
     /**
@@ -521,7 +900,7 @@ class FlowFieldCalculator
 
         return match ($definition->method) {
             'sum' => $coalesceSum ? "COALESCE({$sum}, 0)" : $sum,
-            'count' => $definition->distinct ? "COUNT(DISTINCT {$column})" : "COUNT({$column})",
+            'count' => $definition->distinct && $definition->column !== '*' ? "COUNT(DISTINCT {$column})" : "COUNT({$column})",
             'avg', 'average' => "AVG({$distinctPrefix}{$column})",
             'min' => "MIN({$column})",
             'max' => "MAX({$column})",
@@ -602,8 +981,10 @@ class FlowFieldCalculator
             $keyName = $relation->getRelated()->getKeyName();
             $columns = static::resolveOfManyColumns($ofMany, $definition->column, $keyName);
             $table = $relation->getRelated()->getTable();
+            $query->reorder();
 
             foreach ($columns as $col => $agg) {
+                static::assertValidColumnIdentifier($col);
                 $query->orderBy(static::qualifyColumn($col, $table), $agg === 'MAX' ? 'desc' : 'asc');
             }
 
@@ -695,6 +1076,7 @@ class FlowFieldCalculator
             }
 
             $agg = strtoupper($ofMany[1]);
+            static::assertValidColumnIdentifier($ofMany[0]);
 
             return [$ofMany[0] => $agg, $keyName => $agg];
         }

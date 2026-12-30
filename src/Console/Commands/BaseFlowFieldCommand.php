@@ -119,11 +119,13 @@ abstract class BaseFlowFieldCommand extends Command
             $prefix = rtrim($namespace, '\\').'\\';
 
             foreach (File::allFiles($realDir) as $file) {
-                $className = $prefix.str_replace(
-                    ['/', '.php'],
-                    ['\\', ''],
-                    $file->getRelativePathname()
-                );
+                if ($file->getExtension() !== 'php') {
+                    continue;
+                }
+
+                $relative = str_replace('\\', '/', $file->getRelativePathname());
+                $withoutExt = str_ends_with($relative, '.php') ? substr($relative, 0, -4) : $relative;
+                $className = $prefix.str_replace('/', '\\', $withoutExt);
 
                 if (! class_exists($className)) {
                     continue;

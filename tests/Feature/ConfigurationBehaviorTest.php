@@ -59,6 +59,7 @@ class ConfigurationBehaviorTest extends TestCase
                 'store' => env('FLOWFIELD_CACHE_STORE'),
                 'prefix' => 'flowfield',
                 'ttl' => null,
+                'epoch_ttl' => env('FLOWFIELD_CACHE_EPOCH_TTL'),
                 'batch_size' => env('FLOWFIELD_CACHE_BATCH_SIZE', 100),
             ],
             'auto_warm' => false,
@@ -128,28 +129,19 @@ class ConfigurationBehaviorTest extends TestCase
 
         config(['flowfield.cache.ttl' => null]);
         $customer->calcFlowFields('balance');
-        // root epoch + entity epoch + balance value are all persisted via forever().
-        $this->assertSame(3, $spy->foreverCalls);
-        $this->assertSame(0, $spy->putCalls);
+        // Lazy root + entity epochs use atomic add() (put with 5-year cap); balance value uses forever().
+        $this->assertSame(1, $spy->foreverCalls);
+        $this->assertSame(2, $spy->putCalls);
 
         FlowFieldCache::flushL1();
+        $spy->resetCounters();
         config(['flowfield.cache.ttl' => 120]);
         $customer->calcFlowFields('balance');
         $this->assertSame(1, $spy->putCalls);
         $this->assertSame(120, $spy->lastTtl);
 
-        // Advancing time past L2 TTL does not expire L1 until L1 is cleared.
+        // Advancing time past the finite TTL expires L1 and L2 together (A9).
         $this->travel(121)->seconds();
-        DB::flushQueryLog();
-        DB::enableQueryLog();
-        $fromL1 = $customer->balance;
-        $l1Queries = DB::getQueryLog();
-        DB::disableQueryLog();
-
-        $this->assertEquals(50, $fromL1);
-        $this->assertCount(0, $l1Queries);
-
-        FlowFieldCache::flushL1();
         DB::flushQueryLog();
         DB::enableQueryLog();
         $afterExpiry = $customer->balance;
@@ -185,7 +177,8 @@ class ConfigurationBehaviorTest extends TestCase
         FlowFieldCache::remember($customer, 'override_sum', $override);
         FlowFieldCache::remember($customer, 'override_sum', $override);
 
-        $this->assertSame(1, $spy->putCalls);
+        // Atomic add() writes root + entity epochs (2 puts) plus the value write (1 put).
+        $this->assertSame(3, $spy->putCalls);
         $this->assertSame(300, $spy->lastTtl);
     }
 
@@ -349,8 +342,8 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
         $this->assertEquals(0, $customer->balance);
-        // Cold read checks root + entity epoch once (ArrayStore::many calls get() per key); subsequent reads hit L1.
-        $this->assertSame(2, $spy->getCalls);
+        // Cold read checks root + entity epoch once (2 gets), then ArrayStore::add() checks each epoch (2 gets); subsequent reads hit L1.
+        $this->assertSame(4, $spy->getCalls);
 
         FlowFieldCache::flushL1();
         $spy->resetCounters();
