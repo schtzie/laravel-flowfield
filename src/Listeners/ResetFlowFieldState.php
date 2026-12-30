@@ -27,11 +27,12 @@ final class ResetFlowFieldState
         FlowFieldCache::flushL1();
         FlowFieldCache::clearPendingRetrievedFallbacks();
 
-        if (is_object($event)
-            && property_exists($event, 'connectionName')
-            && $event->connectionName === 'sync'
-        ) {
-            return;
+        if (is_object($event) && property_exists($event, 'connectionName') && is_string($event->connectionName)) {
+            $driver = config("queue.connections.{$event->connectionName}.driver");
+
+            if ($driver === 'sync' || $event->connectionName === 'sync') {
+                return;
+            }
         }
 
         if (FlowFieldBatch::isActive() && is_object($event) && str_starts_with($event::class, 'Illuminate\\Queue\\Events\\')) {

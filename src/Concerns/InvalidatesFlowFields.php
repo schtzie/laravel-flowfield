@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\SoftDeletingScope;
 use ReflectionProperty;
 use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
+use Schtzie\FlowField\Support\FlowFieldCalculator;
 
 /**
  * Hooks Eloquent lifecycle events on source models to invalidate cached FlowFields
@@ -371,7 +372,7 @@ trait InvalidatesFlowFields
         $visitKey = static::visitedKey($targetClass, $parentId, $connectionName);
 
         if (! static::claimVisit($visited, $targetClass, $parentId, $connectionName)
-            || ! FlowFieldBatch::claimPropagation($visitKey)
+            || ! FlowFieldBatch::claimPropagation($visitKey, $depth)
         ) {
             return;
         }
@@ -502,7 +503,7 @@ trait InvalidatesFlowFields
      */
     protected static function visitedKey(string $class, int|string $id, ?string $connection): string
     {
-        return $class.':'.($connection ?? '').':'.$id;
+        return $class."\0".($connection ?? '')."\0".$id;
     }
 
     /**
@@ -523,13 +524,20 @@ trait InvalidatesFlowFields
         $affected = [];
 
         foreach ($definitions as $name => $definition) {
-            // Only count/exists/doesnt_exist over '*' without distinct, $definition->where, or base relation wheres
-            // cannot change on update.
+            $hasBaseWheres = $this->relationHasBaseWheres($targetClass, $definition->relation);
+
+            // Base relation wheres (e.g. ->where('status', 'posted')) can flip membership on update for any method.
+            if ($hasBaseWheres) {
+                $affected[] = $name;
+
+                continue;
+            }
+
+            // Only count/exists/doesnt_exist over '*' without distinct or $definition->where cannot change on update.
             if (in_array($definition->method, ['count', 'exists', 'doesnt_exist'], true)
                 && $definition->column === '*'
                 && ! $definition->distinct
                 && empty($definition->where)
-                && ! $this->relationHasBaseWheres($targetClass, $definition->relation)
             ) {
                 continue;
             }
@@ -543,16 +551,14 @@ trait InvalidatesFlowFields
             }
 
             foreach ($relevantColumns as $column) {
-                $unqualified = str_contains($column, '.')
-                    ? substr($column, strrpos($column, '.') + 1)
+                // Strip JSON selector suffix before table prefix so dotted paths like meta->nested.key resolve to 'meta'.
+                $withoutJson = str_contains($column, '->')
+                    ? substr($column, 0, (int) strpos($column, '->'))
                     : $column;
 
-                if (str_contains($unqualified, '->')) {
-                    $arrowPos = strpos($unqualified, '->');
-                    if ($arrowPos !== false) {
-                        $unqualified = substr($unqualified, 0, $arrowPos);
-                    }
-                }
+                $unqualified = str_contains($withoutJson, '.')
+                    ? substr($withoutJson, strrpos($withoutJson, '.') + 1)
+                    : $withoutJson;
 
                 if (in_array($unqualified, $changedColumns, true)) {
                     $affected[] = $name;
@@ -566,8 +572,7 @@ trait InvalidatesFlowFields
     }
 
     /**
-     * Check whether a target model's relation method declares base query wheres
-     * that could cause count/exists/doesnt_exist('*') to change on child update.
+     * Check (memoized per class/relation) whether a target model's relation declares base query wheres.
      *
      * @param  class-string<Model>  $targetClass
      * @param  string  $relationName
@@ -575,17 +580,22 @@ trait InvalidatesFlowFields
      */
     private function relationHasBaseWheres(string $targetClass, string $relationName): bool
     {
-        if (! method_exists($targetClass, $relationName)) {
-            return false;
-        }
+        return FlowFieldCache::memoizeRelationHasBaseWheres(
+            $targetClass.'::'.$relationName,
+            static function () use ($targetClass, $relationName): bool {
+                if (! method_exists($targetClass, $relationName)) {
+                    return false;
+                }
 
-        $relation = Relation::noConstraints(static fn () => (new $targetClass)->{$relationName}());
+                $relation = Relation::noConstraints(static fn () => (new $targetClass)->{$relationName}());
 
-        if (! $relation instanceof Relation) {
-            return false;
-        }
+                if (! $relation instanceof Relation) {
+                    return false;
+                }
 
-        return ! empty($relation->getQuery()->getQuery()->wheres);
+                return ! empty($relation->getQuery()->getQuery()->wheres);
+            },
+        );
     }
 
     /**
@@ -611,7 +621,11 @@ trait InvalidatesFlowFields
      */
     private function resolveTargetClass(string $rawType): ?string
     {
-        $resolved = Relation::getMorphedModel($rawType) ?? $rawType;
+        $resolved = FlowFieldCalculator::resolveMorphTargetClass($rawType);
+
+        if ($resolved === null) {
+            return null;
+        }
 
         return (FlowFieldCache::usesFlowFields($resolved) || static::usesInvalidatesFlowFields($resolved))
             ? $resolved

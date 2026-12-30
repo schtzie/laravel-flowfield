@@ -119,7 +119,7 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertNull(Cache::store('array')->get('flowfield:__epoch__:root'));
     }
 
-    public function test_cache_ttl_null_stores_forever_and_positive_ttl_expires_l2_only(): void
+    public function test_cache_ttl_null_stores_forever_and_positive_ttl_expires_l1_and_l2(): void
     {
         $spy = $this->registerSpyStore('ff_spy_ttl');
         $customer = TestCustomer::create(['name' => 'TtlTest']);
@@ -140,7 +140,7 @@ class ConfigurationBehaviorTest extends TestCase
         $this->assertSame(1, $spy->putCalls);
         $this->assertSame(120, $spy->lastTtl);
 
-        // Advancing time past the finite TTL expires L1 and L2 together (A9).
+        // Advancing time past the finite TTL expires L1 and L2 together.
         $this->travel(121)->seconds();
         DB::flushQueryLog();
         DB::enableQueryLog();

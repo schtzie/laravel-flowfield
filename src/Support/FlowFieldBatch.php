@@ -6,6 +6,7 @@ use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -20,7 +21,7 @@ class FlowFieldBatch
     /** @var array<string, array{class: class-string<Model>, id: int|string, connection: string|null, db: ConnectionInterface|null}> */
     protected static array $pending = [];
 
-    /** @var array<string, bool> */
+    /** @var array<string, int> */
     protected static array $propagated = [];
 
     /** @var ?callable */
@@ -61,6 +62,11 @@ class FlowFieldBatch
                     if ($callbackException === null) {
                         throw $flushException;
                     }
+
+                    Log::warning('FlowField batch flush failed while unwinding callback exception.', [
+                        'exception_class' => $flushException::class,
+                        'exception' => substr($flushException->getMessage(), 0, 256),
+                    ]);
                 }
             }
         }
@@ -77,20 +83,23 @@ class FlowFieldBatch
     }
 
     /**
-     * Mark a propagation target as already walked in the current defer() scope.
+     * Mark a propagation target with its minimum visited depth in the current defer() scope.
+     *
+     * Allows re-walking when a later path reaches the same node at a strictly shallower depth.
      *
      * @internal
      *
      * @param  string  $visitKey
+     * @param  int  $depth
      * @return bool
      */
-    public static function claimPropagation(string $visitKey): bool
+    public static function claimPropagation(string $visitKey, int $depth = 0): bool
     {
-        if (isset(static::$propagated[$visitKey])) {
+        if (isset(static::$propagated[$visitKey]) && $depth >= static::$propagated[$visitKey]) {
             return false;
         }
 
-        static::$propagated[$visitKey] = true;
+        static::$propagated[$visitKey] = $depth;
 
         return true;
     }
@@ -122,11 +131,14 @@ class FlowFieldBatch
             return;
         }
 
-        $effectiveConnection = $connection ?? static::resolveDefaultModelConnection($modelClass);
+        $defaultConn = config('database.default');
+        $effectiveConnection = $connection
+            ?? static::resolveDefaultModelConnection($modelClass)
+            ?? (is_string($defaultConn) ? $defaultConn : null);
 
         if (static::isActive()) {
             if ($hasFlowFields) {
-                $key = $modelClass.':'.($effectiveConnection ?? '').':'.$id;
+                $key = $modelClass."\0".($effectiveConnection ?? '')."\0".$id;
                 static::$pending[$key] = [
                     'class' => $modelClass,
                     'id' => $id,

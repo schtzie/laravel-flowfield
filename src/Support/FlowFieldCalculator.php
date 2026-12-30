@@ -26,7 +26,9 @@ use ReflectionClass;
  */
 class FlowFieldCalculator
 {
-    private const COLUMN_IDENTIFIER_REGEX = '/^(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)$/';
+    private const COLUMN_IDENTIFIER_REGEX = '/\A(\*|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?)\z/';
+
+    private const IDENTIFIER_SEGMENT_REGEX = '/\A[A-Za-z_][A-Za-z0-9_]*\z/';
 
     private const WHERE_IN_CHUNK_SIZE = 500;
 
@@ -35,6 +37,18 @@ class FlowFieldCalculator
 
     /** @var array<string, bool> */
     protected static array $windowSupportCache = [];
+
+    /**
+     * Clear memoized concrete-model checks (called by FlowFieldCache::resetMemoizedState()).
+     *
+     * @internal
+     *
+     * @return void
+     */
+    public static function resetMemoizedState(): void
+    {
+        static::$concreteModelCache = [];
+    }
 
     /**
      * Evaluate a FlowFieldDefinition against the parent model and return its raw query result.
@@ -47,6 +61,13 @@ class FlowFieldCalculator
     {
         if ($definition->ofMany !== null) {
             return static::calculateOfMany($parent, $definition);
+        }
+
+        if (static::isUnresolvedMorphToByProbe($parent, $definition->relation)) {
+            return match ($definition->method) {
+                'sum', 'count', 'avg', 'average', 'min', 'max', 'exists', 'doesnt_exist', 'lookup' => static::normalizeAggregateValue($definition->method, null),
+                default => throw new InvalidArgumentException("Unsupported FlowField method: {$definition->method}"),
+            };
         }
 
         $query = static::resolveRelation($parent, $definition->relation);
@@ -106,6 +127,15 @@ class FlowFieldCalculator
             }
 
             $first = $group[0];
+
+            if (static::isUnresolvedMorphToByProbe($parent, $first->relation)) {
+                foreach ($group as $def) {
+                    $results[$def->name] = static::normalizeAggregateValue($def->method, null);
+                }
+
+                continue;
+            }
+
             $query = static::resolveRelation($parent, $first->relation);
 
             if (static::isUnresolvedMorphTo($parent, $query)) {
@@ -248,6 +278,7 @@ class FlowFieldCalculator
 
             $first->applyWhere($query);
             $query->reorder();
+            static::assertValidIdentifierSegments($groupKey);
 
             $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
             foreach ($group as $idx => $def) {
@@ -561,7 +592,8 @@ class FlowFieldCalculator
     {
         $driver = method_exists($connection, 'getDriverName') ? $connection->getDriverName() : '';
         $driver = is_string($driver) ? $driver : '';
-        $isMaria = $connection instanceof MySqlConnection && $connection->isMaria();
+        /** @phpstan-ignore function.alreadyNarrowedType */
+        $isMaria = $connection instanceof MySqlConnection && method_exists($connection, 'isMaria') && $connection->isMaria();
         $version = $connection instanceof Connection ? $connection->getServerVersion() : '';
         $cacheKey = $driver.'|'.($isMaria ? 'maria' : '').'|'.$version;
 
@@ -602,6 +634,9 @@ class FlowFieldCalculator
     /**
      * Memoized guard verifying that a class string is an existing, concrete Eloquent Model subclass.
      *
+     * Validates PHP FQCN syntax before class_exists() and caches only positive results so
+     * untrusted invalid strings cannot trigger autoloading or grow static memory.
+     *
      * @param  string  $class
      * @return bool
      *
@@ -610,12 +645,59 @@ class FlowFieldCalculator
     protected static function isConcreteModelClass(string $class): bool
     {
         if (isset(static::$concreteModelCache[$class])) {
-            return static::$concreteModelCache[$class];
+            return true;
         }
 
-        return static::$concreteModelCache[$class] = class_exists($class)
-            && is_subclass_of($class, Model::class)
-            && ! (new ReflectionClass($class))->isAbstract();
+        if (! FlowFieldCache::isValidClassNameSyntax($class)
+            || ! class_exists($class)
+            || ! is_subclass_of($class, Model::class)
+            || (new ReflectionClass($class))->isAbstract()
+        ) {
+            return false;
+        }
+
+        return static::$concreteModelCache[$class] = true;
+    }
+
+    /**
+     * Resolve a raw morph type string while respecting Relation::requiresMorphMap().
+     *
+     * @internal
+     *
+     * @param  string  $rawType
+     * @return class-string<Model>|null
+     */
+    public static function resolveMorphTargetClass(string $rawType): ?string
+    {
+        $mapped = Relation::getMorphedModel($rawType);
+        $targetClass = $mapped ?? (Relation::requiresMorphMap() ? null : $rawType);
+
+        if (! is_string($targetClass) || ! static::isConcreteModelClass($targetClass)) {
+            return null;
+        }
+
+        return $targetClass;
+    }
+
+    /**
+     * Probe a relation on an empty model instance before calling resolveRelation($parent, ...),
+     * preventing Laravel's morphInstanceTo() from fataling on invalid/unmapped MorphTo targets.
+     *
+     * @param  Model  $parent
+     * @param  string  $relationName
+     * @return bool
+     */
+    protected static function isUnresolvedMorphToByProbe(Model $parent, string $relationName): bool
+    {
+        $probe = new ($parent::class);
+        $conn = $parent->getConnectionName();
+        if ($conn !== null) {
+            $probe->setConnection($conn);
+        }
+
+        $probeRelation = Relation::noConstraints(fn () => static::resolveRelation($probe, $relationName));
+
+        return $probeRelation instanceof MorphTo && static::isUnresolvedMorphTo($parent, $probeRelation);
     }
 
     /**
@@ -658,9 +740,9 @@ class FlowFieldCalculator
                 continue;
             }
 
-            $targetClass = Relation::getMorphedModel($rawType) ?? $rawType;
+            $targetClass = static::resolveMorphTargetClass($rawType);
 
-            if (! static::isConcreteModelClass($targetClass)) {
+            if ($targetClass === null) {
                 foreach ($group as $def) {
                     $results[(string) $pk][$def->name] = static::normalizeAggregateValue($def->method, null);
                 }
@@ -688,6 +770,7 @@ class FlowFieldCalculator
             $grammar = $query->getQuery()->getGrammar();
             $first->applyWhere($query);
             $query->reorder();
+            static::assertValidIdentifierSegments($groupKey);
 
             $selects = [$grammar->wrap($groupKey).' as __ff_fk'];
             foreach ($group as $idx => $def) {
@@ -797,9 +880,7 @@ class FlowFieldCalculator
             return true;
         }
 
-        $targetClass = Relation::getMorphedModel($type) ?? $type;
-
-        return ! static::isConcreteModelClass($targetClass);
+        return static::resolveMorphTargetClass($type) === null;
     }
 
     /**
@@ -860,6 +941,28 @@ class FlowFieldCalculator
     }
 
     /**
+     * Validate each dot-separated segment of a SQL table or column identifier
+     * (supports optional schema prefixes such as public.orders.amount).
+     *
+     * @internal
+     *
+     * @param  string  $identifier
+     * @return void
+     */
+    public static function assertValidIdentifierSegments(string $identifier): void
+    {
+        if ($identifier === '') {
+            throw new InvalidArgumentException('Invalid FlowField SQL identifier: empty string.');
+        }
+
+        foreach (explode('.', $identifier) as $segment) {
+            if (preg_match(self::IDENTIFIER_SEGMENT_REGEX, $segment) !== 1) {
+                throw new InvalidArgumentException("Invalid FlowField SQL identifier: {$identifier}");
+            }
+        }
+    }
+
+    /**
      * Prefix an unqualified column name with its table name.
      *
      * @param  string  $column
@@ -891,6 +994,7 @@ class FlowFieldCalculator
         $rawColumn = $definition->column;
 
         if ($rawColumn !== '*' && $tablePrefix !== null) {
+            static::assertValidIdentifierSegments($tablePrefix);
             $rawColumn = static::qualifyColumn($rawColumn, $tablePrefix);
         }
 
@@ -981,11 +1085,23 @@ class FlowFieldCalculator
             $keyName = $relation->getRelated()->getKeyName();
             $columns = static::resolveOfManyColumns($ofMany, $definition->column, $keyName);
             $table = $relation->getRelated()->getTable();
+            $grammar = $query->getQuery()->getGrammar();
+            $filterNullOrderCol = $ofMany !== 'latest' && $ofMany !== 'oldest';
+            $firstOrderCol = true;
             $query->reorder();
 
             foreach ($columns as $col => $agg) {
                 static::assertValidColumnIdentifier($col);
-                $query->orderBy(static::qualifyColumn($col, $table), $agg === 'MAX' ? 'desc' : 'asc');
+                $qualifiedCol = static::qualifyColumn($col, $table);
+
+                if ($filterNullOrderCol && $firstOrderCol) {
+                    $query->whereNotNull($qualifiedCol);
+                }
+
+                $wrappedCol = $grammar->wrap($qualifiedCol);
+                $dir = $agg === 'MAX' ? 'DESC' : 'ASC';
+                $query->orderByRaw("CASE WHEN {$wrappedCol} IS NULL THEN 1 ELSE 0 END ASC, {$wrappedCol} {$dir}");
+                $firstOrderCol = false;
             }
 
             return $query->value($definition->column);

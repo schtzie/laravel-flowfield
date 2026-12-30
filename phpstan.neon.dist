@@ -15,12 +15,11 @@ parameters:
           paths:
               - src/Support/FlowFieldCache.php
               - src/Console/Commands/FlowFieldWarmCommand.php
-        - message: '#^Call to an undefined static method Illuminate\\Database\\Eloquent\\Model::getFlowFieldDefinitions\(\)\.$#'
-          path: src/Console/Commands/FlowFieldListCommand.php
+              - src/Console/Commands/FlowFieldListCommand.php
         - message: '#^Call to an undefined method Illuminate\\Database\\ConnectionInterface::afterCommit\(\)\.$#'
           path: src/Support/FlowFieldBatch.php
         - message: '#^Call to an undefined static method Illuminate\\Database\\Eloquent\\Model::find\(\)\.$#'
           path: src/Support/FlowFieldBatch.php
-        # Aggregate fragments are validated via COLUMN_IDENTIFIER_REGEX and grammar->wrap() before selectRaw().
-        - message: '#^Parameter \#1 \$expression of method Illuminate\\Database\\Query\\Builder::selectRaw\(\) expects literal-string, (non-falsy-)?string given\.$#'
+        # Aggregate fragments are validated via COLUMN_IDENTIFIER_REGEX and grammar->wrap() before selectRaw()/orderByRaw().
+        - message: '#^Parameter \#1 \$(expression|sql) of method Illuminate\\Database\\Query\\Builder::(selectRaw|orderByRaw)\(\) expects literal-string, (non-falsy-)?string given\.$#'
           path: src/Support/FlowFieldCalculator.php

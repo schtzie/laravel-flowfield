@@ -20,6 +20,7 @@ use InvalidArgumentException;
 use ReflectionClass;
 use ReflectionMethod;
 use Schtzie\FlowField\Attributes\FlowField;
+use Schtzie\FlowField\Support\FlowFieldBatch;
 use Schtzie\FlowField\Support\FlowFieldCache;
 use Schtzie\FlowField\Support\FlowFieldCalculator;
 use Schtzie\FlowField\Support\FlowFieldDefinition;
@@ -197,25 +198,41 @@ trait HasFlowFields
             return;
         }
 
-        $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
+        $pointers = FlowFieldCache::memoizeLocalRelationPointers(static::class, static function (): array {
+            $definitions = static::$flowFieldRegistry[static::class] ?? static::getFlowFieldDefinitions();
+            $probe = new (static::class);
+            $resolved = [];
+
+            foreach ($definitions as $definition) {
+                if (FlowFieldCache::resolveTtl($definition->ttl) === 0 || ! method_exists($probe, $definition->relation)) {
+                    continue;
+                }
+
+                // Probe on an empty instance so invalid/deleted MorphTo targets on $this never fatal.
+                $relation = Relation::noConstraints(static fn () => $probe->{$definition->relation}());
+
+                if (! $relation instanceof BelongsTo) {
+                    continue;
+                }
+
+                $resolved[] = [
+                    'cacheKey' => $definition->getCacheKeyName(),
+                    'fk' => $relation->getForeignKeyName(),
+                    'morphType' => $relation instanceof MorphTo ? $relation->getMorphType() : null,
+                ];
+            }
+
+            return $resolved;
+        });
+
         $affectedKeys = [];
 
-        foreach ($definitions as $definition) {
-            if (FlowFieldCache::resolveTtl($definition->ttl) === 0 || ! method_exists($this, $definition->relation)) {
-                continue;
-            }
-
-            $relation = Relation::noConstraints(fn () => $this->{$definition->relation}());
-
-            if (! $relation instanceof BelongsTo) {
-                continue;
-            }
-
-            $fkChanged = $this->wasChanged($relation->getForeignKeyName());
-            $typeChanged = $relation instanceof MorphTo && $this->wasChanged($relation->getMorphType());
+        foreach ($pointers as $pointer) {
+            $fkChanged = $this->wasChanged($pointer['fk']);
+            $typeChanged = $pointer['morphType'] !== null && $this->wasChanged($pointer['morphType']);
 
             if ($fkChanged || $typeChanged) {
-                $affectedKeys[] = $definition->getCacheKeyName();
+                $affectedKeys[] = $pointer['cacheKey'];
             }
         }
 
@@ -226,6 +243,12 @@ trait HasFlowFields
         $connectionName = $this->getConnectionName() ?? config('database.default', 'default');
         $connStr = is_string($connectionName) ? $connectionName : null;
         $modelClass = static::class;
+
+        if (FlowFieldBatch::isActive()) {
+            FlowFieldBatch::record($modelClass, $key, $connStr, $this->getConnection());
+
+            return;
+        }
 
         $this->getConnection()->afterCommit(static function () use ($modelClass, $key, $affectedKeys, $connStr): void {
             FlowFieldCache::resetLastOperationFailure();
@@ -431,7 +454,7 @@ trait HasFlowFields
                     && ! in_array(SoftDeletingScope::class, $subQuery->removedScopes(), true)
                 ) {
                     $subQuery->withoutGlobalScope(SoftDeletingScope::class);
-                    $subQuery->whereNull("{$subTable}.".$related->getDeletedAtColumn());
+                    $subQuery->whereNull($this->rewriteColumnForAlias($related->getDeletedAtColumn(), $relatedTable, $subTable));
                 }
 
                 $subQuery->from("{$relatedTable} as {$subTable}");
@@ -514,8 +537,22 @@ trait HasFlowFields
     private function rewriteWheresForAlias(array &$wheres, string $relatedTable, string $subTable): void
     {
         foreach ($wheres as &$where) {
-            if (($where['type'] ?? null) === 'Nested' && isset($where['query']) && is_object($where['query']) && property_exists($where['query'], 'wheres') && is_array($where['query']->wheres)) {
+            $type = $where['type'] ?? null;
+
+            if ($type === 'Nested' && isset($where['query']) && is_object($where['query']) && property_exists($where['query'], 'wheres') && is_array($where['query']->wheres)) {
                 $this->rewriteWheresForAlias($where['query']->wheres, $relatedTable, $subTable);
+
+                continue;
+            }
+
+            if ($type === 'Column') {
+                if (isset($where['first']) && is_string($where['first'])) {
+                    $where['first'] = $this->rewriteColumnForAlias($where['first'], $relatedTable, $subTable);
+                }
+
+                if (isset($where['second']) && is_string($where['second'])) {
+                    $where['second'] = $this->rewriteColumnForAlias($where['second'], $relatedTable, $subTable);
+                }
 
                 continue;
             }
@@ -570,15 +607,18 @@ trait HasFlowFields
             }
         }
 
-        if (str_starts_with($baseCol, $relatedTable.'.')) {
-            return $subTable.'.'.substr($baseCol, strlen($relatedTable) + 1).$jsonSuffix;
+        $unquotedBase = trim($baseCol, '"`[]');
+        $unquotedTable = trim($relatedTable, '"`[]');
+
+        if (str_starts_with($unquotedBase, $unquotedTable.'.')) {
+            return $subTable.'.'.substr($unquotedBase, strlen($unquotedTable) + 1).$jsonSuffix;
         }
 
-        if (str_contains($baseCol, '.')) {
+        if (str_contains($unquotedBase, '.')) {
             return $column;
         }
 
-        return $subTable.'.'.$baseCol.$jsonSuffix;
+        return $subTable.'.'.$unquotedBase.$jsonSuffix;
     }
 
     /**
@@ -662,6 +702,7 @@ trait HasFlowFields
 
         $definition->applyWhere($aggQuery);
         $aggQuery->reorder();
+        FlowFieldCalculator::assertValidIdentifierSegments($groupKey);
 
         $expr = FlowFieldCalculator::buildAggregateFragment($definition, $grammar, $relatedTable, true);
         $aggSub = $aggQuery->toBase()
@@ -710,7 +751,7 @@ trait HasFlowFields
                 continue;
             }
 
-            if (preg_match('/\s+as\s+([^\s]+)$/i', $table, $matches) === 1) {
+            if (preg_match('/\s+as\s+([^\s]+)\s*$/i', $table, $matches) === 1) {
                 $existing[strtolower(trim($matches[1], '"`[]'))] = true;
             } else {
                 $existing[strtolower(trim($table, '"`[]'))] = true;

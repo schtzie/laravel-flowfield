@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Tests\Unit;
 
 use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\DynamoDbStore;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -455,5 +456,85 @@ class FlowFieldCacheChunkingTest extends TestCase
         $l1NullQueries = DB::getQueryLog();
         DB::disableQueryLog();
         $this->assertCount(0, $l1NullQueries);
+    }
+
+    public function test_remember_and_warm_batch_preserve_epochs_and_siblings_on_dropped_keys(): void
+    {
+        $c1 = TestCustomer::create(['name' => 'Keep1']);
+        $c2 = TestCustomer::create(['name' => 'Keep2']);
+        TestEntry::withoutEvents(function () use ($c1, $c2): void {
+            TestEntry::create(['customer_id' => $c1->id, 'amount' => 10, 'type' => 'invoice']);
+            TestEntry::create(['customer_id' => $c2->id, 'amount' => 20, 'type' => 'invoice']);
+        });
+
+        FlowFieldCache::warmBatch([$c1, $c2], ['balance', 'entry_count'], false);
+        FlowFieldCache::flushL1();
+
+        $rootEpochKey = 'flowfield:__epoch__:root';
+        $c1EntityEpochKey = "flowfield:__epoch__:testing:test_customers:{$c1->id}";
+        $c2EntityEpochKey = "flowfield:__epoch__:testing:test_customers:{$c2->id}";
+        $origRoot = Cache::store('chunk_spy')->get($rootEpochKey);
+        $origC1Epoch = Cache::store('chunk_spy')->get($c1EntityEpochKey);
+        $origC2Epoch = Cache::store('chunk_spy')->get($c2EntityEpochKey);
+
+        // remember() with dropped rootEpochKey keeps root epoch and sibling customer caches warm.
+        $this->dropKeys = [$rootEpochKey];
+        $this->getCalls = [];
+        $this->assertEquals(10, (float) $c1->balance);
+        $this->assertSame($origRoot, Cache::store('chunk_spy')->get($rootEpochKey));
+        $this->dropKeys = [];
+        $this->assertEquals(20, (float) FlowFieldCache::get($c2, 'balance'));
+
+        // remember() with dropped entityEpochKey preserves original entity epoch and warm sibling field.
+        FlowFieldCache::flushL1();
+        $this->dropKeys = [$c1EntityEpochKey];
+        $this->assertEquals(10, (float) $c1->balance);
+        $this->assertSame($origC1Epoch, Cache::store('chunk_spy')->get($c1EntityEpochKey));
+        $this->dropKeys = [];
+        $this->assertSame(1, FlowFieldCache::get($c1, 'entry_count'));
+
+        // warmBatch(onlyMissing: true) with dropped entityEpochKey preserves original entity epoch and warm sibling field.
+        FlowFieldCache::flushL1();
+        $this->dropKeys = [$c2EntityEpochKey];
+        FlowFieldCache::warmBatch([$c1, $c2], ['balance'], true);
+        $this->assertSame($origC2Epoch, Cache::store('chunk_spy')->get($c2EntityEpochKey));
+        $this->dropKeys = [];
+        $this->assertSame(1, FlowFieldCache::get($c2, 'entry_count'));
+    }
+
+    public function test_get_multiple_chunked_deduplicates_keys_and_caps_dynamodb_at_100(): void
+    {
+        $method = new ReflectionMethod(FlowFieldCache::class, 'getMultipleChunked');
+
+        $this->manyCalls = [];
+        $duped = ['k:a', 'k:b', 'k:a', 'k:1', 'k:b'];
+        $result = $method->invoke(null, $duped, '__miss__');
+        $this->assertSame(['k:a', 'k:b', 'k:1'], $this->manyCalls[0]);
+        $this->assertCount(3, $result);
+
+        $ddbChunks = [];
+        $ddbMock = new class($ddbChunks) extends DynamoDbStore
+        {
+            public function __construct(public array &$chunks) {}
+
+            public function many(array $keys): array
+            {
+                $this->chunks[] = count($keys);
+
+                return array_fill_keys($keys, null);
+            }
+        };
+
+        Cache::extend('ddb_get_mock', fn () => Cache::repository($ddbMock));
+        config([
+            'cache.stores.ddb_get_mock' => ['driver' => 'ddb_get_mock'],
+            'flowfield.cache.store' => 'ddb_get_mock',
+            'flowfield.cache.batch_size' => 250,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        $keys = array_map(static fn (int $i): string => "k:{$i}", range(1, 225));
+        $method->invoke(null, $keys, '__miss__');
+        $this->assertSame([100, 100, 25], $ddbChunks);
     }
 }

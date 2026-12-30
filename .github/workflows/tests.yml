@@ -190,7 +190,7 @@ jobs:
             --no-interaction \
             --no-update
 
-          flags="--prefer-dist --no-interaction --prefer-stable --with-all-dependencies"
+          flags="--prefer-dist --no-interaction --prefer-stable --with-all-dependencies --no-scripts"
           if [ "${DEPENDENCY_STABILITY}" = "prefer-lowest" ]; then
             flags="${flags} --prefer-lowest"
           fi

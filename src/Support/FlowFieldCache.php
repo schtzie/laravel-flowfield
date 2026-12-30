@@ -6,6 +6,7 @@ use Illuminate\Cache\DatabaseStore;
 use Illuminate\Cache\DynamoDbStore;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -32,6 +33,12 @@ class FlowFieldCache
 
     /** @var array<class-string|string, bool> */
     protected static array $usesInvalidatesFlowFieldsCache = [];
+
+    /** @var array<string, bool> */
+    protected static array $relationBaseWheresCache = [];
+
+    /** @var array<string, array<int, array{cacheKey: string, fk: string, morphType: ?string}>> */
+    protected static array $localRelationPointersCache = [];
 
     /** @var array<string, mixed> */
     protected static array $l1Cache = [];
@@ -73,8 +80,25 @@ class FlowFieldCache
 
     private const EPOCH_INIT_MAX_ATTEMPTS = 3;
 
+    private const PHP_FQCN_REGEX = '/\A\\\\?[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*\z/';
+
+    /**
+     * Check whether a string has valid PHP FQCN syntax before calling class_exists().
+     *
+     * @internal
+     *
+     * @param  string  $class
+     * @return bool
+     */
+    public static function isValidClassNameSyntax(string $class): bool
+    {
+        return preg_match(self::PHP_FQCN_REGEX, $class) === 1;
+    }
+
     /**
      * Check whether a model instance or class string is a concrete Eloquent Model using HasFlowFields.
+     *
+     * Only caches positive results so untrusted invalid class strings cannot grow static memory.
      *
      * @param  Model|class-string  $model
      * @return bool
@@ -87,15 +111,31 @@ class FlowFieldCache
             return static::$usesFlowFieldsCache[$class];
         }
 
-        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class) || (new ReflectionClass($model))->isAbstract())) {
-            return static::$usesFlowFieldsCache[$class] = false;
+        if (is_string($model)) {
+            $isAnonymous = str_contains($model, "@anonymous\0");
+
+            if ((! $isAnonymous && ! static::isValidClassNameSyntax($model))
+                || ! class_exists($model, ! $isAnonymous)
+                || ! is_subclass_of($model, Model::class)
+                || (new ReflectionClass($model))->isAbstract()
+            ) {
+                return false;
+            }
         }
 
-        return static::$usesFlowFieldsCache[$class] = in_array(HasFlowFields::class, class_uses_recursive($model), true);
+        $uses = in_array(HasFlowFields::class, class_uses_recursive($model), true);
+
+        if ($uses) {
+            static::$usesFlowFieldsCache[$class] = true;
+        }
+
+        return $uses;
     }
 
     /**
      * Check whether a model instance or class string is a concrete Eloquent Model using InvalidatesFlowFields.
+     *
+     * Only caches positive results so untrusted invalid class strings cannot grow static memory.
      *
      * @param  Model|class-string  $model
      * @return bool
@@ -108,11 +148,61 @@ class FlowFieldCache
             return static::$usesInvalidatesFlowFieldsCache[$class];
         }
 
-        if (is_string($model) && (! class_exists($model) || ! is_subclass_of($model, Model::class) || (new ReflectionClass($model))->isAbstract())) {
-            return static::$usesInvalidatesFlowFieldsCache[$class] = false;
+        if (is_string($model)) {
+            $isAnonymous = str_contains($model, "@anonymous\0");
+
+            if ((! $isAnonymous && ! static::isValidClassNameSyntax($model))
+                || ! class_exists($model, ! $isAnonymous)
+                || ! is_subclass_of($model, Model::class)
+                || (new ReflectionClass($model))->isAbstract()
+            ) {
+                return false;
+            }
         }
 
-        return static::$usesInvalidatesFlowFieldsCache[$class] = in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+        $uses = in_array(InvalidatesFlowFields::class, class_uses_recursive($model), true);
+
+        if ($uses) {
+            static::$usesInvalidatesFlowFieldsCache[$class] = true;
+        }
+
+        return $uses;
+    }
+
+    /**
+     * Get or store memoized relation base-where presence checks.
+     *
+     * @internal
+     *
+     * @param  string  $cacheKey
+     * @param  callable(): bool  $resolver
+     * @return bool
+     */
+    public static function memoizeRelationHasBaseWheres(string $cacheKey, callable $resolver): bool
+    {
+        if (array_key_exists($cacheKey, static::$relationBaseWheresCache)) {
+            return static::$relationBaseWheresCache[$cacheKey];
+        }
+
+        return static::$relationBaseWheresCache[$cacheKey] = $resolver();
+    }
+
+    /**
+     * Get or store memoized BelongsTo/MorphTo local relation pointer metadata per model class.
+     *
+     * @internal
+     *
+     * @param  string  $modelClass
+     * @param  callable(): array<int, array{cacheKey: string, fk: string, morphType: ?string}>  $resolver
+     * @return array<int, array{cacheKey: string, fk: string, morphType: ?string}>
+     */
+    public static function memoizeLocalRelationPointers(string $modelClass, callable $resolver): array
+    {
+        if (array_key_exists($modelClass, static::$localRelationPointersCache)) {
+            return static::$localRelationPointersCache[$modelClass];
+        }
+
+        return static::$localRelationPointersCache[$modelClass] = $resolver();
     }
 
     /**
@@ -126,7 +216,10 @@ class FlowFieldCache
         static::$modelMetaCache = [];
         static::$usesFlowFieldsCache = [];
         static::$usesInvalidatesFlowFieldsCache = [];
+        static::$relationBaseWheresCache = [];
+        static::$localRelationPointersCache = [];
         static::$lastOperationFailed = false;
+        FlowFieldCalculator::resetMemoizedState();
         static::flushL1();
         static::clearPendingRetrievedFallbacks();
     }
@@ -249,6 +342,7 @@ class FlowFieldCache
      */
     public static function get(Model $model, string $field): mixed
     {
+        static::$lastOperationFailed = false;
         $id = static::requireModelKey($model);
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
             $model::class,
@@ -294,12 +388,8 @@ class FlowFieldCache
         }
 
         if (is_string($resolved) && ctype_digit($resolved)) {
-            $trimmed = ltrim($resolved, '0');
-            if ($trimmed === '') {
-                return 0;
-            }
-            $parsed = filter_var($trimmed, FILTER_VALIDATE_INT);
-            if ($parsed !== false && $parsed >= 0) {
+            $parsed = static::parseDigitString($resolved);
+            if ($parsed !== null) {
                 return $parsed;
             }
         }
@@ -328,18 +418,11 @@ class FlowFieldCache
         }
 
         if (is_string($raw) && ctype_digit($raw)) {
-            $trimmed = ltrim($raw, '0');
-            if ($trimmed === '') {
-                throw new InvalidArgumentException(
-                    'Invalid FlowField cache epoch_ttl. Expected a positive integer or null.'
-                );
-            }
-
-            if (strlen($trimmed) > 9) {
+            $parsed = static::parseDigitString($raw);
+            if ($parsed === null) {
                 return self::DEFAULT_EPOCH_TTL;
             }
-
-            $raw = (int) $trimmed;
+            $raw = $parsed;
         }
 
         if (! is_int($raw) || $raw < 1) {
@@ -349,6 +432,24 @@ class FlowFieldCache
         }
 
         return min($raw, self::DEFAULT_EPOCH_TTL);
+    }
+
+    /**
+     * Parse a digit-only string as a non-negative int, returning null on integer overflow.
+     *
+     * @param  string  $raw
+     * @return ?int
+     */
+    protected static function parseDigitString(string $raw): ?int
+    {
+        $trimmed = ltrim($raw, '0');
+        if ($trimmed === '') {
+            return 0;
+        }
+
+        $parsed = filter_var($trimmed, FILTER_VALIDATE_INT);
+
+        return is_int($parsed) && $parsed >= 0 ? $parsed : null;
     }
 
     /**
@@ -363,12 +464,14 @@ class FlowFieldCache
      */
     public static function put(Model $model, string $field, mixed $value, ?int $ttl = null): void
     {
+        static::$lastOperationFailed = false;
         $resolvedTtl = static::resolveTtl($ttl);
 
         if ($resolvedTtl === 0) {
             return;
         }
 
+        static::resolveEpochTtl();
         $id = static::requireModelKey($model);
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
             $model::class,
@@ -417,6 +520,7 @@ class FlowFieldCache
             return FlowFieldCalculator::calculate($model, $definition);
         }
 
+        static::resolveEpochTtl();
         $id = static::requireModelKey($model);
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
             $model::class,
@@ -438,7 +542,7 @@ class FlowFieldCache
 
             if ($rootEpoch !== null && $entityEpoch !== null) {
                 $key = static::formatKey($rootEpoch, $entityEpoch, $prefix, $conn, $tbl, $encodedId, $field);
-                $value = static::readFromCache($key);
+                $value = static::readFromCache($key, $resolvedTtl);
 
                 if ($value !== self::CACHE_MISS) {
                     return $value;
@@ -530,6 +634,7 @@ class FlowFieldCache
             return static::orderResults($definitions, $results);
         }
 
+        static::resolveEpochTtl();
         $id = static::requireModelKey($model);
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
             $model::class,
@@ -554,6 +659,8 @@ class FlowFieldCache
 
         /** @var array<string, Model> $keyModels */
         $keyModels = [];
+        /** @var array<string, ?int> $keyTtls */
+        $keyTtls = [];
         /** @var array<string, string> $fieldKeys */
         $fieldKeys = [];
 
@@ -569,13 +676,14 @@ class FlowFieldCache
                     $definition->getCacheKeyName(),
                 );
                 $keyModels[$key] = $model;
+                $keyTtls[$key] = $resolvedTtls[$name] ?? null;
                 $fieldKeys[$name] = $key;
             }
         }
 
         $cachedValues = $keyModels === []
             ? []
-            : static::readManyFromCache($keyModels, $readFailed);
+            : static::readManyFromCache($keyModels, $readFailed, $keyTtls);
 
         /** @var array<string, FlowFieldDefinition> $missingDefinitions */
         $missingDefinitions = [];
@@ -680,9 +788,10 @@ class FlowFieldCache
      * Check L1 and the backing store for $key, returning CACHE_MISS on miss and populating L1 on hit.
      *
      * @param  string  $key
+     * @param  ?int  $ttl
      * @return mixed
      */
-    protected static function readFromCache(string $key): mixed
+    protected static function readFromCache(string $key, ?int $ttl = null): mixed
     {
         if ((bool) config('flowfield.l1_cache', true) && static::hasFreshL1($key)) {
             return static::$l1Cache[$key];
@@ -691,7 +800,7 @@ class FlowFieldCache
         $value = static::store()->get($key, self::CACHE_MISS);
 
         if ($value !== self::CACHE_MISS) {
-            static::setL1($key, $value);
+            static::setL1($key, $value, $ttl);
         }
 
         return $value;
@@ -757,11 +866,10 @@ class FlowFieldCache
     public static function invalidate(string $modelClass, int|string $id, ?string $field = null, ?string $connection = null): void
     {
         if ($field !== null) {
+            static::$lastOperationFailed = false;
             if (! static::usesFlowFields($modelClass)) {
                 return;
             }
-
-            static::$lastOperationFailed = false;
             [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection);
             $encodedField = static::encodeSegment($field);
             static::forgetL1Field($prefix, $conn, $tbl, $encodedId, $encodedField);
@@ -807,11 +915,12 @@ class FlowFieldCache
      */
     public static function invalidateAll(string $modelClass, int|string $id, ?string $connection = null): void
     {
+        static::$lastOperationFailed = false;
         if (! static::usesFlowFields($modelClass)) {
             return;
         }
 
-        static::$lastOperationFailed = false;
+        $epochTtl = static::resolveEpochTtl();
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection);
         $entityEpochKey = static::entityEpochKeyFor($prefix, $conn, $tbl, $encodedId);
 
@@ -819,7 +928,7 @@ class FlowFieldCache
         static::unsetL1EntityEpoch($entityEpochKey);
 
         try {
-            static::rotateEpoch($entityEpochKey, false);
+            static::rotateEpoch($entityEpochKey, false, $epochTtl);
         } catch (Throwable $e) {
             static::unsetL1EntityEpoch($entityEpochKey);
             static::handleCacheFailure('invalidateAll', $e, $entityEpochKey);
@@ -839,11 +948,12 @@ class FlowFieldCache
      */
     public static function invalidateMany(string $modelClass, iterable $ids, ?string $connection = null): void
     {
+        static::$lastOperationFailed = false;
         if (! static::usesFlowFields($modelClass)) {
             return;
         }
 
-        static::$lastOperationFailed = false;
+        $epochTtl = static::resolveEpochTtl();
         $seen = [];
         /** @var array<string, string> $epochWrites */
         $epochWrites = [];
@@ -879,7 +989,6 @@ class FlowFieldCache
         static::forgetL1Entities($prefix, $conn, $tbl, $encodedIds);
 
         try {
-            $epochTtl = static::resolveEpochTtl();
             static::putManyChunked($epochWrites, $epochTtl);
 
             foreach ($epochWrites as $epochKey => $token) {
@@ -955,11 +1064,11 @@ class FlowFieldCache
      */
     public static function warm(Model $model, ?array $fields = null): void
     {
+        static::$lastOperationFailed = false;
         if (! static::usesFlowFields($model)) {
             return;
         }
 
-        static::$lastOperationFailed = false;
         $id = static::requireModelKey($model);
 
         /** @var array<string, FlowFieldDefinition> $rawDefinitions */
@@ -969,6 +1078,8 @@ class FlowFieldCache
         if (empty($definitions)) {
             return;
         }
+
+        static::resolveEpochTtl();
 
         [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts(
             $model::class,
@@ -1035,9 +1146,10 @@ class FlowFieldCache
      *
      * @param  array<string, Model>  $keyModels
      * @param  bool  $readFailed
+     * @param  array<string, ?int>  $keyTtls
      * @return array<string, mixed>
      */
-    protected static function readManyFromCache(array $keyModels, bool &$readFailed = false): array
+    protected static function readManyFromCache(array $keyModels, bool &$readFailed = false, array $keyTtls = []): array
     {
         $results = [];
         $remaining = [];
@@ -1074,7 +1186,7 @@ class FlowFieldCache
                 $results[$fetchedKey] = $value;
 
                 if ($value !== self::CACHE_MISS) {
-                    static::setL1($fetchedKey, $value);
+                    static::setL1($fetchedKey, $value, $keyTtls[$fetchedKey] ?? null);
                 }
             }
 
@@ -1206,6 +1318,7 @@ class FlowFieldCache
             return;
         }
 
+        static::resolveEpochTtl();
         $prefix = static::encodeSegment(static::cachePrefix());
         $rootEpochKey = static::rootEpochKeyFor($prefix);
 
@@ -1213,7 +1326,7 @@ class FlowFieldCache
         $entityPartsByIdx = [];
         /** @var array<int, string> $entityEpochKeysByIdx */
         $entityEpochKeysByIdx = [];
-        /** @var array<int, string> $uniqueEntityEpochKeys */
+        /** @var array<string, string> $uniqueEntityEpochKeys */
         $uniqueEntityEpochKeys = [];
 
         foreach ($list as $idx => $model) {
@@ -1324,6 +1437,11 @@ class FlowFieldCache
             $epochs = static::readManyEpochs($rootEpochKey, array_values($uniqueEntityEpochKeys));
             $rootEpoch = $epochs['root'];
             $entityEpochs = $epochs['entities'];
+
+            // Re-check dropped root epoch before SQL batching to avoid wasted recomputation on DynamoDB UnprocessedKeys.
+            if ($rootEpoch === null) {
+                $rootEpoch = static::ensureEpoch($rootEpochKey, true);
+            }
         } catch (Throwable $e) {
             static::handleCacheFailure('readMany', $e, 'batch');
 
@@ -1332,6 +1450,8 @@ class FlowFieldCache
 
         /** @var array<string, Model> $keyModels */
         $keyModels = [];
+        /** @var array<string, ?int> $keyTtls */
+        $keyTtls = [];
         /** @var array<int, array<string, string|null>> $modelFieldKeys */
         $modelFieldKeys = [];
 
@@ -1340,7 +1460,7 @@ class FlowFieldCache
             $entityEpoch = $entityEpochs[$entityEpochKey] ?? null;
 
             foreach ($definitions as $name => $definition) {
-                if ($rootEpoch === null || $entityEpoch === null) {
+                if ($entityEpoch === null) {
                     $modelFieldKeys[$idx][$name] = null;
 
                     continue;
@@ -1356,13 +1476,14 @@ class FlowFieldCache
                     $definition->getCacheKeyName(),
                 );
                 $keyModels[$key] = $list[$idx];
+                $keyTtls[$key] = static::resolveTtl($definition->ttl);
                 $modelFieldKeys[$idx][$name] = $key;
             }
         }
 
         $cachedValues = empty($keyModels)
             ? []
-            : static::readManyFromCache($keyModels, $readFailed);
+            : static::readManyFromCache($keyModels, $readFailed, $keyTtls);
 
         // Short-circuit immediately on read failure: 0 SQL queries and 0 cache writes.
         if ($readFailed) {
@@ -1414,10 +1535,6 @@ class FlowFieldCache
             $batchValues = FlowFieldCalculator::calculateBatch($groupModels, $groupDefinitions);
 
             try {
-                // Atomically initialize missing root epoch via add() (re-reading on false) to guard against
-                // DynamoDB UnprocessedKeys drops silently invalidating the whole cluster.
-                $batchRootEpoch ??= static::createEpochIfMissing($rootEpochKey, true);
-
                 foreach ($groupIndices as $pos => $idx) {
                     $model = $groupModels[$pos];
                     $pk = $model->getKey();
@@ -1526,11 +1643,12 @@ class FlowFieldCache
     public static function flush(): void
     {
         static::$lastOperationFailed = false;
+        $epochTtl = static::resolveEpochTtl();
         $rootEpochKey = static::rootEpochKeyFor(static::encodeSegment(static::cachePrefix()));
         static::flushL1();
 
         try {
-            static::rotateEpoch($rootEpochKey, true);
+            static::rotateEpoch($rootEpochKey, true, $epochTtl);
         } catch (Throwable $e) {
             static::unsetL1RootEpoch($rootEpochKey);
             static::handleCacheFailure('flush', $e, $rootEpochKey);
@@ -1692,14 +1810,19 @@ class FlowFieldCache
     }
 
     /**
-     * Return a valid non-empty epoch token string free of ':' delimiters, or null if absent/invalid.
+     * Return a valid epoch token matching [A-Za-z0-9._-] (max 64 bytes), or null if absent/invalid.
      *
      * @param  mixed  $value
      * @return ?string
      */
     protected static function normalizeEpochToken(mixed $value): ?string
     {
-        if (! is_string($value) || $value === '' || $value === self::CACHE_MISS || str_contains($value, ':')) {
+        if (! is_string($value)
+            || $value === ''
+            || strlen($value) > 64
+            || $value === self::CACHE_MISS
+            || preg_match('/\A[A-Za-z0-9._-]+\z/', $value) !== 1
+        ) {
             return null;
         }
 
@@ -1746,6 +1869,7 @@ class FlowFieldCache
         }
 
         $fetched = static::getMultipleChunked($missing, self::CACHE_MISS);
+        $epochTtl = static::resolveEpochTtl();
 
         foreach ($missing as $requestedKey) {
             $token = array_key_exists($requestedKey, $fetched)
@@ -1766,10 +1890,10 @@ class FlowFieldCache
 
             if ($requestedKey === $rootEpochKey) {
                 $rootEpoch = $token;
-                static::setL1RootEpoch($rootEpochKey, $token);
+                static::setL1Epoch($rootEpochKey, $token, true, $epochTtl);
             } else {
                 $entities[$requestedKey] = $token;
-                static::setL1EntityEpoch($requestedKey, $token);
+                static::setL1Epoch($requestedKey, $token, false, $epochTtl);
             }
         }
 
@@ -1796,11 +1920,7 @@ class FlowFieldCache
         $token = static::normalizeEpochToken(static::store()->get($epochKey, self::CACHE_MISS));
 
         if ($token !== null) {
-            if ($isRoot) {
-                static::setL1RootEpoch($epochKey, $token);
-            } else {
-                static::setL1EntityEpoch($epochKey, $token);
-            }
+            static::setL1Epoch($epochKey, $token, $isRoot, static::resolveEpochTtl());
 
             return $token;
         }
@@ -1821,17 +1941,14 @@ class FlowFieldCache
     protected static function createEpochIfMissing(string $epochKey, bool $isRoot): string
     {
         $store = static::store();
-        $ttl = static::resolveEpochTtl() ?? self::DEFAULT_EPOCH_TTL;
+        $configuredTtl = static::resolveEpochTtl();
+        $ttl = $configuredTtl ?? self::DEFAULT_EPOCH_TTL;
 
         for ($attempt = 0; $attempt < self::EPOCH_INIT_MAX_ATTEMPTS; $attempt++) {
             $token = static::generateEpochToken();
 
             if ($store->add($epochKey, $token, $ttl)) {
-                if ($isRoot) {
-                    static::setL1RootEpoch($epochKey, $token, $ttl);
-                } else {
-                    static::setL1EntityEpoch($epochKey, $token, $ttl);
-                }
+                static::setL1Epoch($epochKey, $token, $isRoot, $ttl);
 
                 return $token;
             }
@@ -1839,11 +1956,7 @@ class FlowFieldCache
             $existing = static::normalizeEpochToken($store->get($epochKey, self::CACHE_MISS));
 
             if ($existing !== null) {
-                if ($isRoot) {
-                    static::setL1RootEpoch($epochKey, $existing);
-                } else {
-                    static::setL1EntityEpoch($epochKey, $existing);
-                }
+                static::setL1Epoch($epochKey, $existing, $isRoot, $configuredTtl);
 
                 return $existing;
             }
@@ -1872,11 +1985,7 @@ class FlowFieldCache
             return null;
         }
 
-        if ($isRoot) {
-            static::setL1RootEpoch($epochKey, $token, $ttl);
-        } else {
-            static::setL1EntityEpoch($epochKey, $token, $ttl);
-        }
+        static::setL1Epoch($epochKey, $token, $isRoot, $ttl);
 
         return $token;
     }
@@ -1887,46 +1996,44 @@ class FlowFieldCache
      *
      * @param  string  $epochKey
      * @param  bool  $isRoot
+     * @param  ?int  $epochTtl
      * @return string
      */
-    protected static function rotateEpoch(string $epochKey, bool $isRoot): string
+    protected static function rotateEpoch(string $epochKey, bool $isRoot, ?int $epochTtl = null): string
     {
         $store = static::store();
         $token = static::generateEpochToken();
-        $epochTtl = static::resolveEpochTtl();
+        $ttl = $epochTtl ?? static::resolveEpochTtl();
 
-        $written = $epochTtl === null
+        $written = $ttl === null
             ? $store->forever($epochKey, $token)
-            : $store->put($epochKey, $token, $epochTtl);
+            : $store->put($epochKey, $token, $ttl);
 
         static::assertWriteSucceeded($store, $written, $epochKey);
-
-        if ($isRoot) {
-            static::setL1RootEpoch($epochKey, $token, $epochTtl);
-        } else {
-            static::setL1EntityEpoch($epochKey, $token, $epochTtl);
-        }
+        static::setL1Epoch($epochKey, $token, $isRoot, $ttl);
 
         return $token;
     }
 
     /**
-     * Percent-encode '%', ':', and ASCII control/space characters (0x00-0x20, 0x7F)
-     * so segment values stay safe on Memcached and cannot blur key boundaries.
+     * Percent-encode '%', ':', PSR-16 reserved chars ({}()/\@), and ASCII control/space
+     * bytes (0x00-0x20, 0x7F) so keys stay safe across Memcached and strict PSR-16 stores.
+     *
+     * @internal
      *
      * @param  int|string  $segment
      * @return string
      */
-    protected static function encodeSegment(int|string $segment): string
+    public static function encodeSegment(int|string $segment): string
     {
         $value = (string) $segment;
 
-        if (preg_match('/[%:\x00-\x20\x7f]/', $value) !== 1) {
+        if (preg_match('/[%:{}()\/\\\\@\x00-\x20\x7f]/', $value) !== 1) {
             return $value;
         }
 
         return (string) preg_replace_callback(
-            '/[%:\x00-\x20\x7f]/',
+            '/[%:{}()\/\\\\@\x00-\x20\x7f]/',
             static fn (array $matches): string => sprintf('%%%02X', ord($matches[0])),
             $value,
         );
@@ -2038,16 +2145,26 @@ class FlowFieldCache
      */
     protected static function handleCacheFailure(string $operation, Throwable $exception, string $key, mixed $fallback = null): mixed
     {
+        if ($exception instanceof InvalidArgumentException) {
+            throw $exception;
+        }
+
         static::$lastOperationFailed = true;
 
         if (! config('flowfield.fail_open', false)) {
             throw $exception;
         }
 
+        // Avoid leaking SQL statements or bound serialized cache values from QueryException.
+        $safeMessage = $exception instanceof QueryException
+            ? 'Database cache store query failed (SQLSTATE '.$exception->getCode().').'
+            : substr($exception->getMessage(), 0, 256);
+
         Log::warning("FlowField cache {$operation} failed; falling back (fail_open enabled).", [
             'key' => $key,
             'store' => config('flowfield.cache.store'),
-            'exception' => $exception->getMessage(),
+            'exception_class' => $exception::class,
+            'exception' => $safeMessage,
         ]);
 
         return $fallback;
@@ -2088,6 +2205,31 @@ class FlowFieldCache
     }
 
     /**
+     * Check whether an entry exists in a bounded L1 map and has not exceeded its finite TTL.
+     *
+     * @template TValue
+     *
+     * @param  array<string, TValue>  $map
+     * @param  array<string, float>  $expires
+     * @param  string  $key
+     * @return bool
+     */
+    protected static function hasFreshInMap(array &$map, array &$expires, string $key): bool
+    {
+        if (! array_key_exists($key, $map)) {
+            return false;
+        }
+
+        if (isset($expires[$key]) && static::nowSeconds() >= $expires[$key]) {
+            unset($map[$key], $expires[$key]);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Check whether an L1 value entry exists and has not exceeded its finite TTL.
      *
      * @param  string  $key
@@ -2095,17 +2237,7 @@ class FlowFieldCache
      */
     protected static function hasFreshL1(string $key): bool
     {
-        if (! array_key_exists($key, static::$l1Cache)) {
-            return false;
-        }
-
-        if (isset(static::$l1ExpiresAt[$key]) && static::nowSeconds() >= static::$l1ExpiresAt[$key]) {
-            static::unsetL1($key);
-
-            return false;
-        }
-
-        return true;
+        return static::hasFreshInMap(static::$l1Cache, static::$l1ExpiresAt, $key);
     }
 
     /**
@@ -2117,31 +2249,9 @@ class FlowFieldCache
      */
     protected static function hasFreshL1Epoch(string $epochKey, bool $isRoot): bool
     {
-        if ($isRoot) {
-            if (! isset(static::$l1RootEpochs[$epochKey])) {
-                return false;
-            }
-
-            if (isset(static::$l1RootEpochExpiresAt[$epochKey]) && static::nowSeconds() >= static::$l1RootEpochExpiresAt[$epochKey]) {
-                static::unsetL1RootEpoch($epochKey);
-
-                return false;
-            }
-
-            return true;
-        }
-
-        if (! isset(static::$l1EntityEpochs[$epochKey])) {
-            return false;
-        }
-
-        if (isset(static::$l1EntityEpochExpiresAt[$epochKey]) && static::nowSeconds() >= static::$l1EntityEpochExpiresAt[$epochKey]) {
-            static::unsetL1EntityEpoch($epochKey);
-
-            return false;
-        }
-
-        return true;
+        return $isRoot
+            ? static::hasFreshInMap(static::$l1RootEpochs, static::$l1RootEpochExpiresAt, $epochKey)
+            : static::hasFreshInMap(static::$l1EntityEpochs, static::$l1EntityEpochExpiresAt, $epochKey);
     }
 
     /**
@@ -2178,6 +2288,43 @@ class FlowFieldCache
     }
 
     /**
+     * Store an entry in a bounded FIFO L1 map with optional finite TTL expiration.
+     *
+     * @template TValue
+     *
+     * @param  array<string, TValue>  $map
+     * @param  array<string, float>  $expires
+     * @param  string  $key
+     * @param  TValue  $value
+     * @param  ?int  $ttl
+     * @return void
+     */
+    protected static function storeInBoundedL1(array &$map, array &$expires, string $key, mixed $value, ?int $ttl = null): void
+    {
+        if (! (bool) config('flowfield.l1_cache', true)) {
+            return;
+        }
+
+        $maxEntries = static::l1MaxEntries();
+
+        if (! array_key_exists($key, $map) && count($map) >= $maxEntries) {
+            $oldestKey = array_key_first($map);
+
+            if ($oldestKey !== null) {
+                unset($map[$oldestKey], $expires[$oldestKey]);
+            }
+        }
+
+        $map[$key] = $value;
+
+        if ($ttl !== null && $ttl > 0) {
+            $expires[$key] = static::nowSeconds() + $ttl;
+        } else {
+            unset($expires[$key]);
+        }
+    }
+
+    /**
      * Store a value in the bounded L1 cache, evicting the oldest entry in O(1) when full.
      *
      * @param  string  $key
@@ -2187,26 +2334,24 @@ class FlowFieldCache
      */
     protected static function setL1(string $key, mixed $value, ?int $ttl = null): void
     {
-        if (! (bool) config('flowfield.l1_cache', true)) {
-            return;
-        }
+        static::storeInBoundedL1(static::$l1Cache, static::$l1ExpiresAt, $key, $value, $ttl);
+    }
 
-        $maxEntries = static::l1MaxEntries();
-
-        if (! array_key_exists($key, static::$l1Cache) && count(static::$l1Cache) >= $maxEntries) {
-            $oldestKey = array_key_first(static::$l1Cache);
-
-            if ($oldestKey !== null) {
-                static::unsetL1($oldestKey);
-            }
-        }
-
-        static::$l1Cache[$key] = $value;
-
-        if ($ttl !== null && $ttl > 0) {
-            static::$l1ExpiresAt[$key] = static::nowSeconds() + $ttl;
+    /**
+     * Store a root or entity epoch token in its bounded L1 epoch map.
+     *
+     * @param  string  $epochKey
+     * @param  string  $token
+     * @param  bool  $isRoot
+     * @param  ?int  $ttl
+     * @return void
+     */
+    protected static function setL1Epoch(string $epochKey, string $token, bool $isRoot, ?int $ttl = null): void
+    {
+        if ($isRoot) {
+            static::setL1RootEpoch($epochKey, $token, $ttl);
         } else {
-            unset(static::$l1ExpiresAt[$key]);
+            static::setL1EntityEpoch($epochKey, $token, $ttl);
         }
     }
 
@@ -2220,27 +2365,7 @@ class FlowFieldCache
      */
     protected static function setL1RootEpoch(string $epochKey, string $token, ?int $ttl = null): void
     {
-        if (! (bool) config('flowfield.l1_cache', true)) {
-            return;
-        }
-
-        $maxEntries = static::l1MaxEntries();
-
-        if (! array_key_exists($epochKey, static::$l1RootEpochs) && count(static::$l1RootEpochs) >= $maxEntries) {
-            $oldestKey = array_key_first(static::$l1RootEpochs);
-
-            if ($oldestKey !== null) {
-                static::unsetL1RootEpoch($oldestKey);
-            }
-        }
-
-        static::$l1RootEpochs[$epochKey] = $token;
-
-        if ($ttl !== null && $ttl > 0) {
-            static::$l1RootEpochExpiresAt[$epochKey] = static::nowSeconds() + $ttl;
-        } else {
-            unset(static::$l1RootEpochExpiresAt[$epochKey]);
-        }
+        static::storeInBoundedL1(static::$l1RootEpochs, static::$l1RootEpochExpiresAt, $epochKey, $token, $ttl);
     }
 
     /**
@@ -2253,27 +2378,7 @@ class FlowFieldCache
      */
     protected static function setL1EntityEpoch(string $epochKey, string $token, ?int $ttl = null): void
     {
-        if (! (bool) config('flowfield.l1_cache', true)) {
-            return;
-        }
-
-        $maxEntries = static::l1MaxEntries();
-
-        if (! array_key_exists($epochKey, static::$l1EntityEpochs) && count(static::$l1EntityEpochs) >= $maxEntries) {
-            $oldestKey = array_key_first(static::$l1EntityEpochs);
-
-            if ($oldestKey !== null) {
-                static::unsetL1EntityEpoch($oldestKey);
-            }
-        }
-
-        static::$l1EntityEpochs[$epochKey] = $token;
-
-        if ($ttl !== null && $ttl > 0) {
-            static::$l1EntityEpochExpiresAt[$epochKey] = static::nowSeconds() + $ttl;
-        } else {
-            unset(static::$l1EntityEpochExpiresAt[$epochKey]);
-        }
+        static::storeInBoundedL1(static::$l1EntityEpochs, static::$l1EntityEpochExpiresAt, $epochKey, $token, $ttl);
     }
 
     /**

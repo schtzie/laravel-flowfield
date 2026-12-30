@@ -128,6 +128,30 @@ class FailOpenAndBatchTest extends TestCase
         FlowFieldCache::invalidate(TestCustomer::class, $customer->id, 'balance');
     }
 
+    public function test_invalidate_all_and_invalidate_many_fail_open_set_failure_flag(): void
+    {
+        $c1 = TestCustomer::create(['name' => 'FailAll1']);
+        $c2 = TestCustomer::create(['name' => 'FailAll2']);
+
+        config([
+            'flowfield.cache.store' => 'failing',
+            'flowfield.fail_open' => true,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(fn (string $message): bool => str_contains($message, 'invalidateAll'));
+        FlowFieldCache::invalidateAll(TestCustomer::class, $c1->id);
+        $this->assertTrue(FlowFieldCache::lastOperationFailed());
+
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(fn (string $message): bool => str_contains($message, 'invalidateMany'));
+        FlowFieldCache::invalidateMany(TestCustomer::class, [$c1->id, $c2->id]);
+        $this->assertTrue(FlowFieldCache::lastOperationFailed());
+    }
+
     public function test_flush_works_on_untagged_store_and_fail_open_handles_write_errors(): void
     {
         config([

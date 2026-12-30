@@ -10,7 +10,12 @@ use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Illuminate\Database\Eloquent\Relations\MorphPivot;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
@@ -20,6 +25,7 @@ use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
@@ -498,10 +504,18 @@ class V13HardeningTest extends TestCase
 
         $normalize = new ReflectionMethod(FlowFieldCache::class, 'normalizeEpochToken');
         $this->assertNull($normalize->invoke(null, 'bad:token'));
+        $this->assertNull($normalize->invoke(null, "bad\r\ntoken"));
+        $this->assertNull($normalize->invoke(null, "bad\x00token"));
+        $this->assertNull($normalize->invoke(null, 'bad{token}'));
+        $this->assertNull($normalize->invoke(null, str_repeat('a', 65)));
         $this->assertSame('egoodtoken', $normalize->invoke(null, 'egoodtoken'));
+        $this->assertSame('e0123456789abcdef', $normalize->invoke(null, 'e0123456789abcdef'));
 
         $encode = new ReflectionMethod(FlowFieldCache::class, 'encodeSegment');
-        $this->assertSame('a%20b%09c%7Fd%3Ae%25f', $encode->invoke(null, "a b\tc\x7fd:e%f"));
+        $this->assertSame(
+            'a%20b%09c%7Fd%3Ae%25f%7Bg%7D%28h%29%2Fi%5Cj%40k',
+            $encode->invoke(null, "a b\tc\x7fd:e%f{g}(h)/i\\j@k"),
+        );
 
         config(['flowfield.cache.ttl' => '300']);
         $this->assertSame(300, FlowFieldCache::resolveTtl(null));
@@ -767,6 +781,836 @@ class V13HardeningTest extends TestCase
             ->expectsOutputToContain('no cacheable FlowFields')
             ->assertSuccessful();
     }
+
+    public function test_round1_cr_h4_malformed_epoch_ttl_fails_loud_under_fail_open(): void
+    {
+        config(['flowfield.fail_open' => true, 'flowfield.cache.epoch_ttl' => 'bad']);
+        $customer = TestCustomer::create(['name' => 'FailLoud']);
+
+        foreach ([
+            fn () => FlowFieldCache::flush(),
+            fn () => FlowFieldCache::invalidateAll(TestCustomer::class, $customer->id),
+            fn () => FlowFieldCache::invalidateMany(TestCustomer::class, [$customer->id]),
+            fn () => FlowFieldCache::put($customer, 'balance', 10),
+            fn () => FlowFieldCache::warm($customer, ['balance']),
+            fn () => FlowFieldCache::warmBatch([$customer], ['balance'], true),
+        ] as $call) {
+            try {
+                $call();
+                $this->fail('Expected InvalidArgumentException for malformed epoch_ttl under fail_open.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_round1_sec_m2_and_log_sanitization_and_flush_exception_log(): void
+    {
+        foreach (["amount\n", "orders.amount\n", "*\n", "amount\r\n", "amount\0"] as $bad) {
+            try {
+                FlowFieldCalculator::assertValidColumnIdentifier($bad);
+                $this->fail('Expected InvalidArgumentException for column: '.json_encode($bad));
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // QueryException logging must redact SQL bindings/serialized values.
+        $customer = TestCustomer::create(['name' => 'LogRedact']);
+        Cache::extend('qe_failing', function () {
+            $store = new class extends ArrayStore
+            {
+                public function many(array $keys): array
+                {
+                    throw new QueryException('sqlite', 'select * from cache where key = ?', ['SECRET_BINDING_VALUE'], new RuntimeException('db error'));
+                }
+            };
+
+            return Cache::repository($store);
+        });
+        config([
+            'cache.stores.qe_failing' => ['driver' => 'qe_failing'],
+            'flowfield.cache.store' => 'qe_failing',
+            'flowfield.fail_open' => true,
+            'flowfield.l1_cache' => false,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(static function (string $message, array $context): bool {
+                return str_contains($message, 'remember')
+                    && ($context['exception_class'] ?? null) === QueryException::class
+                    && ! str_contains((string) ($context['exception'] ?? ''), 'SECRET_BINDING_VALUE');
+            });
+        $this->assertEquals(0, (float) $customer->balance);
+
+        // defer() logs flush exception before rethrowing callback exception.
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(static fn (string $message): bool => str_contains($message, 'batch flush failed'));
+        try {
+            FlowFieldBatch::defer(
+                static function (): void {
+                    FlowFieldBatch::record(TestCustomer::class, 1);
+                    throw new RuntimeException('primary error');
+                },
+                static function (): void {
+                    throw new RuntimeException('secondary flush error');
+                },
+            );
+            $this->fail('Expected primary error.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('primary error', $e->getMessage());
+        }
+    }
+
+    public function test_round1_q1_same_relation_mixed_sort_explicit_select_and_trailing_space_alias(): void
+    {
+        $c1 = TestCustomer::create(['name' => 'Alpha']);
+        $c2 = TestCustomer::create(['name' => 'Beta']);
+        TestEntry::withoutEvents(function () use ($c1, $c2): void {
+            TestEntry::create(['customer_id' => $c1->id, 'amount' => 100, 'type' => 'invoice']);
+            TestEntry::create(['customer_id' => $c1->id, 'amount' => 50, 'type' => 'invoice']);
+            TestEntry::create(['customer_id' => $c2->id, 'amount' => 200, 'type' => 'invoice']);
+        });
+
+        // Trailing-whitespace alias detection picks __ff_agg_2 in SQL generation.
+        $trailingSpace = TestCustomer::query()
+            ->select(['test_customers.id', 'test_customers.name'])
+            ->leftJoin('test_entries as __ff_agg ', 'test_customers.id', '=', '__ff_agg.customer_id')
+            ->orderByFlowField('total_invoiced', 'desc', 'join');
+        $this->assertStringContainsString('__ff_agg_2', $trailingSpace->toSql());
+
+        // Same-relation filtered chained joins + explicit non-wildcard select + existing join + mixed join/subquery.
+        $sameRel = TestCustomer::query()
+            ->select(['test_customers.id', 'test_customers.name'])
+            ->leftJoin('test_entries as __ff_agg', 'test_customers.id', '=', '__ff_agg.customer_id')
+            ->distinct()
+            ->orderByFlowField('total_invoiced', 'desc', 'join')
+            ->orderByFlowField('entry_count', 'asc', 'subquery');
+        $this->assertStringContainsString('__ff_agg_2', $sameRel->toSql());
+        $this->assertSame(['Beta', 'Alpha'], $sameRel->pluck('name')->all());
+    }
+
+    public function test_round1_q3_mid_chunk_read_failure_in_warm_batch_executes_zero_sql_and_zero_writes(): void
+    {
+        $state = (object) ['manyCalls' => 0, 'writes' => 0];
+        Cache::extend('q3_mid_chunk', function () use ($state) {
+            $store = new class($state) extends ArrayStore
+            {
+                public function __construct(private readonly object $state)
+                {
+                    parent::__construct();
+                }
+
+                public function many(array $keys): array
+                {
+                    $this->state->manyCalls++;
+                    // Call 1 & 2 are epoch reads (150 keys / 100 = 2 chunks); call 3 is value chunk 1, call 4 throws.
+                    if ($this->state->manyCalls === 4) {
+                        throw new RuntimeException('Mid-chunk read outage');
+                    }
+
+                    return parent::many($keys);
+                }
+
+                public function put($key, $value, $seconds): bool
+                {
+                    $this->state->writes++;
+
+                    return parent::put($key, $value, $seconds);
+                }
+
+                public function putMany(array $values, $seconds): bool
+                {
+                    $this->state->writes++;
+
+                    return parent::putMany($values, $seconds);
+                }
+
+                public function forever($key, $value): bool
+                {
+                    $this->state->writes++;
+
+                    return parent::forever($key, $value);
+                }
+            };
+
+            return Cache::repository($store);
+        });
+
+        $customers = [];
+        for ($i = 1; $i <= 150; $i++) {
+            $customers[] = TestCustomer::create(['name' => "Q3_{$i}"]);
+        }
+
+        // Seed warm epochs so value multi-get executes >100 keys (2 value chunks).
+        config([
+            'cache.stores.q3_mid_chunk' => ['driver' => 'q3_mid_chunk'],
+            'flowfield.cache.store' => 'q3_mid_chunk',
+            'flowfield.cache.batch_size' => 100,
+            'flowfield.l1_cache' => false,
+            'flowfield.fail_open' => true,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+        FlowFieldCache::warmBatch($customers, ['balance'], false);
+
+        $state->manyCalls = 0;
+        $state->writes = 0;
+        Log::shouldReceive('warning')->once();
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        FlowFieldCache::warmBatch($customers, ['balance'], true);
+        $sqlCount = count(DB::getQueryLog());
+        DB::disableQueryLog();
+
+        $this->assertSame(0, $sqlCount);
+        $this->assertSame(0, $state->writes);
+    }
+
+    public function test_round1_q4_record_outside_defer_on_secondary_connection_auto_warms_isolated(): void
+    {
+        config([
+            'database.connections.r1_sec' => [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ],
+            'flowfield.auto_warm' => true,
+        ]);
+
+        foreach ([null, 'r1_sec'] as $conn) {
+            Schema::connection($conn)->create('r1_mc_parents', function (Blueprint $t): void {
+                $t->id();
+                $t->string('name');
+            });
+            Schema::connection($conn)->create('r1_mc_children', function (Blueprint $t): void {
+                $t->id();
+                $t->unsignedBigInteger('parent_id');
+                $t->integer('amount');
+            });
+        }
+
+        $primary = R1McParent::create(['id' => 1, 'name' => 'Primary']);
+        R1McChild::withoutEvents(fn () => R1McChild::create(['parent_id' => 1, 'amount' => 10]));
+
+        $sec = (new R1McParent)->setConnection('r1_sec');
+        $sec->id = 1;
+        $sec->name = 'Sec';
+        $sec->save();
+        $secChild = (new R1McChild)->setConnection('r1_sec');
+        $secChild->parent_id = 1;
+        $secChild->amount = 333;
+        $secChild->saveQuietly();
+
+        FlowFieldCache::put($primary, 'child_sum', 10);
+        FlowFieldCache::put($sec, 'child_sum', 1);
+
+        // Call FlowFieldBatch::record() directly OUTSIDE defer().
+        FlowFieldBatch::record(R1McParent::class, 1, 'r1_sec', DB::connection('r1_sec'));
+
+        $this->assertEquals(10, (float) FlowFieldCache::get($primary, 'child_sum'));
+        $this->assertEquals(333, (float) FlowFieldCache::get($sec, 'child_sum'));
+    }
+
+    public function test_round1_q5_and_cr_m2_belongs_to_batch_latest_oldest_soft_deletes_ties_and_fallback(): void
+    {
+        Schema::create('r1_plans', function (Blueprint $t): void {
+            $t->id();
+            $t->integer('price');
+        });
+        Schema::create('r1_subs', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('plan_id')->nullable();
+            $t->string('name');
+        });
+        Schema::create('r1_parents', function (Blueprint $t): void {
+            $t->id();
+            $t->string('name');
+        });
+        Schema::create('r1_events', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('parent_id');
+            $t->integer('score')->nullable();
+            $t->string('label');
+            $t->softDeletes();
+        });
+
+        // BelongsTo lookup IN-clause batching query count.
+        $pl1 = R1Plan::create(['price' => 25]);
+        $pl2 = R1Plan::create(['price' => 90]);
+        $s1 = R1Sub::create(['plan_id' => $pl1->id, 'name' => 'A']);
+        $s2 = R1Sub::create(['plan_id' => $pl1->id, 'name' => 'B']);
+        $s3 = R1Sub::create(['plan_id' => $pl2->id, 'name' => 'C']);
+        $s4 = R1Sub::create(['plan_id' => null, 'name' => 'D']);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $subBatch = FlowFieldCalculator::calculateBatch([$s1, $s2, $s3, $s4], R1Sub::getFlowFieldDefinitions());
+        $subSqlCount = count(DB::getQueryLog());
+        DB::disableQueryLog();
+
+        $this->assertSame(1, $subSqlCount);
+        $this->assertSame(25, $subBatch[(string) $s1->id]['plan_price']);
+        $this->assertSame(25, $subBatch[(string) $s2->id]['plan_price']);
+        $this->assertSame(90, $subBatch[(string) $s3->id]['plan_price']);
+        $this->assertNull($subBatch[(string) $s4->id]['plan_price']);
+
+        // Window ofMany: latest, oldest, duplicate score tie-breaking, SoftDeletes, and limit fallback shape.
+        $p1 = R1Parent::create(['name' => 'P1']);
+        $e1 = R1Event::create(['parent_id' => $p1->id, 'score' => 10, 'label' => 'tie-low-id']);
+        $e2 = R1Event::create(['parent_id' => $p1->id, 'score' => 10, 'label' => 'tie-high-id']);
+        $trashed = R1Event::create(['parent_id' => $p1->id, 'score' => 999, 'label' => 'deleted']);
+        $trashed->delete();
+        $this->assertNotNull($e1->id);
+        $this->assertNotNull($e2->id);
+
+        $defs = R1Parent::getFlowFieldDefinitions();
+        $batch = FlowFieldCalculator::calculateBatch([$p1], $defs);
+        $this->assertSame('tie-high-id', $batch[(string) $p1->id]['latest_label']);
+        $this->assertSame('tie-low-id', $batch[(string) $p1->id]['oldest_label']);
+        $this->assertSame('tie-high-id', $batch[(string) $p1->id]['max_score_label']);
+        $this->assertSame('tie-low-id', $batch[(string) $p1->id]['min_score_label']);
+        $this->assertSame('tie-high-id', $batch[(string) $p1->id]['limited_latest_label']);
+    }
+
+    public function test_round1_q8_cr_h1_sec_m1_morph_to_guards_and_enforce_morph_map(): void
+    {
+        Schema::create('r1_morphs', function (Blueprint $t): void {
+            $t->id();
+            $t->string('target_type')->nullable();
+            $t->unsignedBigInteger('target_id')->nullable();
+        });
+        Schema::create('r1_plans', function (Blueprint $t): void {
+            $t->id();
+            $t->integer('price');
+        });
+
+        $plan = R1Plan::create(['price' => 50]);
+        $badAlias = R1MorphItem::create(['target_type' => 'legacy_removed_type', 'target_id' => 1]);
+        $badClass = R1MorphItem::create(['target_type' => 'App\\Models\\DeletedModel', 'target_id' => 1]);
+        $badIface = R1MorphItem::create(['target_type' => \Countable::class, 'target_id' => 1]);
+        $badStd = R1MorphItem::create(['target_type' => \stdClass::class, 'target_id' => 1]);
+        $badAbstract = R1MorphItem::create(['target_type' => R1AbstractModel::class, 'target_id' => 1]);
+        $unmappedConcrete = R1MorphItem::create(['target_type' => R1Plan::class, 'target_id' => $plan->id]);
+
+        $defs = R1MorphItem::getFlowFieldDefinitions();
+
+        $originalMap = Relation::morphMap();
+        $originalRequire = Relation::requiresMorphMap();
+
+        try {
+            Relation::requireMorphMap(true);
+            Relation::morphMap(['test_customer' => TestCustomer::class], false);
+
+            foreach ([$badAlias, $badClass, $badIface, $badStd, $badAbstract, $unmappedConcrete] as $item) {
+                $this->assertSame(0, FlowFieldCalculator::calculate($item, $defs['target_price_sum']));
+                $many = FlowFieldCalculator::calculateMany($item, $defs);
+                $this->assertSame(0, $many['target_price_sum']);
+            }
+
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+            $batch = FlowFieldCalculator::calculateBatch(
+                [$badAlias, $badClass, $badIface, $badStd, $badAbstract, $unmappedConcrete],
+                $defs,
+            );
+            $queries = DB::getQueryLog();
+            DB::disableQueryLog();
+
+            $this->assertCount(0, $queries);
+            foreach ([$badAlias, $badClass, $badIface, $badStd, $badAbstract, $unmappedConcrete] as $item) {
+                $this->assertSame(0, $batch[(string) $item->id]['target_price_sum']);
+            }
+        } finally {
+            Relation::requireMorphMap($originalRequire);
+            Relation::morphMap($originalMap, false);
+        }
+    }
+
+    public function test_round1_c2_cr_h2_cr_h5_relay_min_depth_base_where_sum_dotted_json_and_enum_id(): void
+    {
+        Schema::create('r1_orgs', fn (Blueprint $t) => [$t->id(), $t->string('name')]);
+        Schema::create('r1_orders', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('org_id'), $t->string('note')->nullable()]);
+        Schema::create('r1_lines', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('order_id');
+            $t->integer('amount');
+            $t->string('status')->default('draft');
+            $t->json('meta')->nullable();
+        });
+
+        $org = R1Org::create(['name' => 'Org']);
+        $order = R1Order::create(['org_id' => $org->id]);
+        $line = R1Line::create(['order_id' => $order->id, 'amount' => 100, 'status' => 'posted', 'meta' => ['nested' => ['key' => 'v1']]]);
+
+        $this->assertEquals(100, (float) $order->posted_sum);
+        $this->assertSame(0, $order->nested_gold_count);
+        $this->assertEquals(100, (float) $org->total_revenue);
+
+        // CR-H2(a): updating 'status' invalidates sum('amount') on relation with base where('status', 'posted').
+        $line->update(['status' => 'draft']);
+        $this->assertEquals(0, (float) $order->fresh()->posted_sum);
+
+        // CR-H2(b): dotted JSON path 'meta->nested.key' resolves to 'meta' (Laravel compiles '->nested.key' to literal key "nested.key").
+        $line->update(['meta' => ['nested.key' => 'gold']]);
+        $this->assertSame(1, $order->fresh()->nested_gold_count);
+
+        // Pure-relay model propagation via FlowFieldBatch::record().
+        FlowFieldCache::put($org, 'total_revenue', 999);
+        Schema::create('r1_relay_orders', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('org_id')]);
+        $relayOrder = R1RelayOrder::create(['org_id' => $org->id]);
+        FlowFieldBatch::record(R1RelayOrder::class, $relayOrder->id);
+        $this->assertNull(FlowFieldCache::get($org, 'total_revenue'));
+
+        // CR-H5: min-depth re-walk in batch defer() (A -> B -> C -> D, max_invalidation_depth = 2).
+        Schema::create('r1_dnodes', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('parent_id')->nullable(), $t->string('name')]);
+        $d = R1DepthNode::create(['name' => 'D']);
+        $c = R1DepthNode::create(['name' => 'C', 'parent_id' => $d->id]);
+        $b = R1DepthNode::create(['name' => 'B', 'parent_id' => $c->id]);
+        $a = R1DepthNode::create(['name' => 'A', 'parent_id' => $b->id]);
+
+        config(['flowfield.max_invalidation_depth' => 2]);
+        foreach ([$a, $b, $c, $d] as $n) {
+            FlowFieldCache::put($n, 'child_count', 1);
+        }
+
+        FlowFieldBatch::defer(function () use ($a, $b): void {
+            R1DepthNode::create(['name' => 'LeafA', 'parent_id' => $a->id]);
+            R1DepthNode::create(['name' => 'LeafB', 'parent_id' => $b->id]);
+        });
+
+        $this->assertNull(FlowFieldCache::get($d, 'child_count'));
+
+        // BackedEnum target ID normalization via reflection.
+        $norm = new ReflectionMethod(R1Line::class, 'normalizeTargetId');
+        $this->assertSame(7, $norm->invoke($line, R1SampleEnum::Seven));
+
+        // MorphPivot fallback check.
+        $pivot = (new R1MorphPivot)->setRawAttributes(['target_id' => 1]);
+        $rp = new \ReflectionProperty(MorphPivot::class, 'morphClass');
+        $rp->setValue($pivot, 'pivot_alias');
+        $resolveAttr = new ReflectionMethod(R1MorphPivot::class, 'resolveMorphTypeAttribute');
+        $this->assertSame('pivot_alias', $resolveAttr->invoke($pivot, 'target_type'));
+    }
+
+    public function test_round1_c3_cr_h3_morph_to_self_invalidation_and_flush_o1(): void
+    {
+        Schema::create('r1_plans', fn (Blueprint $t) => [$t->id(), $t->integer('price')]);
+        Schema::create('r1_morphs', function (Blueprint $t): void {
+            $t->id();
+            $t->string('target_type')->nullable();
+            $t->unsignedBigInteger('target_id')->nullable();
+        });
+
+        $p1 = R1Plan::create(['price' => 11]);
+        $p2 = R1Plan::create(['price' => 77]);
+        $item = R1MorphItem::create(['target_type' => R1Plan::class, 'target_id' => $p1->id]);
+
+        $this->assertEquals(11, $item->target_price_sum);
+
+        // Updating morph type to invalid class must not fatal in updated listener (CR-H3).
+        $item->update(['target_type' => 'legacy_invalid_type']);
+        $this->assertEquals(0, $item->target_price_sum);
+
+        // Routing through FlowFieldBatch::defer() works for local MorphTo self-invalidation.
+        $item->update(['target_type' => R1Plan::class, 'target_id' => $p1->id]);
+        $this->assertEquals(11, $item->target_price_sum);
+        FlowFieldBatch::defer(fn () => $item->update(['target_id' => $p2->id]));
+        $this->assertEquals(77, $item->target_price_sum);
+
+        // No-arg flushFlowFields() rotates entity epoch in O(1).
+        $epochKey = "flowfield:__epoch__:testing:r1_morphs:{$item->id}";
+        $beforeEpoch = Cache::store('array')->get($epochKey);
+        $item->flushFlowFields();
+        $afterEpoch = Cache::store('array')->get($epochKey);
+        $this->assertNotSame($beforeEpoch, $afterEpoch);
+    }
+
+    public function test_round1_q9_and_d1_list_edge_cases_and_discover_models_filter(): void
+    {
+        $this->artisan('flowfield:list', ['model' => 'App\\Models\\NoSuchModel'])->assertFailed();
+
+        $tmpDir = sys_get_temp_dir().'/r1_discover_'.uniqid();
+        mkdir($tmpDir, 0777, true);
+        config(['flowfield.model_paths' => ['R1Disc\\' => $tmpDir]]);
+
+        try {
+            $this->artisan('flowfield:list')
+                ->expectsOutput('No FlowField definitions found.')
+                ->assertSuccessful();
+
+            $exit = Artisan::call('flowfield:list', ['--json' => true]);
+            $this->assertSame(0, $exit);
+            $this->assertSame('[]', trim(Artisan::output()));
+
+            // Non-.php file must be ignored.
+            file_put_contents($tmpDir.'/Ignored.php.bak', "<?php\n");
+            $exit = Artisan::call('flowfield:list', ['--json' => true]);
+            $this->assertSame(0, $exit);
+            $this->assertSame('[]', trim(Artisan::output()));
+        } finally {
+            File::deleteDirectory($tmpDir);
+        }
+
+        // Non-JSON table output renders array ofMany and non-empty where.
+        $this->artisan('flowfield:list', ['model' => R1Parent::class])
+            ->expectsOutputToContain('["score","max"]')
+            ->assertSuccessful();
+    }
+
+    public function test_round1_a2_warm_batch_only_missing_race_skips_stale_write(): void
+    {
+        $state = (object) ['valueWrites' => 0];
+        $customer = TestCustomer::create(['name' => 'BatchRace']);
+        TestEntry::withoutEvents(fn () => TestEntry::create([
+            'customer_id' => $customer->id,
+            'amount' => 88,
+            'type' => 'invoice',
+        ]));
+
+        Cache::extend('wb_race_spy', function () use ($state) {
+            $store = new class($state) extends ArrayStore
+            {
+                public function __construct(private readonly object $state)
+                {
+                    parent::__construct();
+                }
+
+                public function add($key, $value, $seconds): bool
+                {
+                    if (str_contains((string) $key, ':__epoch__:root')) {
+                        return parent::put($key, $value, $seconds);
+                    }
+
+                    return false;
+                }
+
+                public function putMany(array $values, $seconds): bool
+                {
+                    foreach (array_keys($values) as $k) {
+                        if (! str_contains((string) $k, ':__epoch__:')) {
+                            $this->state->valueWrites++;
+                        }
+                    }
+
+                    return parent::putMany($values, $seconds);
+                }
+
+                public function forever($key, $value): bool
+                {
+                    if (! str_contains((string) $key, ':__epoch__:')) {
+                        $this->state->valueWrites++;
+                    }
+
+                    return parent::forever($key, $value);
+                }
+            };
+
+            return Cache::repository($store);
+        });
+
+        config([
+            'cache.stores.wb_race_spy' => ['driver' => 'wb_race_spy'],
+            'flowfield.cache.store' => 'wb_race_spy',
+            'flowfield.l1_cache' => false,
+        ]);
+        FlowFieldCache::resetMemoizedState();
+
+        FlowFieldCache::warmBatch([$customer], ['balance'], true);
+        $this->assertSame(0, $state->valueWrites);
+    }
+}
+
+enum R1SampleEnum: int
+{
+    case Seven = 7;
+}
+
+abstract class R1AbstractModel extends Model {}
+
+class R1Plan extends Model
+{
+    public $timestamps = false;
+
+    protected $table = 'r1_plans';
+
+    protected $guarded = [];
+}
+
+class R1Sub extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_subs';
+
+    protected $guarded = [];
+
+    public function plan(): BelongsTo
+    {
+        return $this->belongsTo(R1Plan::class, 'plan_id');
+    }
+
+    #[FlowField(method: 'lookup', relation: 'plan', column: 'price')]
+    protected function planPrice(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1Parent extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_parents';
+
+    protected $guarded = [];
+
+    public function events(): HasMany
+    {
+        return $this->hasMany(R1Event::class, 'parent_id');
+    }
+
+    public function limitedEvents(): HasMany
+    {
+        return $this->hasMany(R1Event::class, 'parent_id')->limit(10);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'events', column: 'label', ofMany: 'latest')]
+    protected function latestLabel(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'events', column: 'label', ofMany: 'oldest')]
+    protected function oldestLabel(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'events', column: 'label', ofMany: ['score', 'max'], where: ['score' => ['>=', 0]])]
+    protected function maxScoreLabel(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'events', column: 'label', ofMany: ['score', 'min'])]
+    protected function minScoreLabel(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'lookup', relation: 'limitedEvents', column: 'label', ofMany: 'latest')]
+    protected function limitedLatestLabel(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1Event extends Model
+{
+    use SoftDeletes;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_events';
+
+    protected $guarded = [];
+}
+
+class R1MorphItem extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_morphs';
+
+    protected $guarded = [];
+
+    public function target(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    #[FlowField(method: 'sum', relation: 'target', column: 'price')]
+    protected function targetPriceSum(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1McParent extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_mc_parents';
+
+    protected $guarded = [];
+
+    public function children(): HasMany
+    {
+        return $this->hasMany(R1McChild::class, 'parent_id');
+    }
+
+    #[FlowField(method: 'sum', relation: 'children', column: 'amount')]
+    protected function childSum(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1McChild extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_mc_children';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        R1McParent::class => 'parent_id',
+    ];
+}
+
+class R1Org extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_orgs';
+
+    protected $guarded = [];
+
+    public function orders(): HasMany
+    {
+        return $this->hasMany(R1Order::class, 'org_id');
+    }
+
+    public function lines(): HasManyThrough
+    {
+        return $this->hasManyThrough(R1Line::class, R1Order::class, 'org_id', 'order_id');
+    }
+
+    #[FlowField(method: 'sum', relation: 'lines', column: 'amount')]
+    protected function totalRevenue(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1Order extends Model
+{
+    use HasFlowFields;
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_orders';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        R1Org::class => 'org_id',
+    ];
+
+    public function postedLines(): HasMany
+    {
+        return $this->hasMany(R1Line::class, 'order_id')->where('status', 'posted');
+    }
+
+    public function lines(): HasMany
+    {
+        return $this->hasMany(R1Line::class, 'order_id');
+    }
+
+    #[FlowField(method: 'sum', relation: 'postedLines', column: 'amount')]
+    protected function postedSum(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'lines', where: ['meta->nested.key' => 'gold'])]
+    protected function nestedGoldCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1RelayOrder extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_relay_orders';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        R1Org::class => 'org_id',
+    ];
+}
+
+class R1Line extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_lines';
+
+    protected $guarded = [];
+
+    protected $casts = ['meta' => 'array'];
+
+    protected array $flowFieldTargets = [
+        R1Order::class => 'order_id',
+    ];
+}
+
+class R1DepthNode extends Model
+{
+    use HasFlowFields;
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r1_dnodes';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        self::class => 'parent_id',
+    ];
+
+    public function children(): HasMany
+    {
+        return $this->hasMany(self::class, 'parent_id');
+    }
+
+    #[FlowField(method: 'count', relation: 'children')]
+    protected function childCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R1MorphPivot extends MorphPivot
+{
+    use InvalidatesFlowFields;
+
+    protected $morphType = 'target_type';
 }
 
 class HardeningSoftNode extends Model

@@ -44,12 +44,12 @@ class FlowFieldListCommand extends BaseFlowFieldCommand
         $warnings = [];
 
         foreach ($models as $class) {
+            $instance = new $class;
             /** @var array<string, FlowFieldDefinition> $definitions */
-            $definitions = $class::getFlowFieldDefinitions();
+            $definitions = $instance->getFlowFieldDefinitions();
             $defaultStrategy = config('flowfield.order_by_strategy');
             $globalStrategy = is_string($defaultStrategy) ? $defaultStrategy : 'subquery';
             $seenCacheKeys = [];
-            $instance = new $class;
             $connectionName = $instance->getConnectionName() ?? (is_string(config('database.default')) ? config('database.default') : 'default');
             $tableName = $instance->getTable();
             $keyName = $instance->getKeyName();
@@ -196,8 +196,14 @@ class FlowFieldListCommand extends BaseFlowFieldCommand
             }
         }
 
-        // Conservative worst-case key estimate (17-char epochs + 36-char UUID id + separators).
-        $estimatedLength = strlen($prefix) + 1 + 17 + 1 + strlen($connectionName) + 1 + strlen($tableName) + 1 + 36 + 1 + 17 + 1 + strlen($cacheKey);
+        // Conservative worst-case encoded key estimate (17-char epochs + 36-char UUID id + separators).
+        $estimatedLength = strlen(FlowFieldCache::encodeSegment($prefix))
+            + 1 + 17
+            + 1 + strlen(FlowFieldCache::encodeSegment($connectionName))
+            + 1 + strlen(FlowFieldCache::encodeSegment($tableName))
+            + 1 + 36
+            + 1 + 17
+            + 1 + strlen(FlowFieldCache::encodeSegment($cacheKey));
         if ($estimatedLength > 220) {
             $warnings[] = "[warning] {$modelClass}.{$fieldName}: estimated cache key length ({$estimatedLength} bytes) exceeds 220 bytes and may hit Memcached's 250-byte limit.";
         }

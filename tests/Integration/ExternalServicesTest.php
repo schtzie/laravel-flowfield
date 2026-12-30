@@ -317,6 +317,22 @@ class ExternalServicesTest extends Orchestra
         $this->assertSame($subTagPosts, $joinTagPostsQuery->pluck('id')->all());
         $this->assertCount(2, $lookupSorted);
 
+        // Chained 'join'+'join' and mixed 'join'+'subquery' sorting verify unique aliases across strict SQL engines.
+        $chainedJoin = ItCustomer::query()
+            ->orderByFlowField('balance', 'desc', 'join')
+            ->orderByFlowField('line_count', 'asc', 'join')
+            ->orderBy('id');
+        $chainedJoinSql = strtolower($chainedJoin->toSql());
+        $this->assertStringContainsString('__ff_agg', $chainedJoinSql);
+        $this->assertStringContainsString('__ff_agg_2', $chainedJoinSql);
+        $this->assertSame(['Alpha', 'Beta'], $chainedJoin->pluck('name')->all());
+
+        $mixedSort = ItCustomer::query()
+            ->orderByFlowField('balance', 'desc', 'join')
+            ->orderByFlowField('invoice_count', 'asc', 'subquery')
+            ->orderBy('id');
+        $this->assertSame(['Alpha', 'Beta'], $mixedSort->pluck('name')->all());
+
         $this->expectException(InvalidArgumentException::class);
         ItCustomer::orderByFlowField('latest_kind', 'desc', 'join');
     }

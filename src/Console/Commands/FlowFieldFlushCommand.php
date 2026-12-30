@@ -63,7 +63,7 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
         /** @var Builder<Model> $query */
         $query = $instance->newQuery();
-        $query->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass, $connectionName): bool {
+        $completed = $query->select($keyName)->chunkById(200, function (Collection $records) use ($modelClass, $connectionName): bool {
             $ids = [];
 
             foreach ($records as $record) {
@@ -96,6 +96,12 @@ class FlowFieldFlushCommand extends BaseFlowFieldCommand
 
             return ! FlowFieldCache::lastOperationFailed();
         });
+
+        if (! $completed) {
+            $this->warn("Aborted flushing {$modelClass} due to a cache store failure.");
+
+            return self::FAILURE;
+        }
 
         $this->info("Flushed all FlowField caches for {$modelClass}.");
 
