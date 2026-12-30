@@ -1085,6 +1085,7 @@ class FlowFieldCalculator
             $keyName = $relation->getRelated()->getKeyName();
             $columns = static::resolveOfManyColumns($ofMany, $definition->column, $keyName);
             $table = $relation->getRelated()->getTable();
+            static::assertValidIdentifierSegments($table);
             $grammar = $query->getQuery()->getGrammar();
             $filterNullOrderCol = $ofMany !== 'latest' && $ofMany !== 'oldest';
             $firstOrderCol = true;

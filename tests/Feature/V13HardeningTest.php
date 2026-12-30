@@ -492,10 +492,10 @@ class V13HardeningTest extends TestCase
     public function test_a9_and_a10_l1_root_bound_epoch_colon_reject_encode_control_chars_and_digit_ttl(): void
     {
         config(['flowfield.l1_cache' => true, 'flowfield.l1_max_entries' => 2]);
-        $setRoot = new ReflectionMethod(FlowFieldCache::class, 'setL1RootEpoch');
-        $setRoot->invoke(null, 'r1', 'e1');
-        $setRoot->invoke(null, 'r2', 'e2');
-        $setRoot->invoke(null, 'r3', 'e3');
+        $setEpoch = new ReflectionMethod(FlowFieldCache::class, 'setL1Epoch');
+        $setEpoch->invoke(null, 'r1', 'e1', true);
+        $setEpoch->invoke(null, 'r2', 'e2', true);
+        $setEpoch->invoke(null, 'r3', 'e3', true);
 
         $ref = new ReflectionClass(FlowFieldCache::class);
         $roots = $ref->getProperty('l1RootEpochs')->getValue();
@@ -1226,6 +1226,59 @@ class V13HardeningTest extends TestCase
         $item->flushFlowFields();
         $afterEpoch = Cache::store('array')->get($epochKey);
         $this->assertNotSame($beforeEpoch, $afterEpoch);
+    }
+
+    public function test_round2_local_relation_pointer_ttl_not_frozen_and_low_polish(): void
+    {
+        Schema::create('r1_plans', fn (Blueprint $t) => [$t->id(), $t->integer('price')]);
+        Schema::create('r1_morphs', function (Blueprint $t): void {
+            $t->id();
+            $t->string('target_type')->nullable();
+            $t->unsignedBigInteger('target_id')->nullable();
+        });
+
+        $p1 = R1Plan::create(['price' => 10]);
+        $p2 = R1Plan::create(['price' => 25]);
+        $item = R1MorphItem::create(['target_type' => R1Plan::class, 'target_id' => $p1->id]);
+
+        // Populate memoized local relation pointers while ttl=0.
+        config(['flowfield.cache.ttl' => 0]);
+        $item->update(['target_id' => $p2->id]);
+        $this->assertEquals(25, $item->target_price_sum);
+
+        // Switching ttl to null without resetting memoized state must still self-invalidate.
+        config(['flowfield.cache.ttl' => null]);
+        $this->assertEquals(25, $item->target_price_sum);
+        $item->update(['target_id' => $p1->id]);
+        $this->assertEquals(10, $item->target_price_sum);
+
+        // rewriteColumnForAlias strips quotes per dot-separated segment.
+        $rewrite = new ReflectionMethod($item, 'rewriteColumnForAlias');
+        $this->assertSame('ff_alias.status', $rewrite->invoke($item, '`nodes`.`status`', 'nodes', 'ff_alias'));
+
+        // defer() redacts QueryException messages to SQLSTATE-only.
+        Log::shouldReceive('warning')
+            ->once()
+            ->withArgs(static function (string $message, array $context): bool {
+                return str_contains($message, 'batch flush failed')
+                    && ($context['exception_class'] ?? null) === QueryException::class
+                    && str_contains((string) ($context['exception'] ?? ''), 'SQLSTATE')
+                    && ! str_contains((string) ($context['exception'] ?? ''), 'SECRET_BATCH_VALUE');
+            });
+        try {
+            FlowFieldBatch::defer(
+                static function (): void {
+                    FlowFieldBatch::record(R1MorphItem::class, 1);
+                    throw new RuntimeException('primary error');
+                },
+                static function (): void {
+                    throw new QueryException('sqlite', 'select ?', ['SECRET_BATCH_VALUE'], new RuntimeException('db error'));
+                },
+            );
+            $this->fail('Expected primary error.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('primary error', $e->getMessage());
+        }
     }
 
     public function test_round1_q9_and_d1_list_edge_cases_and_discover_models_filter(): void

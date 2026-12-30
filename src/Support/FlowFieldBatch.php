@@ -4,6 +4,7 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -63,9 +64,14 @@ class FlowFieldBatch
                         throw $flushException;
                     }
 
+                    // Avoid leaking SQL statements or bound serialized cache values from QueryException.
+                    $safeMessage = $flushException instanceof QueryException
+                        ? 'Database cache store query failed (SQLSTATE '.$flushException->getCode().').'
+                        : substr($flushException->getMessage(), 0, 256);
+
                     Log::warning('FlowField batch flush failed while unwinding callback exception.', [
                         'exception_class' => $flushException::class,
-                        'exception' => substr($flushException->getMessage(), 0, 256),
+                        'exception' => $safeMessage,
                     ]);
                 }
             }

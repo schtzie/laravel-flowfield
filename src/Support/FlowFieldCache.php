@@ -37,7 +37,7 @@ class FlowFieldCache
     /** @var array<string, bool> */
     protected static array $relationBaseWheresCache = [];
 
-    /** @var array<string, array<int, array{cacheKey: string, fk: string, morphType: ?string}>> */
+    /** @var array<string, array<int, array{cacheKey: string, fk: string, morphType: ?string, ttl: ?int}>> */
     protected static array $localRelationPointersCache = [];
 
     /** @var array<string, mixed> */
@@ -193,8 +193,8 @@ class FlowFieldCache
      * @internal
      *
      * @param  string  $modelClass
-     * @param  callable(): array<int, array{cacheKey: string, fk: string, morphType: ?string}>  $resolver
-     * @return array<int, array{cacheKey: string, fk: string, morphType: ?string}>
+     * @param  callable(): array<int, array{cacheKey: string, fk: string, morphType: ?string, ttl: ?int}>  $resolver
+     * @return array<int, array{cacheKey: string, fk: string, morphType: ?string, ttl: ?int}>
      */
     public static function memoizeLocalRelationPointers(string $modelClass, callable $resolver): array
     {
@@ -870,6 +870,7 @@ class FlowFieldCache
             if (! static::usesFlowFields($modelClass)) {
                 return;
             }
+            static::resolveEpochTtl();
             [$prefix, $conn, $tbl, $encodedId] = static::encodeEntityParts($modelClass, $id, $connection);
             $encodedField = static::encodeSegment($field);
             static::forgetL1Field($prefix, $conn, $tbl, $encodedId, $encodedField);
@@ -992,7 +993,7 @@ class FlowFieldCache
             static::putManyChunked($epochWrites, $epochTtl);
 
             foreach ($epochWrites as $epochKey => $token) {
-                static::setL1EntityEpoch($epochKey, $token, $epochTtl);
+                static::setL1Epoch($epochKey, $token, false, $epochTtl);
             }
         } catch (Throwable $e) {
             foreach (array_keys($epochWrites) as $epochKey) {
@@ -2003,7 +2004,7 @@ class FlowFieldCache
     {
         $store = static::store();
         $token = static::generateEpochToken();
-        $ttl = $epochTtl ?? static::resolveEpochTtl();
+        $ttl = func_num_args() >= 3 ? $epochTtl : static::resolveEpochTtl();
 
         $written = $ttl === null
             ? $store->forever($epochKey, $token)
@@ -2349,36 +2350,10 @@ class FlowFieldCache
     protected static function setL1Epoch(string $epochKey, string $token, bool $isRoot, ?int $ttl = null): void
     {
         if ($isRoot) {
-            static::setL1RootEpoch($epochKey, $token, $ttl);
+            static::storeInBoundedL1(static::$l1RootEpochs, static::$l1RootEpochExpiresAt, $epochKey, $token, $ttl);
         } else {
-            static::setL1EntityEpoch($epochKey, $token, $ttl);
+            static::storeInBoundedL1(static::$l1EntityEpochs, static::$l1EntityEpochExpiresAt, $epochKey, $token, $ttl);
         }
-    }
-
-    /**
-     * Store a root epoch token in the bounded L1 root epoch map.
-     *
-     * @param  string  $epochKey
-     * @param  string  $token
-     * @param  ?int  $ttl
-     * @return void
-     */
-    protected static function setL1RootEpoch(string $epochKey, string $token, ?int $ttl = null): void
-    {
-        static::storeInBoundedL1(static::$l1RootEpochs, static::$l1RootEpochExpiresAt, $epochKey, $token, $ttl);
-    }
-
-    /**
-     * Store an entity epoch token in the bounded L1 entity epoch map.
-     *
-     * @param  string  $epochKey
-     * @param  string  $token
-     * @param  ?int  $ttl
-     * @return void
-     */
-    protected static function setL1EntityEpoch(string $epochKey, string $token, ?int $ttl = null): void
-    {
-        static::storeInBoundedL1(static::$l1EntityEpochs, static::$l1EntityEpochExpiresAt, $epochKey, $token, $ttl);
     }
 
     /**

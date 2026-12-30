@@ -204,7 +204,7 @@ trait HasFlowFields
             $resolved = [];
 
             foreach ($definitions as $definition) {
-                if (FlowFieldCache::resolveTtl($definition->ttl) === 0 || ! method_exists($probe, $definition->relation)) {
+                if (! method_exists($probe, $definition->relation)) {
                     continue;
                 }
 
@@ -219,6 +219,7 @@ trait HasFlowFields
                     'cacheKey' => $definition->getCacheKeyName(),
                     'fk' => $relation->getForeignKeyName(),
                     'morphType' => $relation instanceof MorphTo ? $relation->getMorphType() : null,
+                    'ttl' => $definition->ttl,
                 ];
             }
 
@@ -228,6 +229,10 @@ trait HasFlowFields
         $affectedKeys = [];
 
         foreach ($pointers as $pointer) {
+            if (FlowFieldCache::resolveTtl($pointer['ttl']) === 0) {
+                continue;
+            }
+
             $fkChanged = $this->wasChanged($pointer['fk']);
             $typeChanged = $pointer['morphType'] !== null && $this->wasChanged($pointer['morphType']);
 
@@ -245,7 +250,7 @@ trait HasFlowFields
         $modelClass = static::class;
 
         if (FlowFieldBatch::isActive()) {
-            FlowFieldBatch::record($modelClass, $key, $connStr, $this->getConnection());
+            FlowFieldBatch::record($modelClass, $key, $connStr, $this->getConnection(), propagate: false);
 
             return;
         }
@@ -607,8 +612,14 @@ trait HasFlowFields
             }
         }
 
-        $unquotedBase = trim($baseCol, '"`[]');
-        $unquotedTable = trim($relatedTable, '"`[]');
+        $unquotedBase = implode('.', array_map(
+            static fn (string $segment): string => trim($segment, '"`[]'),
+            explode('.', $baseCol),
+        ));
+        $unquotedTable = implode('.', array_map(
+            static fn (string $segment): string => trim($segment, '"`[]'),
+            explode('.', $relatedTable),
+        ));
 
         if (str_starts_with($unquotedBase, $unquotedTable.'.')) {
             return $subTable.'.'.substr($unquotedBase, strlen($unquotedTable) + 1).$jsonSuffix;
