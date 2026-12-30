@@ -101,7 +101,7 @@ Use these helpers when you want to recompute values on demand, clear cached entr
 
 ### Force Recalculate (`calcFlowFields`)
 
-Computes and stores cacheable FlowField values immediately (coalescing compatible aggregates on the same relation and `where` signature into one query, and skipping fields whose resolved TTL is `0` without running SQL):
+Computes and stores cacheable FlowField values immediately via `FlowFieldCache::warm()` (coalescing compatible aggregates on the same relation and `where` signature into one query, and skipping fields whose resolved TTL is `0` without running SQL). Throws `InvalidArgumentException` on unpersisted models (`getKey() === null`):
 
 ```php
 $customer->calcFlowFields('balance', 'entry_count');
@@ -110,7 +110,7 @@ $customer->calcFlowFields();
 
 ### Flush Cache (`flushFlowFields`)
 
-Invalidates cached values for one or all fields on a record:
+Invalidates cached values for one or all fields on a persisted record (throws `InvalidArgumentException` when `getKey() === null`). Calling `flushFlowFields()` with no arguments delegates directly to `FlowFieldCache::invalidateAll()` for an O(1) entity-epoch rotation. Passing specific field names invalidates each field via `FlowFieldCache::invalidate()` and short-circuits on the first cache store failure when `fail_open` is `true`:
 
 ```php
 $customer->flushFlowFields('balance');
@@ -141,10 +141,11 @@ $definitions['balance']->orderByStrategy; // null (or 'subquery' / 'join')
 
 `FlowFieldCache` exposes static helpers including `get()`, `put()`, `remember()`, `invalidate()`, `invalidateAll()`, `invalidateMany()`, `warm()`, `warmBatch()`, `flush()`, `flushL1()`, `buildKey()`, `buildKeyFromParts()`, `buildTag()`, `usesFlowFields()`, `usesInvalidatesFlowFields()`, and `resetMemoizedState()`.
 
-- `FlowFieldCache::warm()` throws `InvalidArgumentException` on unpersisted `HasFlowFields` models (`getKey() === null`) and uses single-model `calculateMany()` without `GROUP BY`.
-- `FlowFieldCache::flush()` rotates the root epoch token in O(1) across all cache stores (including `array`, `file`, `database`, Memcached, and Redis) without calling `Cache::tags()` or wiping unrelated application keys. It no longer throws `LogicException` on untagged stores.
-- `FlowFieldCache::flushL1()` clears only the in-request L1 value and epoch caches while keeping immutable trait and model metadata caches warm.
-- `FlowFieldCache::resetMemoizedState()` clears memoized table/connection metadata, trait checks, L1 values, cached epoch tokens, and pending Laravel 10 `retrieved` fallbacks for runtime config switches, multi-tenant connection changes, or tests.
+- `FlowFieldCache::warm()` throws `InvalidArgumentException` on unpersisted `HasFlowFields` models (`getKey() === null`), snapshots or atomically initializes epochs before SQL, runs single-model `calculateMany()` without `GROUP BY`, and writes results via TTL-grouped chunked `putMany()`.
+- `FlowFieldCache::invalidate($modelClass, $id, $field, $connection)` bypasses in-process L1 epoch caches and reads current root and entity epochs from L2 so a stale L1 epoch never forgets the wrong L2 key.
+- `FlowFieldCache::flush()` rotates the root epoch token in O(1) across all cache stores (including `array`, `file`, `database`, Memcached, and Redis) without calling `Cache::tags()` or wiping unrelated application keys. It honors `flowfield.cache.epoch_ttl` when configured and never throws `LogicException` on untagged stores.
+- `FlowFieldCache::flushL1()` clears only the in-request L1 value and epoch caches (and their TTL timestamps) while keeping immutable trait and model metadata caches warm.
+- `FlowFieldCache::resetMemoizedState()` clears memoized table/connection metadata, trait checks, relation base-where checks, local relation pointer metadata, `FlowFieldCalculator` concrete-model checks, L1 values and epochs, failure state, and pending Laravel 10 `retrieved` fallbacks for runtime config switches, multi-tenant connection changes, or tests.
 
 ```php
 use Schtzie\FlowField\Support\FlowFieldCache;
@@ -176,11 +177,14 @@ FlowFieldCache::resetMemoizedState();
 
 ## Artisan Commands
 
-All commands discover concrete `HasFlowFields` models using `config('flowfield.model_paths')` (defaulting at runtime to `App\Models\` under `app_path('Models')` when empty; see [Model Discovery Paths](configuration-and-octane.md#model-discovery-paths) for custom paths and `config:cache` notes). `flowfield:warm` and `flowfield:flush` support `--id=0` and reject `--id` when no model argument is supplied.
+All commands discover concrete `HasFlowFields` models from `.php` files under `config('flowfield.model_paths')` (defaulting at runtime to `App\Models\` under `app_path('Models')` when empty; see [Model Discovery Paths](configuration-and-octane.md#model-discovery-paths) for custom paths and `config:cache` notes). `flowfield:warm` and `flowfield:flush` support `--id=0` and reject `--id` when no model argument is supplied. `flowfield:warm` also requires a `model` argument whenever `--field` is supplied.
 
 ### Inspect Definitions (`flowfield:list`)
 
-Lists declared FlowFields, resolved TTLs, effective `orderByStrategy`, cache keys, `where` clauses, and `[v2.0 deprecation]` warnings for `v2.0`-deferred definitions (`lookup` + `'*'`, `distinct: true` on non-distinct methods, and `sum`/`avg`/`average` + `'*'`):
+Lists declared FlowFields, resolved TTLs, effective `orderByStrategy` (reporting `'subquery'` for `lookup` and `ofMany` fields even when global `order_by_strategy` is `'join'`), cache keys, `where` clauses, `[v2.0 deprecation]` warnings, and configuration diagnostics:
+
+- **`[v2.0 deprecation]` warnings**: `lookup` with `column: '*'`, `distinct: true` on non-distinct methods, and `sum`/`avg`/`average` with `column: '*'`.
+- **`[warning]` diagnostics**: `count` with `distinct: true` and `column: '*'` (ignored because `COUNT(DISTINCT *)` is invalid SQL), duplicate `cacheKey` collisions on the same model, missing relation methods, invalid `ofMany` selectors, and estimated worst-case encoded key lengths exceeding `220` bytes (Memcached enforces a `250`-byte limit).
 
 ```bash
 php artisan flowfield:list
@@ -189,7 +193,7 @@ php artisan flowfield:list "App\Models\Customer" --json
 
 ### Warm Cache
 
-Precomputes and stores cacheable FlowFields (resolved `ttl !== 0`). `flowfield:warm` verifies that a targeted `--id` record exists before warming, skips fields whose resolved TTL is `0`, supports `--missing` to skip entries already present in cache via `warmBatch(..., true)`, and accepts `--chunk=200` to tune chunk size:
+Precomputes and stores cacheable FlowFields (resolved `ttl !== 0`). `flowfield:warm` requires a `model` argument with `--id` or `--field`, verifies that a targeted `--id` record exists before warming, skips `ttl: 0` fields (and skips models whose declared fields all resolve to `ttl: 0` without querying the table), supports `--missing` to skip entries already present in cache via `warmBatch(..., true)`, and accepts `--chunk=200` to tune chunk size:
 
 ```bash
 # Warm all discovered models
@@ -201,26 +205,26 @@ php artisan flowfield:warm "App\Models\Customer" --missing --chunk=500
 # Warm a specific record (supports --id=0; requires model)
 php artisan flowfield:warm "App\Models\Customer" --id=42
 
-# Warm a specific field (validated against definitions; skips ttl: 0)
+# Warm a specific field (requires model; validated against definitions; skips ttl: 0)
 php artisan flowfield:warm "App\Models\Customer" --field=balance
 ```
 
 ### Flush Cache
 
-Invalidates FlowField cache keys per record without querying unrelated tables or wiping non-FlowField entries. When `--id` is supplied, `flowfield:flush` calls `FlowFieldCache::invalidateAll()` directly without loading the record from the database:
+Invalidates FlowField cache keys per record without querying unrelated tables or wiping non-FlowField entries. For whole-model flushes, `flowfield:flush` runs a read-only `getMultiple()` epoch existence check per 200-row chunk so cold, uncached rows are skipped without minting new epoch keys, then rotates epochs only for cached IDs via `FlowFieldCache::invalidateMany()`. If the cache store fails (even with `fail_open: true`), `flowfield:flush` aborts the remaining chunks and exits with a non-zero status code. When `--id` is supplied, it calls `FlowFieldCache::invalidateAll()` directly without loading the record from the database:
 
 ```bash
 # Invalidate FlowField entries for all discovered models (configured model_paths, defaulting to app/Models)
 php artisan flowfield:flush
 
-# Invalidate FlowField entries for a specific model (selects key column only)
+# Invalidate FlowField entries for a specific model (selects key column only; skips cold rows)
 php artisan flowfield:flush "App\Models\Customer"
 
 # Invalidate FlowField entries for a specific record (supports --id=0; requires model)
 php artisan flowfield:flush "App\Models\Customer" --id=42
 ```
 
-`flowfield:flush` does not call `FlowFieldCache::flush()`; it calls `FlowFieldCache::invalidateAll()` per record for discovered or targeted models.
+`flowfield:flush` does not call `FlowFieldCache::flush()`; it invalidates per record for discovered or targeted models.
 
 ---
 

@@ -322,11 +322,11 @@ protected function distinctAmountSum(): Attribute { ... }
 protected function distinctAmountAvg(): Attribute { ... }
 ```
 
-For `sum`, `avg`, and `average`, `distinct: true` applies only when `column !== '*'` (if `column` is `'*'`, `distinct` is ignored). For `count`, `distinct: true` compiles to `distinct()->count($column)` / `COUNT(DISTINCT $column)`, so always pass an explicit column name instead of `'*'`.
+For `sum`, `avg`, `average`, and `count`, `distinct: true` applies only when `column !== '*'`. When `column` is `'*'`, `distinct` is ignored (`COUNT(*)` instead of invalid `COUNT(DISTINCT *)`), and `flowfield:list` reports a warning so you can specify an explicit column name.
 
 ## No-Cache Mode (`ttl: 0`)
 
-Set `ttl: 0` on `#[FlowField]` or set `'ttl' => 0` in `config/flowfield.php` to bypass both L1 and L2 cache reads and writes. The value is calculated directly from the database on every access. A field with an explicit positive `ttl` (for example, `ttl: 300`) still caches when global `cache.ttl` is `0`, and negative or non-integer TTL values throw `InvalidArgumentException`.
+Set `ttl: 0` on `#[FlowField]` or set `'ttl' => 0` in `config/flowfield.php` to bypass both L1 and L2 cache reads and writes. The value is calculated directly from the database on every access. A field with an explicit positive `ttl` (for example, `ttl: 300`) still caches when global `cache.ttl` is `0`. `FlowFieldCache::resolveTtl()` accepts non-negative integers, digit-only strings (for example from `.env`), or `null`, and throws `InvalidArgumentException` on negative, non-numeric, or overflowing values.
 
 ```php
 #[FlowField(method: 'sum', relation: 'entries', column: 'amount', ttl: 0)]
@@ -341,13 +341,13 @@ $customer->live_balance; // queries DB on every read
 $customer->balance;      // served from cache, invalidated on write
 ```
 
-- `calcFlowFields()`, `FlowFieldCache::warm()`, `FlowFieldCache::warmBatch()`, `withFlowFields()` (Laravel 11+), `auto_warm`, and `flowfield:warm` skip fields whose resolved TTL is `0` before executing SQL (when `--field` targets a `ttl: 0` field, `flowfield:warm` prints a skipped notice).
+- `calcFlowFields()`, `FlowFieldCache::warm()`, `FlowFieldCache::warmBatch()`, `withFlowFields()` (Laravel 11+), `auto_warm`, and `flowfield:warm` skip fields whose resolved TTL is `0` before executing SQL (when `--field` targets a `ttl: 0` field, or when every field on a model resolves to `ttl: 0`, `flowfield:warm` prints a skipped notice without querying the table).
 - Event-driven `invalidateAll()` still rotates the entity epoch even when `config('flowfield.cache.ttl') = 0`, so stale keys from earlier positive TTLs or fields with positive attribute overrides are invalidated on write. With `fail_open: false`, a cache store outage during a write event can still throw an exception.
-- Positive `ttl` values apply only to the L2 cache store (`$store->put($key, $value, $ttl)`). The in-request L1 array cache does not expire entries by timer; it clears on invalidation, FIFO eviction (`l1_max_entries`), `flushL1()`, or Octane's `ResetFlowFieldState`.
+- Finite positive `ttl` values expire entries in both L2 (`$store->put($key, $value, $ttl)`) and the in-request L1 array cache (tracked per entry via `Carbon::now()`, compatible with `Carbon::setTestNow()`). Entries with `ttl: null` stay in L1 until invalidation, FIFO eviction (`l1_max_entries`), `flushL1()`, or Octane/Queue lifecycle resets.
 
 ## Bulk Access (`getFlowFieldValues`)
 
-Retrieve multiple FlowField values as an associative array using the same cache semantics as normal attribute access:
+Retrieve multiple FlowField values as an associative array in the requested field order. `getFlowFieldValues()` delegates to `FlowFieldCache::rememberMany()`, which computes `ttl: 0` fields in one coalesced `calculateMany()` query, reads root and entity epochs in one `getMultiple()` call, fetches all cacheable field keys in one `getMultiple()` call (honoring fresh L1 hits), computes only cache misses via coalesced `calculateMany()`, and writes misses back via TTL-grouped chunked `putMany()`:
 
 ```php
 // All FlowFields on the model
