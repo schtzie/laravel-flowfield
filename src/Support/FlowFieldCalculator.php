@@ -18,7 +18,9 @@ use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Grammar;
 use Illuminate\Database\MySqlConnection;
 use InvalidArgumentException;
+use PDO;
 use ReflectionClass;
+use Throwable;
 
 /**
  * Executes aggregate, lookup, and inline ofMany queries for a FlowFieldDefinition
@@ -594,7 +596,25 @@ class FlowFieldCalculator
         $driver = is_string($driver) ? $driver : '';
         /** @phpstan-ignore function.alreadyNarrowedType */
         $isMaria = $connection instanceof MySqlConnection && method_exists($connection, 'isMaria') && $connection->isMaria();
-        $version = $connection instanceof Connection ? $connection->getServerVersion() : '';
+        $version = '';
+
+        if ($connection instanceof Connection) {
+            /** @phpstan-ignore function.alreadyNarrowedType */
+            if (method_exists($connection, 'getServerVersion')) {
+                $version = $connection->getServerVersion();
+            } else {
+                try {
+                    $raw = $connection->getPdo()->getAttribute(PDO::ATTR_SERVER_VERSION);
+                    if (is_string($raw)) {
+                        $isMaria = $isMaria || stripos($raw, 'mariadb') !== false;
+                        $version = preg_replace(['/^5\.5\.5-/', '/-MariaDB.*$/i'], '', $raw) ?? $raw;
+                    }
+                } catch (Throwable) {
+                    $version = '';
+                }
+            }
+        }
+
         $cacheKey = $driver.'|'.($isMaria ? 'maria' : '').'|'.$version;
 
         if (isset(static::$windowSupportCache[$cacheKey])) {
@@ -707,10 +727,12 @@ class FlowFieldCalculator
      * normalized empty values without executing SQL.
      *
      * @param  array<int, Model>  $models
-     * @param  MorphTo<*, *>  $sampleRelation
+     * @param  MorphTo  $sampleRelation
      * @param  array<int, FlowFieldDefinition>  $group
      * @param  array<string, array<string, mixed>>  $results
      * @return void
+     *
+     * @phpstan-ignore missingType.generics (MorphTo has 2 templates on Laravel 10-12/13.49 and 3 on newer 13.x)
      */
     protected static function calculateMorphToBatchGroup(
         array $models,
