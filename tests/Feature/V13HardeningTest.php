@@ -1374,6 +1374,133 @@ class V13HardeningTest extends TestCase
         FlowFieldCache::warmBatch([$customer], ['balance'], true);
         $this->assertSame(0, $state->valueWrites);
     }
+
+    public function test_irrelevant_update_skips_ancestor_propagation_and_preserves_relevant_through_ancestor(): void
+    {
+        Schema::create('r3_orgs', fn (Blueprint $t) => [$t->id(), $t->string('name')]);
+        Schema::create('r3_orders', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('org_id')]);
+        Schema::create('r3_lines', function (Blueprint $t): void {
+            $t->id();
+            $t->unsignedBigInteger('order_id');
+            $t->string('status')->default('draft');
+            $t->string('notes')->nullable();
+        });
+
+        $org = R3Org::create(['name' => 'Org']);
+        $order = R3Order::create(['org_id' => $org->id]);
+        $line = R3Line::create(['order_id' => $order->id, 'status' => 'draft', 'notes' => 'a']);
+
+        // Warm both Org fields and Order field.
+        $this->assertSame(1, $order->line_count);
+        $this->assertSame(1, $org->order_count);
+        $this->assertSame(0, $org->active_line_count);
+
+        config(['flowfield.auto_warm' => true]);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+
+        // Updating an untracked column ('notes') must NOT load Order/Org or auto-warm ancestors.
+        $line->update(['notes' => 'irrelevant']);
+        $queries = DB::getQueryLog();
+        $this->assertCount(1, $queries, 'Expected only the UPDATE query for an irrelevant column change.');
+        $this->assertSame(1, FlowFieldCache::get($order, 'line_count'));
+        $this->assertSame(0, FlowFieldCache::get($org, 'active_line_count'));
+
+        // Updating 'status' affects Org::active_line_count (via hasManyThrough) even though Order::line_count is unaffected.
+        $line->update(['status' => 'active']);
+        $this->assertSame(1, $org->fresh()->active_line_count);
+    }
+
+    public function test_batch_record_inside_defer_propagates_ancestors_in_single_where_in_query(): void
+    {
+        Schema::create('r3_orgs', fn (Blueprint $t) => [$t->id(), $t->string('name')]);
+        Schema::create('r3_orders', fn (Blueprint $t) => [$t->id(), $t->unsignedBigInteger('org_id')]);
+
+        $orgs = [];
+        $orders = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $orgs[$i] = R3Org::create(['name' => "Org {$i}"]);
+            $orders[$i] = R3Order::create(['org_id' => $orgs[$i]->id]);
+            FlowFieldCache::put($orgs[$i], 'order_count', 999);
+        }
+
+        config(['flowfield.auto_warm' => false]);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+
+        FlowFieldBatch::defer(function () use ($orders): void {
+            foreach ($orders as $order) {
+                FlowFieldBatch::record(R3Order::class, $order->id);
+            }
+        });
+
+        $selects = array_values(array_filter(
+            DB::getQueryLog(),
+            static fn (array $q): bool => str_starts_with(strtolower(ltrim($q['query'])), 'select'),
+        ));
+
+        $this->assertCount(1, $selects, 'Expected a single batched WHERE IN SELECT for ancestor propagation.');
+
+        foreach ($orgs as $org) {
+            $this->assertNull(FlowFieldCache::get($org, 'order_count'));
+        }
+
+        // Custom flusher receives propagated ancestors, and max_invalidation_depth=0 skips propagation.
+        $flushed = [];
+        FlowFieldBatch::defer(
+            static function () use ($orders): void {
+                FlowFieldBatch::record(R3Order::class, $orders[1]->id);
+            },
+            static function (string $class, int|string $id) use (&$flushed): void {
+                $flushed[] = [$class, $id];
+            },
+        );
+        $this->assertContains([R3Org::class, $orgs[1]->id], $flushed);
+
+        $flushedDepth0 = [];
+        config(['flowfield.max_invalidation_depth' => 0]);
+        FlowFieldBatch::defer(
+            static function () use ($orders): void {
+                FlowFieldBatch::record(R3Order::class, $orders[1]->id);
+            },
+            static function (string $class, int|string $id) use (&$flushedDepth0): void {
+                $flushedDepth0[] = [$class, $id];
+            },
+        );
+        $this->assertSame([[R3Order::class, $orders[1]->id]], $flushedDepth0);
+
+        // If expandPendingPropagation() throws (e.g. missing table), static state and custom flusher must be cleared.
+        config(['flowfield.max_invalidation_depth' => 5]);
+        Schema::dropIfExists('r3_orders');
+        $staleFlusherCalled = false;
+        $threw = false;
+        try {
+            FlowFieldBatch::defer(
+                static function () use ($orders): void {
+                    FlowFieldBatch::record(R3Order::class, $orders[1]->id);
+                },
+                static function () use (&$staleFlusherCalled): void {
+                    $staleFlusherCalled = true;
+                },
+            );
+        } catch (QueryException) {
+            $threw = true;
+        }
+        $this->assertTrue($threw);
+        $this->assertFalse($staleFlusherCalled);
+
+        $nextFlushed = [];
+        FlowFieldBatch::defer(
+            static function () use ($orgs): void {
+                FlowFieldBatch::record(R3Org::class, $orgs[2]->id);
+            },
+            static function (string $class, int|string $id) use (&$nextFlushed): void {
+                $nextFlushed[] = [$class, $id];
+            },
+        );
+        $this->assertFalse($staleFlusherCalled);
+        $this->assertSame([[R3Org::class, $orgs[2]->id]], $nextFlushed);
+    }
 }
 
 enum R1SampleEnum: int
@@ -1873,4 +2000,79 @@ class HardeningNoCacheModel extends Model
     {
         return Attribute::make(get: fn () => null);
     }
+}
+
+class R3Org extends Model
+{
+    use HasFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r3_orgs';
+
+    protected $guarded = [];
+
+    public function orders(): HasMany
+    {
+        return $this->hasMany(R3Order::class, 'org_id');
+    }
+
+    public function lines(): HasManyThrough
+    {
+        return $this->hasManyThrough(R3Line::class, R3Order::class, 'org_id', 'order_id');
+    }
+
+    #[FlowField(method: 'count', relation: 'orders')]
+    protected function orderCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+
+    #[FlowField(method: 'count', relation: 'lines', where: ['status' => 'active'])]
+    protected function activeLineCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R3Order extends Model
+{
+    use HasFlowFields;
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r3_orders';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        R3Org::class => 'org_id',
+    ];
+
+    public function lines(): HasMany
+    {
+        return $this->hasMany(R3Line::class, 'order_id');
+    }
+
+    #[FlowField(method: 'count', relation: 'lines')]
+    protected function lineCount(): Attribute
+    {
+        return Attribute::make(get: fn () => null);
+    }
+}
+
+class R3Line extends Model
+{
+    use InvalidatesFlowFields;
+
+    public $timestamps = false;
+
+    protected $table = 'r3_lines';
+
+    protected $guarded = [];
+
+    protected array $flowFieldTargets = [
+        R3Order::class => 'order_id',
+    ];
 }

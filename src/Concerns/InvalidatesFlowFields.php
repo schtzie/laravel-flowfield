@@ -123,7 +123,11 @@ trait InvalidatesFlowFields
         $affectedFields = (! $pointerChanged && $parentClass !== null) ? $this->getAffectedFields($parentClass) : null;
 
         if ($affectedFields !== null && empty($affectedFields)) {
-            if ($parentClass !== null && $parentId !== null && static::usesInvalidatesFlowFields($parentClass)) {
+            if ($parentClass !== null
+                && $parentId !== null
+                && static::usesInvalidatesFlowFields($parentClass)
+                && static::hasAffectedAncestorForChanges($parentClass, array_keys($this->getChanges()), $this->getKeyName())
+            ) {
                 $this->invalidateAndMaybeWarm($parentClass, $parentId, []);
             }
 
@@ -298,6 +302,23 @@ trait InvalidatesFlowFields
     }
 
     /**
+     * Expose declared parent target metadata for static ancestor-relevance checks.
+     *
+     * Must be public because traits scope protected property access to the calling class in PHP.
+     *
+     * @internal
+     *
+     * @return array{targets: array<int, class-string<Model>>, has_morph: bool}
+     */
+    public function getFlowFieldStaticTargetMeta(): array
+    {
+        return [
+            'targets' => array_keys($this->flowFieldTargets ?? []),
+            'has_morph' => ! empty($this->morphFlowFieldTargets ?? []),
+        ];
+    }
+
+    /**
      * Compute the minimal column list needed to read this model's parent target pointers during multi-hop propagation.
      *
      * Must be public because traits scope protected property access to the calling class in PHP.
@@ -319,29 +340,6 @@ trait InvalidatesFlowFields
         }
 
         return array_values(array_unique($cols));
-    }
-
-    /**
-     * Queue ancestor target invalidations from FlowFieldBatch::record() for pure-relay models.
-     *
-     * @internal
-     *
-     * @param  class-string<Model>  $targetClass
-     * @param  int|string  $parentId
-     * @param  ?string  $connectionName
-     * @param  ConnectionInterface  $connection
-     * @param  int  $depth
-     * @return void
-     */
-    public function propagateAncestorsFromBatch(
-        string $targetClass,
-        int|string $parentId,
-        ?string $connectionName,
-        ConnectionInterface $connection,
-        int $depth,
-    ): void {
-        $visited = [];
-        $this->propagateToAncestors($targetClass, $parentId, $connectionName, $connection, $visited, $depth);
     }
 
     /**
@@ -515,16 +513,97 @@ trait InvalidatesFlowFields
      */
     protected function getAffectedFields(string $targetClass): ?array
     {
+        return static::getAffectedFieldsForColumns($targetClass, array_keys($this->getChanges()), $this->getKeyName());
+    }
+
+    /**
+     * Determine whether any reachable ancestor class (up to max_invalidation_depth) could be
+     * affected by the given changed columns, without executing SQL queries.
+     *
+     * Conservatively returns true if any class along the static chain declares $morphFlowFieldTargets.
+     *
+     * @param  class-string<Model>  $parentClass
+     * @param  array<int, string>  $changedColumns
+     * @param  string  $sourceKeyName
+     * @return bool
+     */
+    protected static function hasAffectedAncestorForChanges(string $parentClass, array $changedColumns, string $sourceKeyName): bool
+    {
+        $maxDepth = static::maxInvalidationDepth();
+
+        if ($maxDepth === 0) {
+            return false;
+        }
+
+        /** @var array<string, bool> $visited */
+        $visited = [$parentClass => true];
+        /** @var array<int, array{0: class-string<Model>, 1: int}> $queue */
+        $queue = [[$parentClass, 0]];
+
+        while ($queue !== []) {
+            [$currentClass, $depth] = array_shift($queue);
+
+            if ($depth >= $maxDepth || ! static::usesInvalidatesFlowFields($currentClass)) {
+                continue;
+            }
+
+            $instance = new $currentClass;
+
+            if (! method_exists($instance, 'getFlowFieldStaticTargetMeta')) {
+                continue;
+            }
+
+            /** @var array{targets: array<int, class-string<Model>>, has_morph: bool} $meta */
+            $meta = $instance->getFlowFieldStaticTargetMeta();
+
+            if ($meta['has_morph']) {
+                return true;
+            }
+
+            foreach ($meta['targets'] as $nextClass) {
+                if (isset($visited[$nextClass])) {
+                    continue;
+                }
+
+                $visited[$nextClass] = true;
+
+                if (FlowFieldCache::usesFlowFields($nextClass)) {
+                    $affected = static::getAffectedFieldsForColumns($nextClass, $changedColumns, $sourceKeyName);
+
+                    if ($affected === null || $affected !== []) {
+                        return true;
+                    }
+                }
+
+                if (static::usesInvalidatesFlowFields($nextClass) && $depth + 1 < $maxDepth) {
+                    $queue[] = [$nextClass, $depth + 1];
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Return the specific FlowField names on $targetClass affected by $changedColumns,
+     * or null when all fields should be invalidated.
+     *
+     * @param  class-string<Model>  $targetClass
+     * @param  array<int, string>  $changedColumns
+     * @param  string  $sourceKeyName
+     * @return ?array<int, string>
+     */
+    protected static function getAffectedFieldsForColumns(string $targetClass, array $changedColumns, string $sourceKeyName): ?array
+    {
         if (! FlowFieldCache::usesFlowFields($targetClass)) {
             return null;
         }
 
         $definitions = $targetClass::getFlowFieldDefinitions();
-        $changedColumns = array_keys($this->getChanges());
         $affected = [];
 
         foreach ($definitions as $name => $definition) {
-            $hasBaseWheres = $this->relationHasBaseWheres($targetClass, $definition->relation);
+            $hasBaseWheres = static::relationHasBaseWheres($targetClass, $definition->relation);
 
             // Base relation wheres (e.g. ->where('status', 'posted')) can flip membership on update for any method.
             if ($hasBaseWheres) {
@@ -542,7 +621,7 @@ trait InvalidatesFlowFields
                 continue;
             }
 
-            $relevantColumns = $definition->getRelevantColumns($this->getKeyName());
+            $relevantColumns = $definition->getRelevantColumns($sourceKeyName);
 
             if (empty($relevantColumns)) {
                 $affected[] = $name;
@@ -578,7 +657,7 @@ trait InvalidatesFlowFields
      * @param  string  $relationName
      * @return bool
      */
-    private function relationHasBaseWheres(string $targetClass, string $relationName): bool
+    private static function relationHasBaseWheres(string $targetClass, string $relationName): bool
     {
         return FlowFieldCache::memoizeRelationHasBaseWheres(
             $targetClass.'::'.$relationName,

@@ -4,6 +4,8 @@ namespace Schtzie\FlowField\Support;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,9 @@ class FlowFieldBatch
 
     /** @var array<string, array{class: class-string<Model>, id: int|string, connection: string|null, db: ConnectionInterface|null}> */
     protected static array $pending = [];
+
+    /** @var array<string, array{class: class-string<Model>, id: int|string, connection: string|null, db: ConnectionInterface|null, depth: int}> */
+    protected static array $pendingPropagation = [];
 
     /** @var array<string, int> */
     protected static array $propagated = [];
@@ -154,7 +159,7 @@ class FlowFieldBatch
             }
 
             if ($propagate && $canPropagate) {
-                static::propagateRelayTargets($modelClass, $id, $effectiveConnection, $db);
+                static::queuePropagation($modelClass, $id, $effectiveConnection, $db, 1);
             }
 
             return;
@@ -166,7 +171,7 @@ class FlowFieldBatch
 
         if ($propagate && $canPropagate) {
             static::defer(static function () use ($modelClass, $id, $effectiveConnection, $db): void {
-                static::propagateRelayTargets($modelClass, $id, $effectiveConnection, $db);
+                static::queuePropagation($modelClass, $id, $effectiveConnection, $db, 1);
             });
         }
     }
@@ -226,6 +231,7 @@ class FlowFieldBatch
     {
         static::$depth = 0;
         static::$pending = [];
+        static::$pendingPropagation = [];
         static::$propagated = [];
         static::$flusher = null;
     }
@@ -237,12 +243,20 @@ class FlowFieldBatch
      */
     protected static function flushPending(): void
     {
-        $entries = static::$pending;
-        $flusher = static::$flusher;
+        $entries = [];
+        $flusher = null;
 
-        static::$pending = [];
-        static::$propagated = [];
-        static::$flusher = null;
+        try {
+            static::expandPendingPropagation();
+        } finally {
+            $entries = static::$pending;
+            $flusher = static::$flusher;
+
+            static::$pending = [];
+            static::$pendingPropagation = [];
+            static::$propagated = [];
+            static::$flusher = null;
+        }
 
         if ($flusher !== null) {
             foreach ($entries as $entry) {
@@ -317,21 +331,57 @@ class FlowFieldBatch
     }
 
     /**
-     * Propagate direct/multi-hop parent targets for a pure-relay or InvalidatesFlowFields model
-     * recorded via FlowFieldBatch::record() / recordMany().
+     * Queue a model target for batched BFS ancestor propagation on flushPending().
+     *
+     * Keeps the minimum depth and preserves a non-null connection instance when deduplicating.
      *
      * @param  class-string<Model>  $modelClass
      * @param  int|string  $id
      * @param  ?string  $connection
      * @param  ?ConnectionInterface  $db
+     * @param  int  $depth
      * @return void
      */
-    protected static function propagateRelayTargets(
+    protected static function queuePropagation(
         string $modelClass,
         int|string $id,
         ?string $connection,
         ?ConnectionInterface $db,
+        int $depth,
     ): void {
+        $key = $modelClass."\0".($connection ?? '')."\0".$id;
+
+        if (isset(static::$pendingPropagation[$key])) {
+            static::$pendingPropagation[$key]['depth'] = min(static::$pendingPropagation[$key]['depth'], $depth);
+            static::$pendingPropagation[$key]['db'] ??= $db;
+
+            return;
+        }
+
+        static::$pendingPropagation[$key] = [
+            'class' => $modelClass,
+            'id' => $id,
+            'connection' => $connection,
+            'db' => $db,
+            'depth' => $depth,
+        ];
+    }
+
+    /**
+     * Expand buffered propagation targets wave-by-wave using chunked whereIn pointer loads,
+     * eliminating N+1 SELECTs when record()/recordMany() is called in a loop inside defer().
+     *
+     * @return void
+     */
+    protected static function expandPendingPropagation(): void
+    {
+        $wave = static::$pendingPropagation;
+        static::$pendingPropagation = [];
+
+        if ($wave === []) {
+            return;
+        }
+
         $rawMaxDepth = config('flowfield.max_invalidation_depth', 5);
         $maxDepth = max(0, is_numeric($rawMaxDepth) ? (int) $rawMaxDepth : 5);
 
@@ -339,16 +389,120 @@ class FlowFieldBatch
             return;
         }
 
-        $instance = new $modelClass;
-        if ($connection !== null) {
-            $instance->setConnection($connection);
-        }
+        while ($wave !== []) {
+            /** @var array<string, array{class: class-string<Model>, connection: string|null, ids: array<int, int|string>, dbs: array<string, ConnectionInterface|null>, depths: array<string, int>}> $groups */
+            $groups = [];
 
-        if (! method_exists($instance, 'propagateAncestorsFromBatch')) {
-            return;
-        }
+            foreach ($wave as $entry) {
+                $depth = $entry['depth'];
 
-        $instance->propagateAncestorsFromBatch($modelClass, $id, $connection, $db ?? DB::connection($connection), 1);
+                if ($depth > $maxDepth) {
+                    continue;
+                }
+
+                $visitKey = $entry['class']."\0".($entry['connection'] ?? '')."\0".$entry['id'];
+
+                if (! static::claimPropagation($visitKey, $depth)) {
+                    continue;
+                }
+
+                $groupKey = $entry['class']."\0".($entry['connection'] ?? '');
+
+                if (! isset($groups[$groupKey])) {
+                    $groups[$groupKey] = [
+                        'class' => $entry['class'],
+                        'connection' => $entry['connection'],
+                        'ids' => [],
+                        'dbs' => [],
+                        'depths' => [],
+                    ];
+                }
+
+                $idKey = (string) $entry['id'];
+                $groups[$groupKey]['ids'][] = $entry['id'];
+                $groups[$groupKey]['dbs'][$idKey] = $entry['db'];
+                $groups[$groupKey]['depths'][$idKey] = $depth;
+            }
+
+            $wave = [];
+
+            foreach ($groups as $group) {
+                $modelClass = $group['class'];
+                $connection = $group['connection'];
+                $instance = new $modelClass;
+
+                if ($connection !== null) {
+                    $instance->setConnection($connection);
+                }
+
+                if (! method_exists($instance, 'getFlowFieldPropagationColumns')
+                    || ! method_exists($instance, 'collectDirectParentTargets')
+                ) {
+                    continue;
+                }
+
+                /** @var array<int, string> $columns */
+                $columns = $instance->getFlowFieldPropagationColumns();
+                $usesSoftDeletes = in_array(SoftDeletes::class, class_uses_recursive($modelClass), true);
+                $keyColumn = $instance->getQualifiedKeyName();
+                $ids = FlowFieldCalculator::dedupeScalarKeys($group['ids']);
+
+                foreach (array_chunk($ids, 200) as $chunk) {
+                    $query = $instance->newQuery();
+
+                    if ($usesSoftDeletes) {
+                        $query->withoutGlobalScope(SoftDeletingScope::class);
+                    }
+
+                    /** @var Collection<int, Model> $models */
+                    $models = $query->select($columns)->whereIn($keyColumn, $chunk)->get();
+
+                    foreach ($models as $parent) {
+                        $rawParentKey = $parent->getKey();
+
+                        if ((! is_int($rawParentKey) && ! is_string($rawParentKey))
+                            || ! method_exists($parent, 'collectDirectParentTargets')
+                        ) {
+                            continue;
+                        }
+
+                        $parentIdKey = (string) $rawParentKey;
+                        $originDb = $group['dbs'][$parentIdKey] ?? null;
+                        $nextDepth = ($group['depths'][$parentIdKey] ?? 1) + 1;
+
+                        /** @var array<int, array{0: class-string<Model>, 1: int|string}> $targets */
+                        $targets = $parent->collectDirectParentTargets();
+
+                        foreach ($targets as [$nextClass, $nextId]) {
+                            $nextConnection = static::resolveDefaultModelConnection($nextClass)
+                                ?? $parent->getConnectionName()
+                                ?? $connection;
+
+                            if (FlowFieldCache::usesFlowFields($nextClass)) {
+                                $pendingKey = $nextClass."\0".($nextConnection ?? '')."\0".$nextId;
+                                static::$pending[$pendingKey] = [
+                                    'class' => $nextClass,
+                                    'id' => $nextId,
+                                    'connection' => $nextConnection,
+                                    'db' => $originDb ?? (static::$pending[$pendingKey]['db'] ?? null),
+                                ];
+                            }
+
+                            if ($nextDepth <= $maxDepth && FlowFieldCache::usesInvalidatesFlowFields($nextClass)) {
+                                $nextKey = $nextClass."\0".($nextConnection ?? '')."\0".$nextId;
+                                $wave[$nextKey] = [
+                                    'class' => $nextClass,
+                                    'id' => $nextId,
+                                    'connection' => $nextConnection,
+                                    'db' => $originDb ?? ($wave[$nextKey]['db'] ?? null),
+                                    'depth' => $nextDepth,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
