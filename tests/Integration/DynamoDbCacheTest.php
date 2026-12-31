@@ -3,6 +3,7 @@
 namespace Schtzie\FlowField\Tests\Integration;
 
 use Aws\DynamoDb\DynamoDbClient;
+use Illuminate\Cache\DynamoDbStore;
 use Illuminate\Contracts\Cache\Store;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
@@ -149,7 +150,8 @@ class DynamoDbCacheTest extends Orchestra
         ]);
 
         $inner = Cache::store('it_dynamodb')->getStore();
-        $this->spy = $this->registerCacheSpy($inner);
+        assert($inner instanceof DynamoDbStore);
+        $this->spy = $this->registerDynamoDbCacheSpy($inner);
 
         FlowFieldCache::resetMemoizedState();
         $this->dropTables();
@@ -231,6 +233,139 @@ class DynamoDbCacheTest extends Orchestra
         ]);
 
         return $withEvents ? $callback() : DynamoItEntry::withoutEvents($callback);
+    }
+
+    /**
+     * Wrap DynamoDbStore in a subclass spy so FlowFieldCache keeps enforcing
+     * DynamoDB's 25-item BatchWriteItem and 100-item BatchGetItem chunk limits.
+     */
+    private function registerDynamoDbCacheSpy(DynamoDbStore $inner, string $spyStoreName = 'it_spy'): DynamoDbStore
+    {
+        $spy = new class($inner, $this->table) extends DynamoDbStore
+        {
+            /** @var array<int, int> */
+            public array $manyChunkSizes = [];
+
+            public int $flushCalls = 0;
+
+            private readonly DynamoDbStore $inner;
+
+            public function __construct(DynamoDbStore $inner, string $table)
+            {
+                $this->inner = $inner;
+                parent::__construct(
+                    $inner->getClient(),
+                    $table,
+                    'key',
+                    'value',
+                    'expires_at',
+                    $inner->getPrefix(),
+                );
+            }
+
+            public function get($key)
+            {
+                return $this->inner->get($key);
+            }
+
+            public function many(array $keys)
+            {
+                $this->manyChunkSizes[] = count($keys);
+
+                return $this->inner->many($keys);
+            }
+
+            public function put($key, $value, $seconds)
+            {
+                return $this->inner->put($key, $value, $seconds);
+            }
+
+            public function putMany(array $values, $seconds)
+            {
+                return $this->inner->putMany($values, $seconds);
+            }
+
+            public function add($key, $value, $seconds)
+            {
+                return $this->inner->add($key, $value, $seconds);
+            }
+
+            public function increment($key, $value = 1)
+            {
+                return $this->inner->increment($key, $value);
+            }
+
+            public function decrement($key, $value = 1)
+            {
+                return $this->inner->decrement($key, $value);
+            }
+
+            public function forever($key, $value)
+            {
+                return $this->inner->forever($key, $value);
+            }
+
+            public function lock($name, $seconds = 0, $owner = null)
+            {
+                return $this->inner->lock($name, $seconds, $owner);
+            }
+
+            public function restoreLock($name, $owner)
+            {
+                return $this->inner->restoreLock($name, $owner);
+            }
+
+            public function refreshIfOwned($key, $expectedOwner, $seconds)
+            {
+                return method_exists($this->inner, 'refreshIfOwned')
+                    ? $this->inner->refreshIfOwned($key, $expectedOwner, $seconds)
+                    : false;
+            }
+
+            public function touch($key, $seconds)
+            {
+                return method_exists($this->inner, 'touch')
+                    ? $this->inner->touch($key, $seconds)
+                    : false;
+            }
+
+            public function forget($key)
+            {
+                return $this->inner->forget($key);
+            }
+
+            public function flush()
+            {
+                $this->flushCalls++;
+
+                return $this->inner->flush();
+            }
+
+            public function getPrefix()
+            {
+                return $this->inner->getPrefix();
+            }
+
+            public function setPrefix($prefix)
+            {
+                parent::setPrefix($prefix);
+                $this->inner->setPrefix($prefix);
+            }
+
+            public function getClient()
+            {
+                return $this->inner->getClient();
+            }
+        };
+
+        $driverName = $spyStoreName.'_drv';
+        Cache::extend($driverName, fn () => Cache::repository($spy));
+        config([
+            "cache.stores.{$spyStoreName}" => ['driver' => $driverName],
+            'flowfield.cache.store' => $spyStoreName,
+        ]);
+
+        return $spy;
     }
 
     private function ensureTable(): void

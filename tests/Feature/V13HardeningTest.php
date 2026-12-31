@@ -1294,15 +1294,15 @@ class V13HardeningTest extends TestCase
                 ->expectsOutput('No FlowField definitions found.')
                 ->assertSuccessful();
 
-            $exit = Artisan::call('flowfield:list', ['--json' => true]);
-            $this->assertSame(0, $exit);
-            $this->assertSame('[]', trim(Artisan::output()));
+            $this->artisan('flowfield:list', ['--json' => true])
+                ->expectsOutput('[]')
+                ->assertSuccessful();
 
             // Non-.php file must be ignored.
             file_put_contents($tmpDir.'/Ignored.php.bak', "<?php\n");
-            $exit = Artisan::call('flowfield:list', ['--json' => true]);
-            $this->assertSame(0, $exit);
-            $this->assertSame('[]', trim(Artisan::output()));
+            $this->artisan('flowfield:list', ['--json' => true])
+                ->expectsOutput('[]')
+                ->assertSuccessful();
         } finally {
             File::deleteDirectory($tmpDir);
         }

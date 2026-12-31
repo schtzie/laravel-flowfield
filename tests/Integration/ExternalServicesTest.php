@@ -96,6 +96,13 @@ class ExternalServicesTest extends Orchestra
                 'database' => $redisDb,
                 'password' => ($redisPassword !== false && $redisPassword !== '') ? $redisPassword : null,
             ],
+            'it_redis_broken_conn' => [
+                'host' => '127.0.0.1',
+                'port' => 1,
+                'database' => 15,
+                'timeout' => 0.2,
+                'read_timeout' => 0.2,
+            ],
         ]);
 
         $app['config']->set('cache.default', 'it_redis');
@@ -399,13 +406,6 @@ class ExternalServicesTest extends Orchestra
             'cache.stores.it_redis_broken' => [
                 'driver' => 'redis',
                 'connection' => 'it_redis_broken_conn',
-            ],
-            'database.redis.it_redis_broken_conn' => [
-                'host' => '127.0.0.1',
-                'port' => 1,
-                'database' => 15,
-                'timeout' => 0.2,
-                'read_timeout' => 0.2,
             ],
             'flowfield.cache.store' => 'it_redis_broken',
             'flowfield.fail_open' => true,
